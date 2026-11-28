@@ -861,12 +861,15 @@ def test_strict_end_to_end_real_btc_eth_001_blind_replication_matches_direct(
     store.put(blind.raw_cache_key(ref), ref_bytes)
     seq = tb._append_blind_pair(repo)
 
-    # Harden .git, registry, and a fake 0600 GCP credential just like trial.yml.
+    # Harden .git, registry, RUNNER_TEMP, and a fake 0600 GCP credential just like trial.yml.
     for sensitive in (repo / ".git", repo / "registry"):
         subprocess.run(["chmod", "-R", "go-rwx", str(sensitive)], check=True)
-    cred_file = tmp_path / "fake_wif.json"
+    runner_tmp = tmp_path / "runner_temp"
+    runner_tmp.mkdir(mode=0o700)
+    cred_file = runner_tmp / "fake_wif.json"
     cred_file.write_text('{"secret":"wif"}', encoding="utf-8")
     os.chmod(cred_file, 0o600)
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_tmp))
     monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(cred_file))
 
     cfg = sandbox.SandboxConfig(mode="strict", study_user=strict_runtime)
