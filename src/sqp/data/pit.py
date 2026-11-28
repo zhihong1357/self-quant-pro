@@ -71,6 +71,17 @@ _DATASET_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 BLIND_CODE_FILE = "src/sqp/research/blind.py"
 STATS_CODE_FILE = "src/sqp/stats.py"
+BLIND_LOCKED_FRAMEWORK_FILES: tuple[str, ...] = (
+    "src/sqp/research/blind.py",
+    "src/sqp/stats.py",
+    "src/sqp/research/run.py",
+    "src/sqp/research/sandbox.py",
+    "src/sqp/research/worker.py",
+    "src/sqp/research/ipc.py",
+    "src/sqp/data/pit.py",
+    "src/sqp/storage.py",
+)
+_STUDY_ID = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
 class AccessRefused(Exception):
@@ -132,21 +143,52 @@ def _on_main_bytes(repo_root: Path, relpath: str) -> bytes | None:
     return _git_bytes(repo_root, "show", f"{MAIN}:{relpath}")
 
 
+def blind_locked_files(study: str) -> tuple[str, ...]:
+    """Exact 9 repository paths locked by L4 `code_sha256` for a blind replication study."""
+    if type(study) is not str or not _STUDY_ID.match(study):
+        raise ValueError(f"study 名称不合法：{study!r}")
+    return (f"src/sqp/research/studies/{study}.py", *BLIND_LOCKED_FRAMEWORK_FILES)
+
+
+def blind_code_hashes(
+    repo_root: Path,
+    study: str,
+    *,
+    from_main: bool = False,
+) -> dict[str, str]:
+    """Compute the canonical 9-file `code_sha256` dict for a blind replication approval."""
+    hashes: dict[str, str] = {}
+    for relpath in sorted(blind_locked_files(study)):
+        if from_main:
+            data = _on_main_bytes(repo_root, relpath)
+            if data is None:
+                raise FileNotFoundError(f"origin/main 上不存在文件：{relpath}")
+        else:
+            full = repo_root / relpath
+            if not full.is_file():
+                raise FileNotFoundError(f"工作区中不存在文件：{relpath}")
+            data = full.read_bytes()
+        hashes[relpath] = hashlib.sha256(data).hexdigest()
+    return hashes
+
+
 def approval_code_sha256_problems(record: dict, study: str | None = None) -> list[str]:
-    """Validate the `code_sha256` mapping on a blind_replication vault approval (L4)."""
+    """Validate the 9-file `code_sha256` mapping on a blind_replication vault approval (L4)."""
     raw = record.get("code_sha256")
     if type(raw) is not dict:
-        return ["盲复现批准必须写明 code_sha256（锁定研究代码、blind.py 与 stats.py 的 SHA-256）"]
+        return [
+            "盲复现批准必须写明 code_sha256（锁定研究代码、blind.py、stats.py、"
+            "run.py、sandbox.py、worker.py、ipc.py、pit.py 与 storage.py 共 9 个文件的 SHA-256）"
+        ]
     found: list[str] = []
     if study:
-        study_path = f"src/sqp/research/studies/{study}.py"
-        required = {study_path, BLIND_CODE_FILE, STATS_CODE_FILE}
+        required = set(blind_locked_files(study))
         keys = set(raw)
         if missing := sorted(required - keys):
             found.append(f"盲复现批准的 code_sha256 缺少必填文件：{', '.join(missing)}")
         if extra := sorted(keys - required):
             found.append(
-                "盲复现批准的 code_sha256 只能锁定研究代码、blind.py 与 stats.py，"
+                "盲复现批准的 code_sha256 只能锁定研究代码与 8 个框架隔离/权限/比对核心文件，"
                 f"不能包含：{', '.join(extra)}"
             )
     for path, digest in raw.items():

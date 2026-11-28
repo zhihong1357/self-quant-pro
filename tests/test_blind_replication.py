@@ -313,20 +313,24 @@ def _blind_lake_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 BLIND_STUDY_CODE = """
+import json
 import os
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
 
 from sqp.research.studies import SECTIONS, BlindMetrics, Outcome
 
-CALLS = []
-BEHAVIOR = "ok"
-BETA_ETH = 0.014
+CFG_FILE = Path(__file__).with_name("study_cfg.json")
+CALLS_FILE = Path(__file__).with_name("calls.log")
 
 
 def run(pit, params):
-    CALLS.append(1)
-    behavior = BEHAVIOR
+    with CALLS_FILE.open("a", encoding="utf-8") as f:
+        f.write("1\\n")
+    cfg = json.loads(CFG_FILE.read_text("utf-8")) if CFG_FILE.is_file() else {}
+    behavior = cfg.get("behavior", "ok")
+    beta_eth = cfg.get("beta_eth", 0.014)
     if behavior == "print_and_ok":
         print("LEAK_BETA=0.98765")
         sys.stderr.write("LEAK_SE=0.01234\\n")
@@ -379,7 +383,7 @@ def run(pit, params):
                 "hourly_btc_eth": False,
             },
             "tests": {
-                "daily_btc_eth": {"coefficient": BETA_ETH, "observations": 1000},
+                "daily_btc_eth": {"coefficient": beta_eth, "observations": 1000},
                 "daily_btc_sol": {"coefficient": -0.005, "observations": 1000},
                 "hourly_btc_eth": {"coefficient": 0.002, "observations": 2000},
             },
@@ -389,13 +393,25 @@ def run(pit, params):
 """
 
 
-def _configure_study(pkg: str, *, behavior: str = "ok", beta_eth: float = 0.014) -> object:
-    import importlib
+def _configure_study(pkg: str, *, behavior: str = "ok", beta_eth: float = 0.014) -> Path:
+    import importlib.util
 
-    mod = importlib.import_module(f"{pkg}.btc_eth_001")
-    mod.BEHAVIOR = behavior
-    mod.BETA_ETH = beta_eth
-    return mod
+    spec = importlib.util.find_spec(pkg)
+    assert spec is not None and spec.submodule_search_locations
+    pkg_dir = Path(next(iter(spec.submodule_search_locations)))
+    (pkg_dir / "study_cfg.json").write_text(
+        json.dumps({"behavior": behavior, "beta_eth": beta_eth}), encoding="utf-8"
+    )
+    return pkg_dir / "calls.log"
+
+
+def _copy_locked_framework_files(dest_root: Path) -> None:
+    from sqp.data.pit import BLIND_LOCKED_FRAMEWORK_FILES
+
+    for rel in BLIND_LOCKED_FRAMEWORK_FILES:
+        target = dest_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / rel, target)
 
 
 @pytest.fixture
@@ -445,8 +461,7 @@ def blind_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _blind_lake_templ
         )
     )
     (root / "src/sqp/research/studies/btc_eth_001.py").write_text("x = 1\n")
-    shutil.copy(ROOT / "src/sqp/research/blind.py", root / "src/sqp/research/blind.py")
-    shutil.copy(ROOT / "src/sqp/stats.py", root / "src/sqp/stats.py")
+    _copy_locked_framework_files(root)
     for name in ("approvals.jsonl", "refusals.jsonl", "trials.jsonl"):
         (root / "registry/ledger" / name).write_text("")
     _git(root, "init", "-q", "-b", "main")
@@ -467,12 +482,9 @@ def blind_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _blind_lake_templ
 
 
 def _code_sha256(root: Path, study: str = "btc_eth_001") -> dict[str, str]:
-    paths = [
-        f"src/sqp/research/studies/{study}.py",
-        "src/sqp/research/blind.py",
-        "src/sqp/stats.py",
-    ]
-    return {p: hashlib.sha256((root / p).read_bytes()).hexdigest() for p in paths}
+    from sqp.data.pit import blind_code_hashes
+
+    return blind_code_hashes(root, study)
 
 
 def _append_blind_pair(
@@ -600,8 +612,7 @@ def test_static_burned_family_guards_and_four_locks(sandbox):
         ),
     )
     sandbox.write("src/sqp/research/studies/btc_eth_001.py", "x = 1\n")
-    sandbox.write("src/sqp/research/blind.py", (ROOT / "src/sqp/research/blind.py").read_text())
-    sandbox.write("src/sqp/stats.py", (ROOT / "src/sqp/stats.py").read_text())
+    _copy_locked_framework_files(sandbox.root)
     sandbox.write(APPROVALS, "")
     sandbox.write(trials.TRIALS, "")
     base = sandbox.commit("base")
@@ -747,8 +758,7 @@ def test_static_blind_min_tests_three_segments_and_redo_decision(sandbox):
         ),
     )
     sandbox.write("src/sqp/research/studies/btc_eth_001.py", "x = 1\n")
-    sandbox.write("src/sqp/research/blind.py", (ROOT / "src/sqp/research/blind.py").read_text())
-    sandbox.write("src/sqp/stats.py", (ROOT / "src/sqp/stats.py").read_text())
+    _copy_locked_framework_files(sandbox.root)
     sandbox.write(APPROVALS, "")
     sandbox.write(trials.TRIALS, "")
     base = sandbox.commit("base")
@@ -813,10 +823,10 @@ def test_blind_replication_end_to_end_zero_leakage_and_rerun_blocked(
     blind_env, blind_studies, capsys
 ):
     root, store, ref, _ = blind_env
-    mod = _configure_study(blind_studies, behavior="print_and_ok", beta_eth=0.014)
+    calls_log = _configure_study(blind_studies, behavior="print_and_ok", beta_eth=0.014)
     seq = _append_blind_pair(root)
 
-    done = run.run_trial(root, store, "T-0001", package=blind_studies)
+    done = run.run_trial(root, store, "T-0001", package=blind_studies, isolation="subprocess")
     out = capsys.readouterr()
     assert done.alarms == []
     assert "判定：一致" in done.lines
@@ -839,10 +849,10 @@ def test_blind_replication_end_to_end_zero_leakage_and_rerun_blocked(
     assert "0.014" not in res_bytes.decode() and "0.014" not in rep_bytes.decode()
 
     # Re-running the same trial card is immediately blocked without invoking the study.
-    calls_before = len(mod.CALLS)
+    calls_before = len(calls_log.read_text("utf-8").splitlines())
     with pytest.raises(run.TrialRefused, match="已经开始过"):
-        run.run_trial(root, store, "T-0001", package=blind_studies)
-    assert len(mod.CALLS) == calls_before
+        run.run_trial(root, store, "T-0001", package=blind_studies, isolation="subprocess")
+    assert len(calls_log.read_text("utf-8").splitlines()) == calls_before
 
 
 def test_data_not_ready_refuses_without_consuming_approval(blind_env, blind_studies):
@@ -853,7 +863,7 @@ def test_data_not_ready_refuses_without_consuming_approval(blind_env, blind_stud
             (store.root / key).unlink()
     seq = _append_blind_pair(root)
     with pytest.raises(run.TrialRefused, match="未消耗批准"):
-        run.run_trial(root, store, "T-0001", package=blind_studies)
+        run.run_trial(root, store, "T-0001", package=blind_studies, isolation="subprocess")
     assert not store.exists(run.started_key("T-0001"))
     assert not store.exists(approval_used_key(seq))
 
@@ -863,7 +873,7 @@ def test_blind_crash_redacts_error_discards_console_and_burns_approval(blind_env
     _configure_study(blind_studies, behavior="crash")
     seq = _append_blind_pair(root)
     with pytest.raises(run.BlindTrialFailed) as exc_info:
-        run.run_trial(root, store, "T-0001", package=blind_studies)
+        run.run_trial(root, store, "T-0001", package=blind_studies, isolation="subprocess")
     assert isinstance(exc_info.value.__cause__, ValueError)
     failed = store.get("ledger/trials/T-0001.failed.json").decode()
     assert "ValueError" in failed and "9.99" not in failed
@@ -888,7 +898,7 @@ def test_blind_pit_enforces_max_knowable_time_and_blocks_direct_multi_segment(
     _configure_study(blind_studies, behavior="past_limit")
     _append_blind_pair(root)
     with pytest.raises(run.BlindTrialFailed) as exc_info:
-        run.run_trial(root, store, "T-0001", package=blind_studies)
+        run.run_trial(root, store, "T-0001", package=blind_studies, isolation="subprocess")
     assert isinstance(exc_info.value.__cause__, AccessRefused)
     assert "超过允许的上限" in str(exc_info.value.__cause__)
 
@@ -898,7 +908,7 @@ def test_blind_study_cannot_return_outcome_sneak_quality_or_loosen_bar(blind_env
     _configure_study(blind_studies, behavior="return_outcome")
     _append_blind_pair(root)
     with pytest.raises(run.BlindTrialFailed) as exc_info:
-        run.run_trial(root, store, "T-0001", package=blind_studies)
+        run.run_trial(root, store, "T-0001", package=blind_studies, isolation="subprocess")
     assert isinstance(exc_info.value.__cause__, TypeError)
     assert "BlindMetrics" in str(exc_info.value.__cause__)
 
@@ -906,7 +916,7 @@ def test_blind_study_cannot_return_outcome_sneak_quality_or_loosen_bar(blind_env
     _configure_study(blind_studies, behavior="bad_quality")
     _append_blind_pair(root, trial_tid="T-0002", redo_decision=DECISION_0031)
     with pytest.raises(run.BlindTrialFailed) as exc_info2:
-        run.run_trial(root, store, "T-0002", package=blind_studies)
+        run.run_trial(root, store, "T-0002", package=blind_studies, isolation="subprocess")
     assert isinstance(exc_info2.value.__cause__, ValueError)
     assert "白名单" in str(exc_info2.value.__cause__)
 
@@ -919,7 +929,7 @@ def test_blind_study_cannot_return_outcome_sneak_quality_or_loosen_bar(blind_env
         redo_decision=DECISION_0031,
     )
     with pytest.raises(run.TrialRefused, match="更严"):
-        run.run_trial(root, store, "T-0003", package=blind_studies)
+        run.run_trial(root, store, "T-0003", package=blind_studies, isolation="subprocess")
     assert not store.exists(run.started_key("T-0003"))
     assert not store.exists(approval_used_key(seq3))
 
@@ -935,13 +945,27 @@ def test_tampered_reference_heals_from_upstream_or_fails_before_burning_approval
     # L2: If upstream also returns tampered bytes, preflight fails cleanly before burning approval.
     seq = _append_blind_pair(root)
     with pytest.raises(run.TrialRefused, match="未开始、未消耗批准"):
-        run.run_trial(root, store, "T-0001", package=blind_studies, fetch=lambda _url: tampered)
+        run.run_trial(
+            root,
+            store,
+            "T-0001",
+            package=blind_studies,
+            fetch=lambda _url: tampered,
+            isolation="subprocess",
+        )
     assert not store.exists(run.started_key("T-0001"))
     assert not store.exists(approval_used_key(seq))
 
     # L2: If upstream returns verified bytes, load_reference_bytes self-heals despite bad cache!
     _configure_study(blind_studies, behavior="ok", beta_eth=0.014)
-    done = run.run_trial(root, store, "T-0001", package=blind_studies, fetch=lambda _url: ref_bytes)
+    done = run.run_trial(
+        root,
+        store,
+        "T-0001",
+        package=blind_studies,
+        fetch=lambda _url: ref_bytes,
+        isolation="subprocess",
+    )
     assert "判定：一致" in done.lines
 
 

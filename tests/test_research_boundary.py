@@ -279,6 +279,14 @@ KNOWN_ESCAPE_CORPUS = [
         "polars_catalog",
         'import polars as pl\ndef run(pit, p):\n    return pl.Catalog("https://example.test")\n',
     ),
+    (
+        "polars_delete_iceberg",
+        'import polars as pl\ndef run(pit, p):\n    return pl.delete_iceberg("gs://b/t", True)\n',
+    ),
+    (
+        "polars_lazy_remote",
+        "import polars as pl\ndef run(pit, p):\n    return pl.LazyFrame().remote()\n",
+    ),
 ]
 
 
@@ -287,6 +295,14 @@ KNOWN_ESCAPE_CORPUS = [
 )
 def test_known_escape_corpus_is_refused(sandbox, case, source):
     assert violations(sandbox, source), f"escape pattern {case!r} was not refused"
+
+
+@pytest.mark.parametrize("pkg", ["pyiceberg", "polars_nanook", "deltalake"])
+def test_latent_polars_cloud_backends_are_not_installed(pkg: str):
+    """If a future dependency upgrade pulls in a Polars cloud backend, CI fails loudly (P3)."""
+    import importlib.util
+
+    assert importlib.util.find_spec(pkg) is None
 
 
 @pytest.mark.parametrize(

@@ -171,8 +171,17 @@ def test_l4_approval_code_sha256_enforced_at_gate(sandbox):
         ),
     )
     sandbox.write(STUDY_PATH, "x = 1\n")
-    sandbox.write("src/sqp/research/blind.py", (tb.ROOT / "src/sqp/research/blind.py").read_text())
-    sandbox.write("src/sqp/stats.py", (tb.ROOT / "src/sqp/stats.py").read_text())
+    for rel in (
+        "src/sqp/research/blind.py",
+        "src/sqp/stats.py",
+        "src/sqp/research/run.py",
+        "src/sqp/research/sandbox.py",
+        "src/sqp/research/worker.py",
+        "src/sqp/research/ipc.py",
+        "src/sqp/data/pit.py",
+        "src/sqp/storage.py",
+    ):
+        sandbox.write(rel, (tb.ROOT / rel).read_text())
     sandbox.write(APPROVALS, "")
     sandbox.write(trials.TRIALS, "")
     base = sandbox.commit("base")
@@ -210,6 +219,7 @@ def test_l4_approval_code_sha256_enforced_at_gate(sandbox):
 
     # Wrong hash against PR bytes -> refused at gate.
     good_hashes = tb._code_sha256(sandbox.root)
+    assert len(good_hashes) == 9
     bad_hashes = {**good_hashes, STUDY_PATH: "0" * 64}
     sandbox.write(APPROVALS, tb._ledger_text({**ap_base, "code_sha256": bad_hashes}))
     viols = sandbox.check(base)
@@ -221,55 +231,51 @@ def test_l4_approval_code_sha256_enforced_at_gate(sandbox):
     viols = sandbox.check(base)
     assert any(v.rule == "vault-approval" and "不能包含" in v.message for v in viols)
 
-    # Missing stats.py -> refused now that all 3 files (study, blind.py, stats.py) are mandatory.
-    missing_stats = {k: v for k, v in good_hashes.items() if k != "src/sqp/stats.py"}
-    sandbox.write(APPROVALS, tb._ledger_text({**ap_base, "code_sha256": missing_stats}))
-    viols = sandbox.check(base)
-    assert any(v.rule == "vault-approval" and "src/sqp/stats.py" in v.message for v in viols)
+    # Missing any of the 8 framework locked files -> refused at gate.
+    for req in (
+        "src/sqp/stats.py",
+        "src/sqp/research/run.py",
+        "src/sqp/research/sandbox.py",
+        "src/sqp/research/worker.py",
+        "src/sqp/research/ipc.py",
+        "src/sqp/data/pit.py",
+        "src/sqp/storage.py",
+    ):
+        missing_one = {k: v for k, v in good_hashes.items() if k != req}
+        sandbox.write(APPROVALS, tb._ledger_text({**ap_base, "code_sha256": missing_one}))
+        viols = sandbox.check(base)
+        assert any(v.rule == "vault-approval" and req in v.message for v in viols)
 
-    # Exact 3-file hashes -> passes gate cleanly.
+    # Exact 9-file hashes -> passes gate cleanly.
     sandbox.write(APPROVALS, tb._ledger_text({**ap_base, "code_sha256": good_hashes}))
     assert not any(v.rule in ("vault-approval", "trial-card") for v in sandbox.check(base))
 
 
 def test_l4_approval_not_bound_to_reviewed_code(blind_env, blind_studies):
-    # Runtime: modifying the study file after approval is signed refuses before started/used.
+    # Runtime: modifying ANY of the 9 locked files after approval refuses before started/used.
     root, store, _ref, _ = blind_env
     seq = tb._append_blind_pair(root)
-    study_file = root / STUDY_PATH
-    study_file.write_text("x = 2  # changed after the approval was signed\n")
-    tb._merge(root)
-    with pytest.raises(
-        run.TrialRefused,
-        match=r"^前置检查失败，本次未开始、未消耗批准：批准锁定的代码已改动$",
+    for rel in (
+        STUDY_PATH,
+        "src/sqp/research/blind.py",
+        "src/sqp/stats.py",
+        "src/sqp/research/run.py",
+        "src/sqp/research/sandbox.py",
+        "src/sqp/research/worker.py",
+        "src/sqp/research/ipc.py",
+        "src/sqp/data/pit.py",
+        "src/sqp/storage.py",
     ):
-        run.run_trial(root, store, "T-0001", package=blind_studies)
-    assert not store.exists(run.started_key("T-0001"))
-    assert not store.exists(approval_used_key(seq))
-
-    # Restoring study_file and instead modifying blind.py also refuses before started/used.
-    study_file.write_text("x = 1\n")
-    blind_file = root / "src/sqp/research/blind.py"
-    orig_blind = blind_file.read_bytes()
-    blind_file.write_bytes(orig_blind + b"\n# tampered\n")
-    tb._merge(root)
-    with pytest.raises(
-        run.TrialRefused,
-        match=r"^前置检查失败，本次未开始、未消耗批准：批准锁定的代码已改动$",
-    ):
-        run.run_trial(root, store, "T-0001", package=blind_studies)
-    assert not store.exists(run.started_key("T-0001"))
-    assert not store.exists(approval_used_key(seq))
-
-    # Restoring blind.py and instead modifying stats.py also refuses before started/used.
-    blind_file.write_bytes(orig_blind)
-    stats_file = root / "src/sqp/stats.py"
-    stats_file.write_bytes(stats_file.read_bytes() + b"\n# tampered\n")
-    tb._merge(root)
-    with pytest.raises(
-        run.TrialRefused,
-        match=r"^前置检查失败，本次未开始、未消耗批准：批准锁定的代码已改动$",
-    ):
-        run.run_trial(root, store, "T-0001", package=blind_studies)
-    assert not store.exists(run.started_key("T-0001"))
-    assert not store.exists(approval_used_key(seq))
+        target = root / rel
+        orig = target.read_bytes()
+        target.write_bytes(orig + b"\n# tampered after approval\n")
+        tb._merge(root)
+        with pytest.raises(
+            run.TrialRefused,
+            match=r"^前置检查失败，本次未开始、未消耗批准：批准锁定的代码已改动$",
+        ):
+            run.run_trial(root, store, "T-0001", package=blind_studies, isolation="subprocess")
+        assert not store.exists(run.started_key("T-0001"))
+        assert not store.exists(approval_used_key(seq))
+        target.write_bytes(orig)
+        tb._merge(root)

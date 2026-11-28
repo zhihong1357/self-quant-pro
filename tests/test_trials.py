@@ -182,16 +182,14 @@ def test_trials_count_once_registered_plus_inherited():
 
 PROBE = """
 import sys
+import time
 from datetime import datetime, timezone
 
 from sqp.research.studies import SECTIONS, Outcome
 
-CALLS = []
-
 
 def run(pit, params):
     mode = params["mode"]
-    CALLS.append(1)
     full = {s: "测试" for s in SECTIONS}
     if mode == "crash":
         raise ValueError("a message with a number 1.2345")
@@ -201,7 +199,7 @@ def run(pit, params):
     if mode == "nan":
         return Outcome(metrics={"x": float("nan")}, sections=full)
     if mode == "counter":
-        return Outcome(metrics={"n": len(CALLS)}, sections=full)
+        return Outcome(metrics={"n": time.time_ns()}, sections=full)
     if mode == "forward":
         start = datetime(2026, 11, 1, tzinfo=timezone.utc)
         pit.table("um-klines-1h", start=start, end=datetime(2026, 11, 2, tzinfo=timezone.utc))
@@ -332,7 +330,7 @@ def test_a_registered_trial_runs_once_and_stores_only_fingerprints_in_the_ledger
 ):
     register(repo, trial())
     assert run.pending(repo, lake) == ["T-0001"]
-    done = run.run_trial(repo, lake, "T-0001", package=studies)
+    done = run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert done.alarms == []
     assert run.pending(repo, lake) == []
     report = lake.get("derived/trials/T-0001/report.md").decode()
@@ -342,34 +340,34 @@ def test_a_registered_trial_runs_once_and_stores_only_fingerprints_in_the_ledger
     assert completed["result_sha256"] in "\n".join(done.lines)
     assert "rows" not in "\n".join(done.lines)  # no numbers in the log
     with pytest.raises(run.TrialRefused, match="已经开始过"):
-        run.run_trial(repo, lake, "T-0001", package=studies)
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
 
 
 def test_only_cards_merged_on_main_run(repo, lake, studies):
     ledger.append(repo / trials.TRIALS, trial())  # appended but not merged
     with pytest.raises(run.TrialRefused, match="先开 PR 登记"):
-        run.run_trial(repo, lake, "T-0001", package=studies)
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
 
 
 def test_only_in_actions_on_main(repo, lake, studies, monkeypatch):
     register(repo, trial())
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request_target")
     with pytest.raises(run.TrialRefused, match="GitHub Actions"):
-        run.run_trial(repo, lake, "T-0001", package=studies)
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert not lake.exists(run.started_key("T-0001"))  # refused before the marker
 
 
 def test_an_exploration_trial_cannot_read_past_exploration_even_if_registered(repo, lake, studies):
     register(repo, trial(hypothesis="H-0002", params={"mode": "peek"}))
     with pytest.raises(AccessRefused):
-        run.run_trial(repo, lake, "T-0001", package=studies)
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert lake.exists(run.started_key("T-0001"))  # it started, so it counts
 
 
 def test_a_crash_after_starting_counts_and_keeps_numbers_out(repo, lake, studies):
     register(repo, trial(params={"mode": "crash"}))
     with pytest.raises(ValueError):
-        run.run_trial(repo, lake, "T-0001", package=studies)
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     failed = lake.get("ledger/trials/T-0001.failed.json").decode()
     assert "ValueError" in failed and "1.2345" not in failed
     assert run.pending(repo, lake) == []  # a new card is needed to try again
@@ -378,7 +376,7 @@ def test_a_crash_after_starting_counts_and_keeps_numbers_out(repo, lake, studies
 def test_an_incomplete_report_is_an_error(repo, lake, studies):
     register(repo, trial(params={"mode": "short"}))
     with pytest.raises(ValueError, match="稳健性"):
-        run.run_trial(repo, lake, "T-0001", package=studies)
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
 
 
 def test_a_confirmation_marker_is_written_before_any_read(repo, lake, studies):
@@ -386,28 +384,28 @@ def test_a_confirmation_marker_is_written_before_any_read(repo, lake, studies):
     marker = "ledger/confirmations/U1/H-0002.json"
     lake.put(marker, b"{}")  # as if an earlier run had confirmed it
     with pytest.raises(run.TrialRefused, match="只做一次"):
-        run.run_trial(repo, lake, "T-0001", package=studies)
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert lake.exists(run.started_key("T-0001"))  # counted, and never picked up again
     assert run.pending(repo, lake) == []
 
 
 def test_a_confirmation_trial_reads_with_the_registered_purpose(repo, lake, studies):
     register(repo, trial(hypothesis="H-0002", segment="confirmation", params={"mode": "peek"}))
-    run.run_trial(repo, lake, "T-0001", package=studies)
+    run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert lake.exists("ledger/confirmations/U1/H-0002.json")
 
 
 def test_a_repeat_with_the_same_fingerprints_is_reported_reproducible(repo, lake, studies):
     register(repo, trial())
-    run.run_trial(repo, lake, "T-0001", package=studies)
+    run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     register(repo, trial(repeat_of="T-0001"))
-    done = run.run_trial(repo, lake, "T-0002", package=studies)
+    done = run.run_trial(repo, lake, "T-0002", package=studies, isolation="subprocess")
     assert done.alarms == [] and any("重算一致" in line for line in done.lines)
 
 
 def test_a_synthetic_trial_gets_no_data_interface(repo, lake, studies):
     register(repo, trial(hypothesis="H-0003", segment="synthetic"))
-    run.run_trial(repo, lake, "T-0001", package=studies)
+    run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert "累计试验次数" not in lake.get("derived/trials/T-0001/report.md").decode()
 
 
@@ -415,9 +413,9 @@ def test_a_card_that_cannot_run_is_refused_without_blocking_the_rest(repo, lake,
     register(repo, trial(study="nothere"), trial())
     assert run.pending(repo, lake) == ["T-0001", "T-0002"]
     with pytest.raises(run.TrialRefused, match="不存在"):
-        run.run_trial(repo, lake, "T-0001", package=studies)
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert not lake.exists(run.started_key("T-0001"))
-    run.run_trial(repo, lake, "T-0002", package=studies)
+    run.run_trial(repo, lake, "T-0002", package=studies, isolation="subprocess")
 
 
 # --- found by the independent review of PR #17 -------------------------------
@@ -426,19 +424,19 @@ def test_a_card_that_cannot_run_is_refused_without_blocking_the_rest(repo, lake,
 def test_a_forward_card_cannot_read_the_confirmation_segment(repo, lake, studies):
     register(repo, trial(hypothesis="H-0004", segment="forward", params={"mode": "confirmation"}))
     with pytest.raises(AccessRefused, match="只登记了"):
-        run.run_trial(repo, lake, "T-0001", package=studies)
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert not lake.exists("ledger/confirmations/U1/H-0004.json")
 
 
 def test_a_confirmation_card_cannot_read_forward_data(repo, lake, studies):
     register(repo, trial(hypothesis="H-0004", segment="confirmation", params={"mode": "forward"}))
     with pytest.raises(AccessRefused, match="只登记了"):
-        run.run_trial(repo, lake, "T-0001", package=studies)
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
 
 
 def test_a_forward_card_reads_forward_data(repo, lake, studies):
     register(repo, trial(hypothesis="H-0004", segment="forward", params={"mode": "forward"}))
-    run.run_trial(repo, lake, "T-0001", package=studies)
+    run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
 
 
 def test_a_card_for_a_rejected_hypothesis_is_refused_before_any_marker(repo, lake, studies):
@@ -446,18 +444,22 @@ def test_a_card_for_a_rejected_hypothesis_is_refused_before_any_marker(repo, lak
         f.write(ledger_text(trial(hypothesis="H-0005", segment="confirmation")))
     _merge(repo)
     with pytest.raises(run.TrialRefused, match="rejected"):
-        run.run_trial(repo, lake, "T-0001", package=studies)
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert not lake.exists(run.started_key("T-0001"))
 
 
 def test_an_old_card_whose_study_was_renamed_does_not_block_new_ones(repo, lake, studies):
+    import importlib.util
+
     register(repo, trial())
-    run.run_trial(repo, lake, "T-0001", package=studies)
+    run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     (repo / STUDY_FILE).rename(repo / "src/sqp/research/studies/probe2.py")
-    (Path(sys.modules[studies].__file__).parent / "probe2.py").write_text(PROBE)
+    spec = importlib.util.find_spec(studies)
+    assert spec is not None and spec.submodule_search_locations
+    (Path(next(iter(spec.submodule_search_locations))) / "probe2.py").write_text(PROBE)
     register(repo, trial(study="probe2"))
     assert run.pending(repo, lake) == ["T-0002"]
-    run.run_trial(repo, lake, "T-0002", package=studies)
+    run.run_trial(repo, lake, "T-0002", package=studies, isolation="subprocess")
 
 
 def test_without_a_base_old_cards_are_not_rechecked(cards):
@@ -479,7 +481,7 @@ def test_the_check_only_requires_new_cards_to_be_runnable(cards):
 
 def test_what_the_study_prints_goes_to_the_bucket_not_the_log(repo, lake, studies, capsys):
     register(repo, trial(params={"mode": "print"}))
-    done = run.run_trial(repo, lake, "T-0001", package=studies)
+    done = run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     out = capsys.readouterr()
     assert "1.2345" not in out.out + out.err + "\n".join(done.lines)
     console = lake.get("derived/trials/T-0001/console.log").decode()
@@ -489,13 +491,13 @@ def test_what_the_study_prints_goes_to_the_bucket_not_the_log(repo, lake, studie
 def test_metrics_that_are_not_json_fail_and_are_recorded(repo, lake, studies):
     register(repo, trial(params={"mode": "nan"}))
     with pytest.raises(ValueError):
-        run.run_trial(repo, lake, "T-0001", package=studies)
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert lake.exists("ledger/trials/T-0001.failed.json")
 
 
 def test_the_study_cannot_change_the_registered_params(repo, lake, studies):
     register(repo, trial())
-    run.run_trial(repo, lake, "T-0001", package=studies)
+    run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     completed = json.loads(lake.get(run.completed_key("T-0001")))
     expected = ledger.canonical({"mode": "ok"})
     assert completed["params_sha256"] == __import__("hashlib").sha256(expected).hexdigest()
@@ -503,9 +505,9 @@ def test_the_study_cannot_change_the_registered_params(repo, lake, studies):
 
 def test_a_repeat_with_different_results_raises_an_alarm(repo, lake, studies):
     register(repo, trial(params={"mode": "counter"}))
-    run.run_trial(repo, lake, "T-0001", package=studies)
+    run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     register(repo, trial(params={"mode": "counter"}, repeat_of="T-0001"))
-    done = run.run_trial(repo, lake, "T-0002", package=studies)
+    done = run.run_trial(repo, lake, "T-0002", package=studies, isolation="subprocess")
     assert done.alarms and "不可重现" in done.alarms[0]
 
 
@@ -515,7 +517,9 @@ def test_the_command_line_never_prints_an_error_message(repo, lake, studies, cap
     from sqp import cli
 
     register(repo, trial(params={"mode": "crash"}))
-    monkeypatch.setattr(run, "run_trial", functools.partial(run.run_trial, package=studies))
+    monkeypatch.setattr(
+        run, "run_trial", functools.partial(run.run_trial, package=studies, isolation="subprocess")
+    )
     code = cli.main(["trial", "run", "--repo", str(repo), "--local", str(lake.root)])
     out = capsys.readouterr().out
     assert code == 1 and "ValueError" in out and "1.2345" not in out
@@ -527,7 +531,7 @@ def test_a_repeat_waits_until_its_original_has_finished(repo, lake, studies):
     )
     assert run.pending(repo, lake) == ["T-0001"]
     with pytest.raises(ValueError):
-        run.run_trial(repo, lake, "T-0001", package=studies)
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert run.pending(repo, lake) == []  # T-0002 can never run; it must not fail every day
 
 
@@ -536,7 +540,7 @@ def test_a_repeat_waits_until_its_original_has_finished(repo, lake, studies):
 
 def test_a_verdict_from_the_list_is_printed(repo, lake, studies):
     register(repo, trial(params={"mode": "verdict", "word": "通过"}))
-    done = run.run_trial(repo, lake, "T-0001", package=studies)
+    done = run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert "判定：通过" in done.lines
     assert json.loads(lake.get(run.completed_key("T-0001")))["verdict"] == "通过"
 
@@ -544,14 +548,14 @@ def test_a_verdict_from_the_list_is_printed(repo, lake, studies):
 def test_any_other_verdict_is_an_error_and_never_echoed(repo, lake, studies):
     register(repo, trial(params={"mode": "verdict", "word": "夏普 3.14"}))
     with pytest.raises(ValueError) as error:
-        run.run_trial(repo, lake, "T-0001", package=studies)
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert "3.14" not in str(error.value)
 
 
 def test_a_verdict_that_only_looks_like_one_from_the_list_is_an_error(repo, lake, studies):
     register(repo, trial(params={"mode": "sneaky"}))
     with pytest.raises(ValueError) as error:
-        run.run_trial(repo, lake, "T-0001", package=studies)
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert "3.14" not in str(error.value)
 
 
@@ -563,7 +567,9 @@ def test_an_error_type_made_by_the_study_is_not_named_in_the_log(
     from sqp import cli
 
     register(repo, trial(params={"mode": "named"}))
-    monkeypatch.setattr(run, "run_trial", functools.partial(run.run_trial, package=studies))
+    monkeypatch.setattr(
+        run, "run_trial", functools.partial(run.run_trial, package=studies, isolation="subprocess")
+    )
     code = cli.main(["trial", "run", "--repo", str(repo), "--local", str(lake.root)])
     out = capsys.readouterr().out
     assert code == 1 and "S3_14" not in out and "名字不打印" in out

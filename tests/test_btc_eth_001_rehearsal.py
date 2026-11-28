@@ -210,8 +210,7 @@ def _setup_real_study_repo(
         ROOT / "src/sqp/research/studies/btc_eth_001.py",
         repo / "src/sqp/research/studies/btc_eth_001.py",
     )
-    shutil.copy(ROOT / "src/sqp/research/blind.py", repo / "src/sqp/research/blind.py")
-    shutil.copy(ROOT / "src/sqp/stats.py", repo / "src/sqp/stats.py")
+    tb._copy_locked_framework_files(repo)
     (repo / blind.MANIFEST_PATH).write_text(tb._make_manifest(ref_bytes))
     (repo / "registry/hypotheses/H-0010.toml").write_text(
         tb.HYPOTHESIS_TEMPLATE.format(
@@ -273,7 +272,7 @@ def test_btc_eth_001_synthetic_rehearsal_null_consistent_and_zero_leakage(
     store.put(blind.raw_cache_key(ref), ref_bytes)
 
     seq = tb._append_blind_pair(repo)
-    done = run.run_trial(repo, store, "T-0001")  # real package="sqp.research.studies"
+    done = run.run_trial(repo, store, "T-0001", isolation="subprocess")
     out = capsys.readouterr()
 
     assert done.alarms == []
@@ -318,13 +317,13 @@ def test_btc_eth_001_synthetic_rehearsal_null_consistent_and_zero_leakage(
 
     # Re-running the same trial is refused immediately.
     with pytest.raises(run.TrialRefused, match="已经开始过"):
-        run.run_trial(repo, store, "T-0001")
+        run.run_trial(repo, store, "T-0001", isolation="subprocess")
 
     # Byte-for-byte determinism across an independent store.
     store2 = LocalStore(tmp_path / "store2")
     shutil.copytree(_null_lake_dir, store2.root, dirs_exist_ok=True)
     store2.put(blind.raw_cache_key(ref), ref_bytes)
-    run.run_trial(repo, store2, "T-0001")
+    run.run_trial(repo, store2, "T-0001", isolation="subprocess")
     res2 = json.loads(store2.get("derived/trials/T-0001/result.json"))
     assert res2["metrics"] == metrics
 
@@ -417,7 +416,7 @@ def test_btc_eth_001_synthetic_rehearsal_planted_signal_inconsistent(
     store.put(blind.raw_cache_key(ref), ref_bytes)
 
     tb._append_blind_pair(repo)
-    done = run.run_trial(repo, store, "T-0001")
+    done = run.run_trial(repo, store, "T-0001", isolation="subprocess")
     assert "判定：不一致" in done.lines
     res = json.loads(store.get("derived/trials/T-0001/result.json"))
     blind.assert_no_forbidden_keys(res)

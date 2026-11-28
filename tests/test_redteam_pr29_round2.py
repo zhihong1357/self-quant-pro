@@ -251,7 +251,7 @@ def test_r4_refusal_ledger_keeps_free_text(blind_env, tmp_path, monkeypatch):
     tb._append_blind_pair(root)
     # Invalid dataset name raises ValueError before _authorize -> no refusal record written!
     with pytest.raises(run.BlindTrialFailed) as exc_info:
-        run.run_trial(root, store, "T-0001", package=pkg)
+        run.run_trial(root, store, "T-0001", package=pkg, isolation="subprocess")
     assert isinstance(exc_info.value.__cause__, ValueError)
     assert store.keys("ledger/refusals/") == []
 
@@ -260,7 +260,7 @@ def test_r4_refusal_ledger_keeps_free_text(blind_env, tmp_path, monkeypatch):
     pkg2 = _write_study(tmp_path, monkeypatch, "refusalpkg2", BLIND_VALID_DATASET_REFUSAL_STUDY)
     tb._append_blind_pair(root, trial_tid="T-0002", redo_decision=tb.DECISION_0031)
     with pytest.raises(run.BlindTrialFailed):
-        run.run_trial(root, store, "T-0002", package=pkg2)
+        run.run_trial(root, store, "T-0002", package=pkg2, isolation="subprocess")
     refusal_keys = store.keys("ledger/refusals/")
     assert len(refusal_keys) == 1
     raw_text = store.get(refusal_keys[0]).decode()
