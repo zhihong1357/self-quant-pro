@@ -1,8 +1,8 @@
-# 0033 研究代码子进程沙箱隔离运行（方案 B）、七文件全链路 L4 锁与 PR #30 后续加固
+# 0033 研究代码子进程沙箱隔离运行（方案 B）、九文件全链路 L4 锁与 PR #30 后续加固
 
 - 状态：已接受
 - 日期：2026-11-28
-- 提出：Antigravity（综合模型 A 方案 B 设计包、源码审计修正与模型 B PR #30 终审意见 P1–P6，经所有者拍板采用“7 文件全链路 L4 锁 + 立即并入本 PR 交付”）
+- 提出：Antigravity（综合模型 A 方案 B 设计包、源码审计修正、模型 B PR #30 终审意见 P1–P6 及 PR #31 终审建议 M1，经所有者拍板采用“9 文件全链路 L4 锁 + 并入本 PR 交付”）
 
 ## 背景
 
@@ -15,9 +15,9 @@
 1. **隔离技术路线**：
    - **(a) Linux 原生内核沙箱（采用）**：`sudo -n unshare --net --pid --fork --mount-proc --kill-child=SIGKILL` + `setpriv --reuid=sqp-study --regid=sqp-study --clear-groups --no-new-privs` + `env -i` 白名单 + `python -I -B` + 文件系统 `AF_UNIX` 窄通道（`setgid` `2750` 目录、`0660` 套接字、`accept()` 后立刻 `SO_PEERCRED` 验明对端 UID/GID 并关闭监听套接字、删除套接字路径）。零新第三方依赖、启动 <50 ms、完全穿透 `sudo` 的 `closefrom`、彻底隔离网络与 `/proc` 视图，并在父进程超时或超内存时通过杀子 PID 命名空间 1 号进程原子回收整棵进程树。
    - (b) Docker 容器隔离：需维护镜像构建与冷启动拉取，增加供应链面与故障点，不符合规则 13 简单优先。
-2. **L4 `code_sha256` 锁定范围（所有者拍板选 1）**：
-   - **(a) 7 文件全链路必锁 + 自动算哈希命令（采用）**：盲复现金库批准的 `code_sha256` 必填恰好 7 个文件——`src/sqp/research/studies/<study>.py`、`src/sqp/research/blind.py`、`src/sqp/stats.py`、`src/sqp/research/run.py`、`src/sqp/research/sandbox.py`、`src/sqp/research/worker.py`、`src/sqp/research/ipc.py`；新增 `sqp trial code-hashes <study>` 一键输出规范 JSON，避免手工算错。
-   - (b) 仅锁 3 文件或 6 文件：无法锁死父进程调度器 `run.py` 或沙箱隔离层，若批准签发后有人改松沙箱或 `run.py` 不会触发 L4 失效。
+2. **L4 `code_sha256` 锁定范围（按模型 B 终审 M1 经所有者拍板采用 9 文件全链路必锁）**：
+   - **(a) 9 文件全链路必锁 + 自动算哈希命令（采用）**：盲复现金库批准的 `code_sha256` 必填恰好 9 个文件——研究代码 `src/sqp/research/studies/<study>.py`、比对与统计核（`src/sqp/research/blind.py`、`src/sqp/stats.py`）、调度与隔离三件套（`src/sqp/research/run.py`、`src/sqp/research/sandbox.py`、`src/sqp/research/worker.py`、`src/sqp/research/ipc.py`）以及数据权限门与存储读写层（`src/sqp/data/pit.py`、`src/sqp/storage.py`），整条“取数授权 → 隔离执行 → 统计计算 → 盲比对落盘”链路全部钉死；配合 `sqp trial code-hashes <study>` 一键输出规范 JSON，日常维护零手工出错风险。
+   - (b) 仅锁 3 文件或 7 文件（不含 `pit.py`/`storage.py`）：虽仍有决策 0022 的合并闸门保护，但未把最要害的数据授权器 `pit.py`（`_authorize`/`_refuse`/`table`）与字节来源 `storage.py` 纳入同一份批准指纹，逻辑一致性不如 9 文件全链路必锁。
 
 ## 决定
 
@@ -33,8 +33,8 @@
    - 新增 `src/sqp/research/sandbox.py`（`strict` 与 `subprocess` 统一通信架构；`strict` 模式强制 `sudo -n unshare --net --pid --fork --mount-proc --kill-child=SIGKILL` + `setpriv --reuid=sqp-study --regid=sqp-study --clear-groups --no-new-privs` + `env -i` 白名单 + `2750 setgid` 套接字目录 + `SO_PEERCRED` 校验；墙钟超时 300s、整棵子进程树 `VmRSS` 巡检上限 2 GiB、盲复现 stdout/stderr 直连 `DEVNULL`、普通试验控制台输出有界 256 KiB 异步吸干防管道死锁）。
    - **防降级硬锁**：`run.run_trial` 默认 `isolation="strict"`，`cli.py` 始终按默认 `strict` 运行且不提供任何 CLI 降级参数；`resolve_isolation_mode()` 在非 `LocalStore`（含真实 `GcsStore`）、`GITHUB_WORKFLOW == "trial"` 或存在任何 GCP/OIDC 凭证环境变量时，请求非 `strict` 直接抛 `IsolationPolicyError` 硬拒绝。`strict` 模式下亦禁止非内置 `package` 与 `extra_sys_path`。
    - **前置隔离探针不烧批准**：`run.run_trial` 在写 `started.json` 与调用 `consume_vault_approval` 之前执行 `preflight_check_sandbox()`，真实起探针子进程实测 UID/GID 降权、`NoNewPrivs=1`、独立 PID/`/proc` 命名空间、外网（`1.1.1.1:443`）与云元数据（`169.254.169.254:80`）断连、敏感凭证与 `.git`/`registry` 路径返回拒绝以及白名单外环境变量为空；任一项失败即抛 `TrialRefused` 硬退出且不消耗一次性金库批准。
-3. **升级 L4 为 7 文件全链路必锁并加固工作流**：
-   - 在 `src/sqp/data/pit.py` 中新增 `BLIND_LOCKED_FRAMEWORK_FILES`、`blind_locked_files()` 与 `blind_code_hashes()`，并在 `src/sqp/cli.py` 新增 `sqp trial code-hashes <study> [--from-main]`。
+3. **升级 L4 为 9 文件全链路必锁并加固工作流**：
+   - 在 `src/sqp/data/pit.py` 中新增 `BLIND_LOCKED_FRAMEWORK_FILES`（共 8 个框架核心文件，加研究文件合计 9 个）、`blind_locked_files()` 与 `blind_code_hashes()`，并在 `src/sqp/cli.py` 新增 `sqp trial code-hashes <study> [--from-main]`。
    - 按背景第 3 点加固 `.github/workflows/trial.yml`。
    - 保持现有全部静态 `research-boundary` 规则零削弱，形成“静态允许列表 + Linux 内核进程隔离”双层防线。
 
@@ -43,4 +43,4 @@
 - 现有全部研究（`thin_slice`、`planted_signal`、`first_candidates`、`btc_eth_001`）的函数签名 `run(pit, params)` 与输出结果保持逐字节向后兼容；同时每张试验卡在独立子进程内运行，顺带消除 P6 多卡同进程串扰风险。
 - 本 PR 修改了 1 个冻结文件 `.github/workflows/trial.yml`（已于本决策正文显式写明完整路径），未新增任何第三方依赖，未入库任何第三方派生数值。
 - 生产环境 `trial.yml` 依赖 GitHub `ubuntu-latest` 运行器的免密 `sudo`、`unshare` 与 `setpriv`；若未来运行器环境变化导致隔离失效，前置探针会硬失败并保住一次性金库批准，绝不静默降级。
-- 未来修改 7 个被锁文件中的任意一个后，签发 `H-0010` 或其他盲复现批准前只需运行 `uv run sqp trial code-hashes <study>` 重新生成 `code_sha256` 即可。
+- 未来修改 9 个被锁文件中的任意一个后，签发 `H-0010` 或其他盲复现批准前只需运行 `uv run sqp trial code-hashes <study>` 重新生成 `code_sha256` 即可。

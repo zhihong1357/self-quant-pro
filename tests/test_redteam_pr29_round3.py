@@ -178,6 +178,8 @@ def test_l4_approval_code_sha256_enforced_at_gate(sandbox):
         "src/sqp/research/sandbox.py",
         "src/sqp/research/worker.py",
         "src/sqp/research/ipc.py",
+        "src/sqp/data/pit.py",
+        "src/sqp/storage.py",
     ):
         sandbox.write(rel, (tb.ROOT / rel).read_text())
     sandbox.write(APPROVALS, "")
@@ -217,7 +219,7 @@ def test_l4_approval_code_sha256_enforced_at_gate(sandbox):
 
     # Wrong hash against PR bytes -> refused at gate.
     good_hashes = tb._code_sha256(sandbox.root)
-    assert len(good_hashes) == 7
+    assert len(good_hashes) == 9
     bad_hashes = {**good_hashes, STUDY_PATH: "0" * 64}
     sandbox.write(APPROVALS, tb._ledger_text({**ap_base, "code_sha256": bad_hashes}))
     viols = sandbox.check(base)
@@ -229,26 +231,28 @@ def test_l4_approval_code_sha256_enforced_at_gate(sandbox):
     viols = sandbox.check(base)
     assert any(v.rule == "vault-approval" and "不能包含" in v.message for v in viols)
 
-    # Missing any of the 6 framework locked files -> refused at gate.
+    # Missing any of the 8 framework locked files -> refused at gate.
     for req in (
         "src/sqp/stats.py",
         "src/sqp/research/run.py",
         "src/sqp/research/sandbox.py",
         "src/sqp/research/worker.py",
         "src/sqp/research/ipc.py",
+        "src/sqp/data/pit.py",
+        "src/sqp/storage.py",
     ):
         missing_one = {k: v for k, v in good_hashes.items() if k != req}
         sandbox.write(APPROVALS, tb._ledger_text({**ap_base, "code_sha256": missing_one}))
         viols = sandbox.check(base)
         assert any(v.rule == "vault-approval" and req in v.message for v in viols)
 
-    # Exact 7-file hashes -> passes gate cleanly.
+    # Exact 9-file hashes -> passes gate cleanly.
     sandbox.write(APPROVALS, tb._ledger_text({**ap_base, "code_sha256": good_hashes}))
     assert not any(v.rule in ("vault-approval", "trial-card") for v in sandbox.check(base))
 
 
 def test_l4_approval_not_bound_to_reviewed_code(blind_env, blind_studies):
-    # Runtime: modifying ANY of the 7 locked files after approval refuses before started/used.
+    # Runtime: modifying ANY of the 9 locked files after approval refuses before started/used.
     root, store, _ref, _ = blind_env
     seq = tb._append_blind_pair(root)
     for rel in (
@@ -259,6 +263,8 @@ def test_l4_approval_not_bound_to_reviewed_code(blind_env, blind_studies):
         "src/sqp/research/sandbox.py",
         "src/sqp/research/worker.py",
         "src/sqp/research/ipc.py",
+        "src/sqp/data/pit.py",
+        "src/sqp/storage.py",
     ):
         target = root / rel
         orig = target.read_bytes()

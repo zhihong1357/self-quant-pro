@@ -2,25 +2,25 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
-## 2026-11-28（PR #31）· Antigravity · G2：落地研究代码子进程隔离沙箱（方案 B）、7 文件全链路 L4 锁与 PR #30 遗留项 P1–P6（决策 0033）
+## 2026-11-28（PR #31）· Antigravity · G2：落地研究代码子进程隔离沙箱（方案 B）、9 文件全链路 L4 锁与 PR #30 遗留项 P1–P6（决策 0033）
 
 **进展**
-- PR #29（`883546b`）与 PR #30（`4ec9373`）均已合并进 `main`。模型 B 对 PR #30 一次签字“可合并”，同时提出 1 条批准前必修项 **P1** 及 5 条低优先级/信息项 **P2–P6**；所有者拍板采用 **7 文件全链路 L4 锁**（配套自动算哈希命令）并立即在 PR #31 分两个干净提交交付：
+- PR #29（`883546b`）与 PR #30（`4ec9373`）均已合并进 `main`。模型 B 对 PR #30 一次签字“可合并”，同时提出 1 条批准前必修项 **P1** 及 5 条低优先级/信息项 **P2–P6**；PR #31 首次提交后获模型 B 真实 Linux 内核独立复测并一次签字“可合并”（无必改项），仅提 1 条非阻塞建议 **M1**（明确 `pit.py`/`storage.py` 锁定取舍）。所有者拍板选 **M1 选项 B**，同步升级为 **9 文件全链路 L4 锁**（配套自动算哈希命令）并补齐 `proc_count <= 4` 注释（M3(ii)）：
   - **提交 1（PR #30 收尾：P1 + P3）**：
     - `src/sqp/research/blind.py`：`ComparatorSpec` 新增 `min_max_knowable_time`（`btc_eth_001` 锁定 `2026-11-18T00:00Z`），在静态门禁与运行前预检拦截早于 `CUTOFF` 的同月时间上限，先在基线 `4ec9373` 原样复现模型 B 附录 A（2/2 复现），修复后翻转为 3 条回归测试留在 `tests/test_redteam_pr30.py`。
     - `src/sqp/checks/research.py`：`OTHER_NAMES` 新增 `delete_iceberg` 与 `remote`；`tests/test_research_boundary.py` 逃逸语料扩至 19 条并新增参数化断言 `pyiceberg`/`polars_nanook`/`deltalake` 未安装。
-  - **提交 2（方案 B：Linux 原生子进程隔离沙箱 + 7 文件 L4 锁 + 决策 0033）**：
+  - **提交 2–4（方案 B：Linux 原生子进程隔离沙箱 + 9 文件 L4 锁 + 决策 0033）**：
     - 新增 `src/sqp/research/ipc.py`（5 字节二进制分帧、单向 LZ4 Arrow IPC 仅父→子传表、子→父有界严格 JSON 禁 `NaN`/`Inf`/重复键/嵌套 >10/节点 >50,000/内置子类、严格内置与已知框架异常类白名单封死 F4/F9 异常名泄露）。
     - 新增 `src/sqp/research/worker.py`（`python -I -B -m sqp.research.worker`，清除 `SQP_*` 环境变量、`chdir` 至私密临时目录、施加 `RLIMIT_CORE/FSIZE/NOFILE/AS` 及 `strict` 专用 `RLIMIT_NPROC=64`，仅提供无凭据 `ProxyPointInTime.table(...)`）。
     - 新增 `src/sqp/research/sandbox.py`（`strict` 与 `subprocess` 共享同一 `AF_UNIX` 窄通道；`strict` 模式执行 `sudo -n unshare --net --pid --fork --mount-proc --kill-child=SIGKILL` + `setpriv --reuid=sqp-study --regid=sqp-study --clear-groups --no-new-privs` + `env -i` 白名单 + `2750 setgid` IPC 目录 + `SO_PEERCRED` 验权 + accept 后即删 socket；墙钟 300s 超时与整树 `VmRSS <= 2 GiB` 巡检并原子杀子 PID 命名空间；非 `LocalStore`/`GITHUB_WORKFLOW=trial`/含云凭证环境变量硬拒降级；前置隔离自检探针 `preflight_check_sandbox()` 在写 `started.json` 与 `consume_vault_approval` 之前执行，失败不烧批准）。
-    - 接入 `src/sqp/research/run.py`（完全移除进程内研究调用，默认 `isolation="strict"`，顺带解决 P6 多卡同进程问题）；`src/sqp/data/pit.py` 升级 L4 为 **7 文件全链路必锁**（研究代码 + `blind.py` + `stats.py` + `run.py` + `sandbox.py` + `worker.py` + `ipc.py`）；`src/sqp/cli.py` 新增 `sqp trial code-hashes <study> [--from-main]` 且 `sqp trial run` 无任何降级开关。
-    - 按规则 5 在 `docs/decisions/0033-study-subprocess-isolation.md` 正文显式写明冻结文件 `.github/workflows/trial.yml` 并加固工作流（建低权用户 `sqp-study`、锁死云凭证 `0600` 与 `$RUNNER_TEMP`/`~/.config/gcloud` `0700`、对 `.git` 与 `registry` 设 `go-rwx`、仅对 `.venv`/`src`/`uv` Python 根设最小遍历 `o+x` 与只读 `o+rX`）。
+    - 接入 `src/sqp/research/run.py`（完全移除进程内研究调用，默认 `isolation="strict"`，顺带解决 P6 多卡同进程问题）；`src/sqp/data/pit.py` 升级 L4 为 **9 文件全链路必锁**（研究代码 + `blind.py` + `stats.py` + `run.py` + `sandbox.py` + `worker.py` + `ipc.py` + `pit.py` + `storage.py`）；`src/sqp/cli.py` 新增 `sqp trial code-hashes <study> [--from-main]` 且 `sqp trial run` 无任何降级开关。
+    - 按规则 5 在 `docs/decisions/0033-study-subprocess-isolation.md` 正文显式写明冻结文件 `.github/workflows/trial.yml` 并加固工作流（建低权用户 `sqp-study`、锁死云凭证 `0600` 与 `$RUNNER_TEMP`/`~/.config/gcloud` `0700`、对 `.git` 与 `registry` 设 `go-rwx`、`$GITHUB_WORKSPACE` 仅遍历不可列目录、仅对 `.venv`/`src`/`uv` Python 根设最小遍历 `o+x` 与只读 `o+rX`）。
     - 记录 **P2 / P4 / P5**：`btc_eth_001` 剔除跨缺口滞后对是对第二代字面代码的有意方法学修正（OKX 参考零缺口差异为 0，币安有缺口时在盲报告披露 `*_dropped_lag_pairs`）；第二代 `T0001` 的 `code_revision 5aae4ad` 从未推送至 GitHub，`e992b10` 是首发合并提交且三个指纹吻合；起草 `H-0010` 假说卡时须预先写明两条近零准则受跨交易所噪声发生布尔翻转时的预设解读规则（P5）。
     - 新增 `tests/test_sandbox_ipc.py` 与 `tests/test_sandbox_redteam_matrix.py`（故意绕过静态 `research-boundary`，在真实 `subprocess` 与真实 `strict` 内核沙箱中全面实测 R1–R4 全部攻击族、网络/元数据断连、凭证/继承目录/procfs 阻断、慢速帧/死循环超时强杀与既有 4 个研究逐字节回归）。
 
 **下一步**
-- 交付《审查包 B · PR #31》供模型 B 独立终审，确认 GitHub CI（含真实 `strict` 内核沙箱测试）与模拟门禁全绿后，由所有者以 merge commit 合并 PR #31。
-- 待 PR #31 合并且 2026-12 月初 2026-11 币安月度归档同步整理入桶后，开小 PR 登记 `H-0010`（记得写入 P5 预设解读规则）、运行 `uv run sqp trial code-hashes btc_eth_001 --from-main` 生成 7 文件 `code_sha256` 一次性金库批准与试验卡，在完整 `strict` 沙箱下完成首次真实盲复现验收进 G3。
+- PR #31 的 GitHub CI 全绿后，由所有者以 **Create a merge commit** 合并进 `main`。
+- 待 PR #31 合并且 2026-12 月初 2026-11 币安月度归档同步整理入桶后，开小 PR 登记 `H-0010`（记得写入 P5 预设解读规则）、运行 `uv run sqp trial code-hashes btc_eth_001 --from-main` 生成 9 文件 `code_sha256` 一次性金库批准与试验卡，在完整 `strict` 沙箱下完成首次真实盲复现验收进 G3。
 
 **踩到的坑**
 - 非 root 父进程直接对 `sudo` 子进程调用 `proc.kill()` 只会杀死 `sudo` 而不触发 `unshare --kill-child`，导致孙进程存活并挂死管道；改为先对 `SO_PEERCRED` 拿到的子 PID 命名空间 1 号进程（宿主机 PID）执行 `sudo -n kill -9`（内核原子 SIGKILL 整棵子命名空间进程树），再扫 `/proc` 子树兜底，15ms 内干净退出无孤儿。

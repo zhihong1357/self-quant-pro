@@ -230,7 +230,7 @@ def test_cli_exposes_no_isolation_downgrade_flag_and_supports_code_hashes(capsys
     printed = json.loads(capsys.readouterr().out)
     expected = blind_code_hashes(ROOT, "btc_eth_001")
     assert printed == expected
-    assert len(printed) == 7
+    assert len(printed) == 9
     assert set(printed) == {
         "src/sqp/research/studies/btc_eth_001.py",
         *BLIND_LOCKED_FRAMEWORK_FILES,

@@ -639,6 +639,8 @@ def preflight_check_sandbox(
             raise IsolationPreflightError("隔离探针未正确降权至低权用户")
         if report.get("no_new_privs") != 1:
             raise IsolationPreflightError("隔离探针未开启 PR_SET_NO_NEW_PRIVS")
+        # Steady-state inside the private PID/proc namespace is 1 (only the worker itself);
+        # <= 4 leaves small headroom for transient helper processes while catching host /proc leaks.
         if report.get("pid") != 1 or int(report.get("proc_count", 99)) > 4:
             raise IsolationPreflightError("隔离探针未运行在独立的 PID/proc 命名空间中")
         if report.get("net_blocked") is not True or report.get("metadata_blocked") is not True:
