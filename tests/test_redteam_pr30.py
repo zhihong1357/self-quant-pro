@@ -82,7 +82,7 @@ def test_p1_early_max_knowable_time_refused_at_gate_and_preflight(
 
     # Runtime preflight refuses before started.json or approval consumption.
     with pytest.raises(run.TrialRefused, match="早于研究读取截止"):
-        run.run_trial(repo, store, "T-0001")
+        run.run_trial(repo, store, "T-0001", isolation="subprocess")
     assert not store.exists(run.started_key("T-0001"))
     assert not store.exists(approval_used_key(seq))
 
@@ -92,6 +92,6 @@ def test_p1_control_exact_cutoff_is_consistent(
 ) -> None:
     exact = btc_eth_001.CUTOFF.strftime("%Y-%m-%dT%H:%M:%SZ")  # 2026-11-18T00:00:00Z
     repo, store, seq = _blind_run(tmp_path, monkeypatch, lake, exact)
-    done = run.run_trial(repo, store, "T-0001")
+    done = run.run_trial(repo, store, "T-0001", isolation="subprocess")
     assert "判定：一致" in done.lines
     assert store.exists(approval_used_key(seq))

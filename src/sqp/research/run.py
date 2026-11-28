@@ -22,18 +22,15 @@ Whatever the study prints is captured into `derived/trials/<T>/console.log`.
 from __future__ import annotations
 
 import builtins
-import contextlib
 import copy
 import hashlib
-import importlib
-import io
 import json
 import os
 import sys
 import tomllib
 import urllib.error
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -52,7 +49,7 @@ from sqp.data.pit import (
     dataset_window_ready,
     parse_iso_utc,
 )
-from sqp.research import blind, trials
+from sqp.research import blind, ipc, sandbox, trials
 from sqp.research.studies import SECTIONS, VERDICTS, BlindMetrics
 from sqp.storage import ObjectExists, Store
 
@@ -91,6 +88,7 @@ def error_name(exc: BaseException) -> str:
         IntegrityError,
         TrialRefused,
         BlindTrialFailed,
+        ipc.ProtocolError,
         urllib.error.URLError,
         urllib.error.HTTPError,
     ):
@@ -238,53 +236,6 @@ def _preflight_readiness(store: Store, params: dict, *, required: bool = False) 
         raise TrialRefused(f"数据还没到齐，本次未开始、未消耗批准：缺少 {preview}{more}")
 
 
-@contextlib.contextmanager
-def _silence_os_fds():
-    """Redirect OS fd 1 & 2 to /dev/null during blind study execution (catches Rust/C output)."""
-    saved: list[tuple[int, int]] = []
-    devnull: int | None = None
-    try:
-        try:
-            devnull = os.open(os.devnull, os.O_WRONLY)
-            for fd in (1, 2):
-                saved.append((fd, os.dup(fd)))
-                os.dup2(devnull, fd)
-        except OSError:
-            pass
-        yield
-    finally:
-        for fd, copy_fd in saved:
-            with contextlib.suppress(OSError):
-                os.dup2(copy_fd, fd)
-            with contextlib.suppress(OSError):
-                os.close(copy_fd)
-        if devnull is not None:
-            with contextlib.suppress(OSError):
-                os.close(devnull)
-
-
-def _invoke_study(
-    package: str,
-    study_name: str,
-    pit: PointInTime | None,
-    params: dict,
-    console: io.StringIO,
-    *,
-    silence_fds: bool,
-) -> object:
-    """Import and run study code with captured output.
-
-    In-process isolation relies solely on the static `research-boundary` check;
-    true runtime isolation from runner locals would require a subprocess.
-    """
-    study = importlib.import_module(f"{package}.{study_name}")
-    with contextlib.redirect_stdout(console), contextlib.redirect_stderr(console):
-        if silence_fds:
-            with _silence_os_fds():
-                return study.run(pit, params)
-        return study.run(pit, params)
-
-
 def run_trial(
     repo_root: Path,
     store: Store,
@@ -293,6 +244,8 @@ def run_trial(
     package: str = PACKAGE,
     cache_dir: Path | None = None,
     fetch: Callable[[str], bytes] | None = None,
+    isolation: str = "strict",
+    sandbox_config: sandbox.SandboxConfig | None = None,
 ) -> Finished:
     if not trials.TRIAL_ID.match(tid):
         raise TrialRefused(f"试验编号不对：{tid!r}")
@@ -315,6 +268,7 @@ def run_trial(
     ref: blind.InheritedRef | None = None
     ref_bytes: bytes | None = None
     limit_dt: datetime | None = None
+    extra_sys_path: str | None = None
     # Pre-flight: every check before started.json leaves the card & one-time approval intact.
     try:
         if is_blind:
@@ -355,8 +309,21 @@ def run_trial(
                 if msg == "批准锁定的代码已改动":
                     raise TrialRefused(f"前置检查失败，本次未开始、未消耗批准：{msg}") from None
                 raise TrialRefused(msg) from None
+
+        resolved_mode = sandbox.resolve_isolation_mode(isolation, store=store)
+        if package != PACKAGE:
+            if resolved_mode == "strict":
+                raise sandbox.IsolationPolicyError(
+                    "strict 隔离模式只允许运行内置研究包 sqp.research.studies，禁止自定义导入路径"
+                )
+            extra_sys_path = sandbox.resolve_package_root(package)
+        base_cfg = sandbox_config or sandbox.SandboxConfig()
+        cfg = replace(base_cfg, mode=resolved_mode, blind_mode=is_blind)
+        sandbox.preflight_check_sandbox(cfg, repo_root)
     except TrialRefused:
         raise
+    except (sandbox.IsolationPolicyError, sandbox.IsolationPreflightError) as exc:
+        raise TrialRefused(f"前置检查失败，本次未开始、未消耗批准：{exc}") from None
     except Exception as exc:
         raise TrialRefused(f"前置检查失败，本次未开始、未消耗批准：{error_name(exc)}") from None
 
@@ -413,9 +380,23 @@ def run_trial(
             vault_receipt=vault_receipt,
             max_knowable_time=limit_dt if is_blind else None,
         )
-    console = io.StringIO()
+    console_text = ""
     try:
-        raw_result = _invoke_study(package, trial.study, pit, params, console, silence_fds=is_blind)
+        try:
+            iso = sandbox.run_study_isolated(
+                package=package,
+                study=trial.study,
+                pit=pit,
+                params=params,
+                config=cfg,
+                repo_root=repo_root,
+                extra_sys_path=extra_sys_path,
+            )
+        except sandbox.SandboxStudyError as study_err:
+            console_text = study_err.console
+            raise study_err.cause from None
+        console_text = iso.console
+        raw_result = iso.value
         if is_blind:
             if type(raw_result) is not BlindMetrics:
                 raise TypeError("盲复现研究必须返回内置 BlindMetrics")
@@ -456,11 +437,11 @@ def run_trial(
         failed = {**stamp, "at": _now(), "error": error_name(exc), **_run_info()}
         store.put(f"{LEDGER_PREFIX}{tid}.failed.json", ledger.canonical(failed), content_type=JSON)
         if not is_blind:
-            _keep_console(store, tid, console)
+            _keep_console(store, tid, console_text)
             raise
         raise BlindTrialFailed("盲复现运行失败") from exc
     if not is_blind:
-        _keep_console(store, tid, console)
+        _keep_console(store, tid, console_text)
     store.put(f"{DERIVED_PREFIX}{tid}/result.json", result, content_type=JSON)
     store.put(
         f"{DERIVED_PREFIX}{tid}/report.md", report, content_type="text/markdown; charset=utf-8"
@@ -501,9 +482,9 @@ def run_trial(
     return done
 
 
-def _keep_console(store: Store, tid: str, console: io.StringIO) -> None:
+def _keep_console(store: Store, tid: str, text: str) -> None:
     """What the study printed goes to the private bucket, never to the public log."""
-    if text := console.getvalue():
+    if text:
         store.put(
             f"{DERIVED_PREFIX}{tid}/console.log",
             text.encode(),

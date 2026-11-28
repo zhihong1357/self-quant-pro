@@ -274,6 +274,19 @@ def _trial_run(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _trial_code_hashes(args: argparse.Namespace) -> int:
+    from sqp.data.pit import blind_code_hashes
+
+    root = Path(args.repo).resolve()
+    try:
+        hashes = blind_code_hashes(root, args.study, from_main=args.from_main)
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"无法计算 7 文件哈希：{exc}")
+        return 2
+    print(json.dumps(hashes, indent=2, sort_keys=True))
+    return 0
+
+
 _error_name = run.error_name
 
 
@@ -410,6 +423,18 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--repo", default=".", help="读哪个仓库的试验账本和存储配置")
     r.add_argument("--local", help="用这个本机目录，而不是谷歌云存储桶")
     r.set_defaults(func=_trial_run)
+    h = trial_sub.add_parser(
+        "code-hashes",
+        help="生成盲复现金库批准所需的 7 文件 code_sha256 JSON（决策 0033）",
+    )
+    h.add_argument("study", help="研究名称，例如 btc_eth_001")
+    h.add_argument("--repo", default=".", help="仓库目录，默认当前目录")
+    h.add_argument(
+        "--from-main",
+        action="store_true",
+        help="从 refs/remotes/origin/main 读取 7 个文件字节而不是工作区",
+    )
+    h.set_defaults(func=_trial_code_hashes)
 
     args = parser.parse_args(argv)
     return args.func(args)

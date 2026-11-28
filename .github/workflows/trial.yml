@@ -51,6 +51,52 @@ jobs:
         with:
           workload_identity_provider: ${{ steps.cfg.outputs.provider }}
           project_id: ${{ steps.cfg.outputs.project }}
+      - name: 加固隔离环境（低权用户、锁死凭证与继承目录，决策 0033）
+        run: |
+          set -euo pipefail
+          # 1. 创建无登录、无家目录、无 sudo 权限的专用低权用户 sqp-study
+          if ! id -u sqp-study >/dev/null 2>&1; then
+            sudo useradd --system --no-create-home --shell /usr/sbin/nologin sqp-study
+          fi
+          # 2. 锁死所有云凭证文件与运行器临时目录，仅父进程 runner 可读
+          for cred in "${GOOGLE_APPLICATION_CREDENTIALS:-}" "${CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE:-}" "${GOOGLE_GHA_CREDS_PATH:-}" "$GITHUB_WORKSPACE"/gha-creds-*.json; do
+            if [ -n "$cred" ] && [ -f "$cred" ]; then
+              chmod 0600 "$cred"
+            fi
+          done
+          [ -d "${RUNNER_TEMP:-}" ] && chmod 0700 "$RUNNER_TEMP"
+          [ -d "$HOME/.config/gcloud" ] && chmod -R go-rwx "$HOME/.config/gcloud"
+          # 3. 仅开放通往 .venv、src 与 uv Python 的目录遍历权（o+x，不开放列目录）与三处只读权
+          PY_REAL="$(uv run python -c 'import sys; from pathlib import Path; print(Path(sys.executable).resolve())')"
+          PY_ROOT="$(uv run python -c 'import sys; from pathlib import Path; print(Path(sys.executable).resolve().parents[1])')"
+          uv run python - "$PY_ROOT" <<'PY'
+          import os, stat, sys
+          from pathlib import Path
+
+          def grant_traverse(path: Path) -> None:
+              cur = path
+              while cur != cur.parent:
+                  if cur.is_dir():
+                      mode = cur.stat().st_mode
+                      if not (mode & stat.S_IXOTH):
+                          os.chmod(cur, mode | stat.S_IXOTH)
+                  cur = cur.parent
+
+          workspace = Path.cwd().resolve()
+          py_root = Path(sys.argv[1]).resolve()
+          for target in (workspace / ".venv", workspace / "src", py_root):
+              grant_traverse(target.parent)
+          PY
+          chmod go-rw,o+x "$GITHUB_WORKSPACE"
+          chmod -R o+rX,go-w .venv src
+          if [ -O "$PY_ROOT" ]; then
+            chmod -R o+rX,go-w "$PY_ROOT"
+          elif ! sudo -n -u sqp-study test -x "$PY_REAL"; then
+            sudo chmod -R o+rX "$PY_ROOT"
+          fi
+          # 4. 隐藏 .git 与 registry（含 inherited 历史基线与 ledger），仅父进程 runner 可读
+          [ -d ".git" ] && chmod -R go-rwx .git
+          [ -d "registry" ] && chmod -R go-rwx registry
       - name: 跑试验
         env:
           TRIAL: ${{ inputs.trial }}

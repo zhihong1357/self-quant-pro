@@ -112,7 +112,7 @@ def test_f1_quality_and_counts_are_an_unbounded_value_channel(blind_env, tmp_pat
     pkg = _write_study(tmp_path, monkeypatch, "leakpkg", LEAKY_STUDY)
     tb._append_blind_pair(root)
     with pytest.raises(run.BlindTrialFailed) as exc_info:
-        run.run_trial(root, store, "T-0001", package=pkg)
+        run.run_trial(root, store, "T-0001", package=pkg, isolation="subprocess")
     assert isinstance(exc_info.value.__cause__, ValueError)
     assert not store.exists("derived/trials/T-0001/result.json")
     assert not store.exists("derived/trials/T-0001/report.md")
@@ -162,7 +162,7 @@ def test_f2_bad_threshold_param_burns_one_time_approval(blind_env, blind_studies
     seq = tb._append_blind_pair(root, params={**tb.VALID_BLIND_PARAMS, "max_delta_se": 1.5})
     assert _static_problems(root, "T-0001")  # static gate rejects it!
     with pytest.raises(run.TrialRefused):
-        run.run_trial(root, store, "T-0001", package=blind_studies)
+        run.run_trial(root, store, "T-0001", package=blind_studies, isolation="subprocess")
     assert not store.exists(approval_used_key(seq))  # one-time approval preserved
     assert not store.exists(run.started_key("T-0001"))  # card not burned
 
@@ -175,7 +175,7 @@ def test_f2_bad_threshold_param_burns_one_time_approval(blind_env, blind_studies
     )
     assert any("未登记" in msg for msg in _static_problems(root, "T-0002"))
     with pytest.raises(run.TrialRefused):
-        run.run_trial(root, store, "T-0002", package=blind_studies)
+        run.run_trial(root, store, "T-0002", package=blind_studies, isolation="subprocess")
     assert not store.exists(approval_used_key(seq2))
     assert not store.exists(run.started_key("T-0002"))
 
@@ -189,7 +189,7 @@ def test_f3_readiness_preflight_silently_skipped(blind_env, blind_studies):
     probs = _static_problems(root, "T-0001")
     assert any("required_dataset" in m for m in probs)
     with pytest.raises(run.TrialRefused):
-        run.run_trial(root, store, "T-0001", package=blind_studies)
+        run.run_trial(root, store, "T-0001", package=blind_studies, isolation="subprocess")
     assert not store.exists(run.started_key("T-0001"))
     assert not store.exists(approval_used_key(seq))
 
@@ -211,7 +211,7 @@ def test_f4_failed_json_keeps_dynamic_type_name(blind_env, tmp_path, monkeypatch
     pkg = _write_study(tmp_path, monkeypatch, "typepkg", TYPE_NAME_STUDY)
     tb._append_blind_pair(root)
     with pytest.raises(run.BlindTrialFailed) as info:
-        run.run_trial(root, store, "T-0001", package=pkg)
+        run.run_trial(root, store, "T-0001", package=pkg, isolation="subprocess")
     failed = json.loads(store.get("ledger/trials/T-0001.failed.json"))
     assert "LEAK_0_0123" not in failed["error"]
     assert "名字不打印" in failed["error"]
@@ -262,12 +262,12 @@ def test_f5_format_string_bypasses_boundary_and_fakes_replication(blind_env, tmp
     # Static gate blocks `.format` and `.format_map`.
     assert boundary._scan(STUDY_PATH, FAKE_STUDY)
     assert boundary._scan(STUDY_PATH, 'def run(pit, p):\n    return "{a}".format_map({"a": 1})\n')
-    # Defense in depth: even if static check were bypassed, study runs in an isolated frame
-    # without `ref_bytes` in `f_back.f_locals`, so it cannot fake "一致".
+    # Defense in depth: even if static check were bypassed, study runs in an isolated process
+    # without `ref_bytes` or `_vault_receipt`, so it cannot fake "一致".
     pkg = _write_study(tmp_path, monkeypatch, "fakepkg", FAKE_STUDY)
     tb._append_blind_pair(root)
     with pytest.raises(run.BlindTrialFailed):
-        run.run_trial(root, store, "T-0001", package=pkg)
+        run.run_trial(root, store, "T-0001", package=pkg, isolation="subprocess")
     assert not store.exists("derived/trials/T-0001/result.json")
 
 
@@ -385,6 +385,7 @@ def test_f9_public_log_carries_study_chosen_error_type(blind_env, tmp_path, monk
     root, store, _ref, _ = blind_env
     pkg = _write_study(tmp_path, monkeypatch, "choicepkg", CHOICE_STUDY)
     monkeypatch.setitem(run.run_trial.__kwdefaults__, "package", pkg)
+    monkeypatch.setitem(run.run_trial.__kwdefaults__, "isolation", "subprocess")
     tb._append_blind_pair(root)
     assert cli._run_one(root, store, "T-0001") == 1
     out = capsys.readouterr().out
@@ -493,7 +494,7 @@ def test_f10b_blind_study_reads_past_max_knowable_time(blind_env, tmp_path, monk
     pkg = _write_study(tmp_path, monkeypatch, "beyondpkg", BEYOND_STUDY)
     tb._append_blind_pair(root)  # max_knowable_time = 2026-11-18T00:00:00Z
     with pytest.raises(run.BlindTrialFailed) as exc_info:
-        run.run_trial(root, store, "T-0001", package=pkg)
+        run.run_trial(root, store, "T-0001", package=pkg, isolation="subprocess")
     assert isinstance(exc_info.value.__cause__, TypeError)
     assert not store.exists("derived/trials/T-0001/result.json")
 
@@ -531,7 +532,7 @@ def test_f1b_str_subclass_injects_free_text_into_report(blind_env, tmp_path, mon
     pkg = _write_study(tmp_path, monkeypatch, "injectpkg", INJECT_STUDY)
     tb._append_blind_pair(root)
     with pytest.raises(run.BlindTrialFailed) as exc_info:
-        run.run_trial(root, store, "T-0001", package=pkg)
+        run.run_trial(root, store, "T-0001", package=pkg, isolation="subprocess")
     assert isinstance(exc_info.value.__cause__, ValueError)
     assert not store.exists("derived/trials/T-0001/report.md")
 
