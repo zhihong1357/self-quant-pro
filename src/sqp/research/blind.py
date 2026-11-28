@@ -142,6 +142,7 @@ class ComparatorSpec:
     allowed_params: frozenset[str]
     max_delta_se: float = DEFAULT_MAX_DELTA_SE
     max_sample_diff_ratio: float = DEFAULT_MAX_SAMPLE_DIFF_RATIO
+    min_max_knowable_time: datetime | None = None
 
 
 def raw_cache_key(ref: InheritedRef) -> str:
@@ -628,6 +629,7 @@ COMPARATOR_SPECS: dict[str, ComparatorSpec] = {
                 "max_sample_diff_ratio",
             }
         ),
+        min_max_knowable_time=datetime(2026, 11, 18, 0, 0, tzinfo=UTC),
     ),
 }
 
@@ -692,6 +694,16 @@ def validate_params(
                     f"盲复现 max_knowable_time 所在月份 ({kt_month}) "
                     f"早于 required_end_month ({end_month})"
                 )
+
+    if (
+        max_knowable_time is not None
+        and spec.min_max_knowable_time is not None
+        and max_knowable_time < spec.min_max_knowable_time
+    ):
+        found.append(
+            f"盲复现 max_knowable_time 早于研究读取截止 {spec.min_max_knowable_time.isoformat()}"
+            "（早于它会在开始后被拒并烧掉批准）"
+        )
 
     if "max_delta_se" in params:
         v = params["max_delta_se"]

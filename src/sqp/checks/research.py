@@ -109,6 +109,8 @@ OTHER_NAMES = frozenset(
         "CredentialProviderAzure",
         "CredentialProviderFunction",
         "DeltaLake",  # preventive: Delta table scan/write entry point
+        "delete_iceberg",  # polars Iceberg row deletion targeting external/cloud tables
+        "remote",  # polars LazyFrame.remote() dispatches queries to remote clusters
         "plugins",
         "register_plugin_function",
         "ForwardRef",
