@@ -18,7 +18,7 @@ predictions = [
   "主要预测（迁移一致）：在 Binance U 本位永续合约（BTCUSDT、ETHUSDT、SOLUSDT）上按与 myquant@e992b10 对齐的口径重算三组检验（daily_btc_eth、daily_btc_sol、hourly_btc_eth），整体定性结论（supported = false）、三组 Holm 校正判定及成本闸自助法判定与第二代冻结对照一致，三组无符号 ΔSE ≤ 1.0 且样本量差 ≤ 5%。",
   "推论（跨交易所稳健性）：即使由 OKX 换为 Binance 永续合约，主流币间缺乏扣成本后可交易的滞后线性传导这一实质结论依然成立。",
 ]
-falsification = "若整体定性结论（supported）或三组 Holm 校正判定与第二代不一致，或任一组无符号 ΔSE > 1.0，或样本量差 > 5%，则判为实质不一致，停止进 G3 并逐项排查数据清洗、窗口对齐或统计实现差异。"
+falsification = "除两条以 0 为分界线的近零准则（holdout_oos_incremental_r_squared_above_0 与 net_daily_edge_after_costs_positive）外，任一比对项不一致——包括整体定性结论（supported）、三组 Holm 校正判定、成本闸自助法判定、另外两条主准则（holm_adjusted_primary_p_below_0.05 与 primary_partial_r_squared_at_least_0.005）、任一组无符号 ΔSE > 1.0 或样本量差 > 5%——即为实质不一致，停止进 G3 并逐项排查数据清洗、窗口对齐或统计实现差异。"
 prior = 0.05
 
 [registration]
@@ -28,11 +28,14 @@ min_effect_sharpe = 2.90
 test_plan = """
 严格走决策 0031、0032、0033 定义的盲复现通道（mode = "blind_replication"）与 Linux 内核隔离沙箱（isolation = "strict"），读取 U1 截至 2026-11-18T00:00:00Z 的 um-klines-1h（BTCUSDT、ETHUSDT、SOLUSDT，覆盖 2023-01 至 2026-11）。方法与 myquant@e992b10 的 run_trial.py 逐项对齐：16:00 UTC 开盘锚定日线（24 根完整 1h K 线聚合、不前向填充）；逐品种相邻对数收益并剔除跨缺口滞后对（有意方法学修正，见 PR #31 交接记录 P2）；Householder QR OLS + Bartlett 核固定滞后 Newey-West HAC（日频 5、小时频 12，双侧正态 p 值）；Holm 3 组校正；含清洗与 1 天禁运期的向前滚动样本外评估（label_end = decision_time + 2 天）；0.05% 单边 / 0.10% 翻仓吃单成本闸与循环分块自助法均值检验（块长 10、2000 次、种子 42）。
 
-【预设解读规则（PR #30 审查项 P5，在看到任何 Binance 真实盲结果之前写死）】
-比对器（src/sqp/research/blind.py）已冻结锁定，判定 verdict = "一致" 要求全部四条布尔准则、整体 supported、成本闸自助法判定一致，且三组 ΔSE ≤ 1.0、样本量差 ≤ 5%。由于第二代参考结果中两条以 0 为分界线的准则——holdout_oos_incremental_r_squared_above_0 与 net_daily_edge_after_costs_positive——数值贴近 0，OKX 与 Binance 之间的跨交易所微小收盘价差可能导致这两项中一项或两项发生布尔翻转，从而使严格比对器返回 verdict = "不一致"。事先写明解读边界，禁止事后临时改口径：
-1. 若 verdict = "一致"：迁移验收 A 直接通过。
-2. 若 verdict = "不一致"，但盲报告明确显示：整体 supported、三组 Holm 校正判定、成本闸自助法判定、另外两条主准则（holm_adjusted_primary_p_below_0.05 与 primary_partial_r_squared_at_least_0.005）、三组 ΔSE ≤ 1.0 以及样本量差 ≤ 5% 全部吻合，唯一差异仅出现在上述两条以 0 为分界线的近零准则布尔翻转上——则记录为“跨交易所边界性不一致（实质结论复现成立，非代码移植错误）”，由所有者在 G2 验收决策中拍板是否接受迁移验收 A。
-3. 若除上述两条近零准则外出现任何其他不一致（包括任一组 ΔSE > 1.0、样本量差 > 5%、Holm 判定或整体 supported 不一致）：视为实质不一致，不得通过 G2 验收，必须追查根因。
+【预设解读规则（PR #30 审查项 P5 及模型 B R1/R2，在看到任何 Binance 真实盲结果之前写死）】
+比对器（src/sqp/research/blind.py）已冻结锁定，判定 verdict = "一致" 要求全部四条布尔准则、整体 supported、成本闸自助法判定一致，且三组 ΔSE ≤ 1.0、样本量差 ≤ 5%。由于第二代参考结果中两条以 0 为分界线的准则——holdout_oos_incremental_r_squared_above_0 与 net_daily_edge_after_costs_positive——数值贴近 0，OKX 与 Binance 之间的跨交易所微小收盘价差（以及有意的跨缺口滞后对剔除修正 P2）可能导致这两项中一项或两项发生布尔翻转，从而使严格比对器返回 verdict = "不一致"；且盲报告严格不披露原始数值，事后不存在新增信息供人工裁量。事先机械写死解读结论，禁止事后临时改口径：
+1. 若 verdict = "一致"（failure_reasons 为空）：迁移验收 A 直接通过。
+2. 若 verdict = "不一致"，但 failure_reasons 非空且其中每一项均属于以下两者之一——
+   - criterion:holdout_oos_incremental_r_squared_above_0:FAIL_CRITERION_MISMATCH
+   - criterion:net_daily_edge_after_costs_positive:FAIL_CRITERION_MISMATCH
+   （意味着整体 supported、三组 Holm 校正判定、成本闸自助法判定、另外两条主准则、三组无符号 ΔSE ≤ 1.0 与样本量差 ≤ 5% 全部吻合）：事先写定**视为通过迁移验收 A，并在 G2 验收决策中附注边界性不一致**。同时必须记录 panel_quality.daily_dropped_lag_pairs：若该值 > 0，差异可能部分源自有意的缺口处理修正（P2），标注为“跨交易所或缺口处理导致的边界性不一致”；若为 0，标注为“跨交易所边界性不一致”。
+3. 若 failure_reasons 包含上述两条之外的任一比对项不一致（包括整体 supported、三组 Holm 校正判定、成本闸自助法判定、另外两条主准则、任一组无符号 ΔSE > 1.0 或样本量差 > 5%）：视为实质不一致，不得通过 G2 验收，必须停止进 G3 并逐项追查根因。
 """
 literature_exposure = "本假说族 crypto.cross-asset-transmission 已在第二代 myquant（T0001 / H0001，提交 e992b10 / feb6a07）于 2023-01 至 2026-11-18 的 OKX 永续合约数据上完成计算并否定，已在 U1.toml [exposure] families_burned 中声明（burned_through = 2026-11-19）。本卡仅走四联锁盲复现通道作框架迁移验收，不主张任何盲确认发现；未使用任何语言模型生成特征。"
 
