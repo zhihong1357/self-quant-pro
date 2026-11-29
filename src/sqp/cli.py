@@ -16,7 +16,7 @@ from pathlib import Path
 
 from sqp import inherit, ledger, stats, storage
 from sqp.checks import run_all
-from sqp.data import binance_api, build, gen1, profile, u2_base, vision
+from sqp.data import binance_api, build, gen1, inventory, profile, u2_base, vision
 from sqp.data.pit import PointInTime
 from sqp.repo import GitError, Repo
 from sqp.research import calibration, run
@@ -394,6 +394,24 @@ def _data_build_u2_base(args: argparse.Namespace) -> int:
     return 1 if capped else 0
 
 
+def _data_inventory(args: argparse.Namespace) -> int:
+    root = Path(args.repo)
+    factory, limit = _store_factory(args)
+    store = factory()
+    inv = inventory.inspect_bucket(
+        root,
+        store,
+        limit_bytes=limit,
+        check_month=args.check_month or None,
+        inspect_gen1_dates=args.inspect_gen1_dates,
+    )
+    if args.json:
+        print(json.dumps(inv.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        print(inventory.format_inventory(inv))
+    return 0
+
+
 def _calibrate(args: argparse.Namespace) -> int:
     thresholds = calibration.GateThresholds(
         t_stat=args.t,
@@ -572,6 +590,24 @@ def main(argv: list[str] | None = None) -> int:
         help="整理哪个数据源，默认全部",
     )
     bu.set_defaults(func=_data_build_u2_base)
+    iv = data_sub.add_parser(
+        "inventory",
+        help="只读盘点存储桶覆盖度与缺口（Vision/东京录制/第一代 Deribit GEX/U2，零交易数值）",
+    )
+    iv.add_argument("--repo", default=".", help="读哪个仓库的数据源登记和存储配置")
+    iv.add_argument("--local", help="盘点这个本机目录，而不是谷歌云存储桶")
+    iv.add_argument(
+        "--check-month",
+        default="",
+        help="核对 Binance Vision 目标月是否已就绪（例如 2026-11）",
+    )
+    iv.add_argument(
+        "--inspect-gen1-dates",
+        action="store_true",
+        help="还原第一代 git bundle 仅统计提交日期与缺失天数（不输出任何行情数值）",
+    )
+    iv.add_argument("--json", action="store_true", help="以 JSON 格式输出元数据")
+    iv.set_defaults(func=_data_inventory)
 
     p = sub.add_parser("record", help="录制（决策 0027）")
     record_sub = p.add_subparsers(dest="record_command", required=True)
