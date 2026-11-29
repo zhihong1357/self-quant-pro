@@ -1,0 +1,57 @@
+# 数据源登记：Kenneth R. French 学术因子与行业收益数据库（决策 0028、0034）。
+# 基于 CRSP 无幸存者偏差构造，覆盖 1926 年至今的美股因子/行业与 1990 年至今的国际发达市场。
+# 用途严格限定为 U2 长轨道（Track S）百年压力测试、机制证伪与最坏回撤定标，不能直接用于实盘下单或替代可交易 ETF。
+
+id = "kenneth-french"
+name = "Kenneth R. French 数据库（达特茅斯学院塔克商学院）"
+site = "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html"
+ftp_base = "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/"
+raw_prefix = "raw/kenneth-french/"
+
+[terms]
+license = "Copyright Eugene F. Fama and Kenneth R. French（公开学术研究下载，无明确再分发或实盘商用许可）"
+checked = 2026-11-29
+research = "允许：个人与学术研究用途；原始 ZIP 与派生数值仅存私有存储桶，不公开再分发"
+publish_derived = "不在本仓库发布：派生结果只放私有存储桶（决策 0011）"
+live_trading = "不允许/不适用：因子组合不可直接交易，且无实盘许可；仅用于研究机制、跨百年压测与最坏情况估计（决策 0028 第 2 条）"
+where = "GitHub Actions 与任意区域均可直接 HTTPS 下载，无需账号与密钥"
+see = "docs/compliance.md"
+
+[publication]
+schedule = "每月更新一次，通常在月末后数周随 CRSP 数据库更新发布"
+revisions = "重要数据质量注记：每次月度更新会按最新 CRSP 全量重构历史序列（2025-01 起由旧版 FIZ 切为新版 CIZ 2.0，月收益改为除息日复利）；数值单位为百分点（读取须除以 100），缺失标记为 -99.99 或 -999。本系统原始层按抓取日期保存完整 ZIP 与 SHA-256 快照"
+
+[[datasets]]
+id = "ff-us-factors-daily"
+kind = "zip-csv"
+file = "F-F_Research_Data_Factors_daily_CSV.zip"
+coverage = "1926-07 起美股市场超额收益（Mkt-RF）、规模（SMB）、价值（HML）与无风险利率（RF）日频序列"
+knowable = "仅作历史压力测试与机制证伪，月度滞后公布，不用于前向实时信号"
+
+[[datasets]]
+id = "ff-us-5factors-daily"
+kind = "zip-csv"
+file = "F-F_Research_Data_5_Factors_2x3_daily_CSV.zip"
+coverage = "1963-07 起美股五因子（含盈利 RMW、投资 CMA）日频序列"
+knowable = "仅作历史压力测试与机制证伪"
+
+[[datasets]]
+id = "ff-us-momentum-daily"
+kind = "zip-csv"
+file = "F-F_Momentum_Factor_daily_CSV.zip"
+coverage = "1926-11 起美股动量因子（Mom）日频序列（用于检验动量崩盘与波动率管理机制）"
+knowable = "仅作历史压力测试与机制证伪"
+
+[[datasets]]
+id = "ff-developed-5factors-daily"
+kind = "zip-csv"
+file = "Developed_5_Factors_Daily_CSV.zip"
+coverage = "1990-07 起全球发达市场（北美/欧洲/日本/亚太）五因子日频序列（跨地域复现广度检验）"
+knowable = "仅作历史压力测试与跨地域机制证伪"
+
+[[datasets]]
+id = "ff-us-49-industries-daily"
+kind = "zip-csv"
+file = "49_Industry_Portfolios_Daily_CSV.zip"
+coverage = "1926-07 起美股 49 行业无幸存者偏差日频收益（用于检验趋势、低波与集中度压测）"
+knowable = "仅作历史压力测试与机制证伪"

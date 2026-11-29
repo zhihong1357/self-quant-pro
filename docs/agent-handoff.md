@@ -2,6 +2,29 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-11-29（PR #32 草稿 + PR #33）· Antigravity · G2 收尾待命与 U2 第一性原理设计（决策 0034）
+
+**进展**
+- PR #31（`caabd8e`）已由所有者合并进 `main`，`main` 上的全量测试与治理检查（run `46176088397`，531/531 全绿）确认通过。
+- 所有者拍板在等 `2026-11` 币安月度归档期间并行推进“A 更好的组合做法 + 6 条第一性原理应对 20–30 年非平稳性”，本会话交付两份零冲突、零触碰 9 个锁定核心文件的 PR：
+  1. **PR #32（草稿待命，暂不合并，`antigravity/h0010-blind-replication-staged`）**：
+     - 备齐 `registry/hypotheses/H-0010.toml`（已注册，提前写死模型 B 提醒的 P5 两条近零准则跨交易所布尔翻转预设解读规则，零第三方派生数值）、`registry/ledger/approvals.jsonl` 第 1 条（锁定 `main@caabd8e` 全部 9 文件指纹）、`registry/ledger/trials.jsonl` 第 7 条（`T-0007`，`max_knowable_time = 2026-11-18T00:00:00Z`，覆盖 `2023-01..2026-11`）。
+     - 刻意不改 `docs/agent-handoff.md`，确保先合并 PR #33 后 PR #32 仍保持零合并冲突，等 `2026-11` 入桶即可一键解除草稿并合并开跑。
+  2. **PR #33（可审阅合并，`antigravity/u2-first-principles-design`）**：
+     - 新增[决策 0034](decisions/0034-u2-etf-first-principles-design.md)、冻结的 `registry/universes/U2.toml`、两份零成本无删除条款陷阱的数据源登记卡（`registry/sources/us-treasury.toml` 与 `registry/sources/kenneth-french.toml`），同步更新 `docs/research-map.md` 第 7 节、`docs/compliance.md` 与 `docs/decisions/README.md`（补齐 0032–0034 索引）。
+     - **完整回答决策 0028 五项前置问题 + 落地 6 条第一性原理非平稳铁律**：U2 定位为 Track S（结构性风险溢价与复利底盘，配合 U1 Track A 战术增强）；12 个正交经济槽位机械选龙头（硬排除杠杆/反向/单股/波动率 ETN/加密 ETF；未接退市数据前禁跑广度横截面选品）；冻结分段 `exploration 1993-01-29..2015-12-31`、`confirmation 2016-01-01..2023-12-31`（8.00 年，现代体制 + 2020/2022 股债相关性翻正双重冲击）、`vault 2024-01-01..2026-11-30`、`forward 2026-12-01..`（与 H-0009 同步起表）；跨代声明全部 4 个前代 `tradfi/mixed` 已烧毁族（`burned_through = 2026-11-19`，试验次数从 10 次续计）及 6 个已发表文献暴露族；双轨历史（远古/1926 百年压测 vs 2016–2023 按角色区分防衰减红线）、快慢物理分离（禁低频 WFO 调参、强制 20–60 日 EWMA 快波动/快相关性缩仓）、7 个不跨段客观体制强制拆账矩阵、自动死亡开关（CUSUM）以及 IBKR 小资金固定佣金与 3–5 只 ETF 无交易缓冲带测算。
+     - **重大合规避坑（2026-11-29 实查原文）**：Tiingo 2026-11-05 新版 Terms of Use 第 1.6(b) 条规定免费 Starter 仅限评估、Power（30 美元/月）退订后必须从全部归档/备份永久删除数据（与本系统永久只增桶直接冲突）且禁止用来校验其他日线源；故采取两阶段路线——先零成本用美国财政部（Public Domain）+ Kenneth French（1926 无幸存者偏差）完成 G3 校准与百年压测，G4 需要可交易 ETF 时再另立付费数据源与可删除前缀决策，G6/G7 实盘切至 IBKR。
+     - **存储桶 4.5 GB 余量核查**：现存约 3.4 GB / 4.5 GB；`2026-11` 月度归档约 50–60 MB、U2 全部日线合计不到 30 MB、东京录制约 85 MB/月，安全余量可撑至 2027 年春末/年中（届时扩容至 15 GB 亦仅 0.20 美元/月）；仅提醒未来做 U1 挂单研究时严禁整库镜像全量逐笔文件。
+
+**下一步**
+- 所有者审阅并合并 PR #33（U2 第一性原理设计与决策 0034）；**PR #32 保持草稿暂不合并**。
+- 2026-12 月初（12 月 1 日或 12 月 8 日周二 `data-sync` 自动跑，也可在币安放出 `2026-11` 后手动触发）确认 `2026-11` 入桶整理完成后，解除 PR #32 草稿状态并以 merge commit 合并，触发 `trial` 工作流在 `strict` 沙箱下执行 `T-0007`，验收 G2 并进入 G3。
+- G3 同步落地：① 纯噪声误报率校准与有效独立试验次数估计；② U2 Track S 与 Track A 证据标准并入 `config/protocol.toml`；③ 零成本 US Treasury 与 Kenneth French 数据接入与百年压测基线。
+
+**踩到的坑**
+- 差点按旧印象直接让所有者开 Tiingo 免费账号并写入永久只增 GCS 桶；2026-11-29 实查 Tiingo 2026-11-05 更新的 Terms of Use 原文才发现第 1.6(b) 条新增了极严厉的“付费终止即须从一切归档/备份永久删除且无 Starter/Power 例外”条款，提前把合规雷排掉。
+- `U2.toml` 的 `confirmation.start = 2016-01-01` 覆盖了第二代 `myquant` 用过的 4 个 `tradfi`/`mixed` 假说族（含 `tradfi.vol-repricing` 末日 `2020-05-15`），必须全部列入 `exposure.families_burned` 且 `burned_through ≥ 2026-11-19` 才能通过 `sqp check` 的 `universe-exposure` 核对。
+
 ## 2026-11-28（PR #31）· Antigravity · G2：落地研究代码子进程隔离沙箱（方案 B）、9 文件全链路 L4 锁与 PR #30 遗留项 P1–P6（决策 0033）
 
 **进展**

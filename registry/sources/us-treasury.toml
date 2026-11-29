@@ -1,0 +1,42 @@
+# 数据源登记：美国财政部每日国债收益率曲线（决策 0034）。
+# 官方公有领域（Public Domain）数据源，零费用、零 API 密钥、零退订删除陷阱。
+# 用于 U2 的无风险利率（现金/空仓收益核算）、收益率曲线斜率与客观宏观体制标注。
+
+id = "us-treasury"
+name = "美国财政部每日国债利率数据（U.S. Department of the Treasury）"
+site = "https://home.treasury.gov/resource-center/data-chart-center/interest-rates"
+raw_prefix = "raw/us-treasury/"
+
+[terms]
+license = "美国联邦政府公开数据（Public Domain，公有领域）"
+checked = 2026-11-29
+research = "允许：公有领域数据，无存储期限、无退订删除义务、无机器学习限制"
+publish_derived = "不在本仓库发布：按本系统统一口径，派生数值仍放私有存储桶（决策 0011）"
+live_trading = "允许：可用于个人实盘的无风险利率参照与宏观状态监控"
+where = "GitHub Actions（美国服务器）与任意区域均可直接 HTTP 下载，无需密钥"
+see = "docs/compliance.md"
+
+[publication]
+schedule = "每个美国债市交易日收盘后更新（约美东时间 15:30–18:00）；1990 年起覆盖完整日度历史"
+revisions = "2021-12-06 起财政部改用单调凸样条法（monotone convex spline）拟合收益率曲线，原始 CSV 按年归档留存 SHA-256"
+
+[[datasets]]
+id = "ust-par-yield-curve"
+kind = "csv-yearly"
+url_template = "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/{year}/all?type=daily_treasury_yield_curve&field_tdr_date_value={year}&page&_format=csv"
+coverage = "1990 年至今，1M/2M/3M/4M/6M/1Y/2Y/3Y/5Y/7Y/10Y/20Y/30Y 名义平价收益率"
+knowable = "对应美国交易日收盘公布后（按次日开盘前 / 当日美东 18:00 记可知）"
+
+[[datasets]]
+id = "ust-bill-rates"
+kind = "csv-yearly"
+url_template = "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/{year}/all?type=daily_treasury_bill_rates&field_tdr_date_value={year}&page&_format=csv"
+coverage = "2002 年至今，4W/8W/13W/17W/26W/52W 国库券二级市场收益率（空仓现金基准）"
+knowable = "对应美国交易日收盘公布后（当日美东 18:00）"
+
+[[datasets]]
+id = "ust-real-yield-curve"
+kind = "csv-yearly"
+url_template = "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/{year}/all?type=daily_treasury_real_yield_curve&field_tdr_date_value={year}&page&_format=csv"
+coverage = "2003 年至今，5Y/7Y/10Y/20Y/30Y 实际收益率（TIPS 曲线，用于识别实际利率与通胀体制）"
+knowable = "对应美国交易日收盘公布后（当日美东 18:00）"
