@@ -9,11 +9,11 @@ ftp_base = "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/"
 raw_prefix = "raw/kenneth-french/"
 
 [terms]
-license = "Copyright Eugene F. Fama and Kenneth R. French（公开学术研究下载，无明确再分发或实盘商用许可）"
+license = "Copyright Eugene F. Fama and Kenneth R. French（页面仅有版权声明，无书面使用条款，亦无再分发或商用许可）"
 checked = 2026-11-29
-research = "允许：个人与学术研究用途；原始 ZIP 与派生数值仅存私有存储桶，不公开再分发"
+research = "推定允许：公开学术研究下载，原始 ZIP 与派生数值仅存私有存储桶，不公开再分发"
 publish_derived = "不在本仓库发布：派生结果只放私有存储桶（决策 0011）"
-live_trading = "不允许/不适用：因子组合不可直接交易，且无实盘许可；仅用于研究机制、跨百年压测与最坏情况估计（决策 0028 第 2 条）"
+live_trading = "不允许/不适用：因子组合不可直接交易，且无实盘许可；仅用于股票类机制研究与百年压测（决策 0028 第 2 条）"
 where = "GitHub Actions 与任意区域均可直接 HTTPS 下载，无需账号与密钥"
 see = "docs/compliance.md"
 
