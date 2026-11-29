@@ -1,0 +1,647 @@
+"""Append-only sync, parsing, and Parquet table builders for zero-cost U2 base sources.
+
+Covers the two sources registered in decision 0034:
+- U.S. Department of the Treasury daily yield curves (`registry/sources/us-treasury.toml`,
+  Public Domain, 1990+): used for cash/risk-free benchmarks, rate-curve slope, and macro regimes.
+- Kenneth R. French Data Library (`registry/sources/kenneth-french.toml`, 1926+ CRSP,
+  inferred research use, private bucket only): used strictly for equity-only long-history
+  stress testing and mechanism falsification (never mixed with live/real ETF results).
+
+Storage layout (strictly create-only, never overwrites existing objects):
+- Raw archives:
+  - `raw/us-treasury/<dataset>/<YYYY>.csv` (completed past years)
+  - `raw/us-treasury/<dataset>/<YYYY>_asof_<YYYYMMDD>.csv` (current year snapshots)
+  - `raw/kenneth-french/<dataset>/<YYYYMMDD>_<zip_filename>` (dated full-history snapshots)
+- Manifests:
+  - `manifests/us-treasury/<timestamp>.jsonl`
+  - `manifests/kenneth-french/<timestamp>.jsonl`
+- Research Parquet tables (tidy long format: `date`, `series`, `value`, `knowable_time`):
+  - `datasets/us-treasury/<dataset>/v1/<YYYY>.rNN.{parquet,sha256.json,inputs.json}`
+  - `datasets/kenneth-french/<dataset>/v1/snapshot_<YYYYMMDD>.rNN.{parquet,sha256.json,inputs.json}`
+"""
+
+from __future__ import annotations
+
+import calendar
+import csv
+import hashlib
+import io
+import json
+import math
+import re
+import tomllib
+import zipfile
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import polars as pl
+
+from sqp.data import build, vision
+from sqp.storage import ObjectExists, Store
+
+TREASURY_SOURCE = "registry/sources/us-treasury.toml"
+FRENCH_SOURCE = "registry/sources/kenneth-french.toml"
+
+TREASURY_RAW_PREFIX = "raw/us-treasury/"
+TREASURY_MANIFEST_PREFIX = "manifests/us-treasury/"
+TREASURY_DATASET_PREFIX = "datasets/us-treasury/"
+
+FRENCH_RAW_PREFIX = "raw/kenneth-french/"
+FRENCH_MANIFEST_PREFIX = "manifests/kenneth-french/"
+FRENCH_DATASET_PREFIX = "datasets/kenneth-french/"
+
+VERSION = "v1"
+MAX_UNZIPPED_BYTES = 50_000_000  # 50 MB guard against malformed or hostile ZIPs
+
+TREASURY_START_YEARS: dict[str, int] = {
+    "ust-par-yield-curve": 1990,
+    "ust-bill-rates": 2002,
+    "ust-real-yield-curve": 2003,
+}
+
+_DATE_8 = re.compile(r"^\d{8}$")
+_TREASURY_KEY = re.compile(
+    r"^raw/us-treasury/(?P<dataset>[^/]+)/(?P<year>\d{4})(?:_asof_(?P<asof>\d{8}))?\.csv$"
+)
+_FRENCH_KEY = re.compile(r"^raw/kenneth-french/(?P<dataset>[^/]+)/(?P<asof>\d{8})_[^/]+\.zip$")
+_PART_KEY = re.compile(r"/(?P<bucket>[^/]+)\.r(?P<part>\d{2,})\.(?P<ext>parquet|inputs\.json)$")
+_FRENCH_MISSING = frozenset({"-99.99", "-999", "-999.0", "-999.00", "-999.99", "-99.9"})
+
+Fetch = Callable[[str], bytes]
+
+
+@dataclass(frozen=True)
+class TreasuryDataset:
+    id: str
+    url_template: str
+    start_year: int
+
+
+@dataclass(frozen=True)
+class FrenchDataset:
+    id: str
+    file: str
+    url: str
+
+
+@dataclass
+class SyncReport:
+    source: str
+    written: list[str] = field(default_factory=list)
+    skipped_existing: int = 0
+    skipped_unchanged: int = 0
+    failed: list[str] = field(default_factory=list)
+    capped: list[str] = field(default_factory=list)
+    bytes_written: int = 0
+    manifest: str | None = None
+
+
+@dataclass
+class BuildReport:
+    source: str
+    parts: int = 0
+    rows: int = 0
+    bytes_written: int = 0
+    capped: list[str] = field(default_factory=list)
+
+
+def load_treasury_datasets(repo_root: Path) -> tuple[TreasuryDataset, ...]:
+    with (repo_root / TREASURY_SOURCE).open("rb") as f:
+        doc = tomllib.load(f)
+    out: list[TreasuryDataset] = []
+    for ds in doc["datasets"]:
+        ds_id = str(ds["id"])
+        out.append(
+            TreasuryDataset(
+                id=ds_id,
+                url_template=str(ds["url_template"]),
+                start_year=TREASURY_START_YEARS.get(ds_id, 1990),
+            )
+        )
+    return tuple(out)
+
+
+def load_french_datasets(repo_root: Path) -> tuple[FrenchDataset, ...]:
+    with (repo_root / FRENCH_SOURCE).open("rb") as f:
+        doc = tomllib.load(f)
+    base = str(doc["ftp_base"]).rstrip("/") + "/"
+    return tuple(
+        FrenchDataset(id=str(ds["id"]), file=str(ds["file"]), url=base + str(ds["file"]))
+        for ds in doc["datasets"]
+    )
+
+
+def _latest_manifest_hashes(store: Store, manifest_prefix: str) -> dict[str, str]:
+    """Return latest recorded SHA-256 keyed by `(dataset, bucket_tag)` from manifests."""
+    latest: dict[str, str] = {}
+    for key in sorted(store.keys(manifest_prefix)):
+        for line in store.get(key).decode("utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            tag = rec.get("tag")
+            sha = rec.get("sha256")
+            if isinstance(tag, str) and isinstance(sha, str):
+                latest[tag] = sha
+    return latest
+
+
+def _write_manifest(store: Store, prefix: str, records: list[dict], now: datetime) -> str | None:
+    if not records:
+        return None
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
+    payload = ("\n".join(json.dumps(r, sort_keys=True) for r in records) + "\n").encode("utf-8")
+    for seq in range(100):
+        suffix = "" if seq == 0 else f"-{seq:02d}"
+        key = f"{prefix}{stamp}{suffix}.jsonl"
+        try:
+            store.put(key, payload, content_type="application/x-ndjson")
+            return key
+        except ObjectExists:
+            continue
+    raise RuntimeError(f"无法写入清单：{prefix}{stamp}")
+
+
+def sync_us_treasury(
+    repo_root: Path,
+    store: Store,
+    *,
+    fetch: Fetch = vision.http_get,
+    now: datetime | None = None,
+    start_year: int | None = None,
+    end_year: int | None = None,
+    room: int = 10**12,
+    dry_run: bool = False,
+) -> SyncReport:
+    """Mirror U.S. Treasury yearly CSVs into append-only storage."""
+    ts = (now or datetime.now(UTC)).astimezone(UTC)
+    cur_year = ts.year
+    asof = ts.strftime("%Y%m%d")
+    report = SyncReport(source="us-treasury")
+
+    existing_keys = set(store.keys(TREASURY_RAW_PREFIX))
+    latest_sha = _latest_manifest_hashes(store, TREASURY_MANIFEST_PREFIX)
+    manifest_records: list[dict] = []
+    remaining = max(0, room)
+
+    for ds in load_treasury_datasets(repo_root):
+        lo = max(ds.start_year, start_year) if start_year is not None else ds.start_year
+        hi = min(cur_year, end_year) if end_year is not None else cur_year
+        for year in range(lo, hi + 1):
+            is_past = year < cur_year
+            if is_past:
+                key = f"{TREASURY_RAW_PREFIX}{ds.id}/{year}.csv"
+                if key in existing_keys:
+                    report.skipped_existing += 1
+                    continue
+            else:
+                key = f"{TREASURY_RAW_PREFIX}{ds.id}/{year}_asof_{asof}.csv"
+                if key in existing_keys:
+                    report.skipped_existing += 1
+                    continue
+
+            url = ds.url_template.format(year=year)
+            if dry_run:
+                report.written.append(key)
+                continue
+
+            try:
+                raw = fetch(url)
+            except Exception as exc:
+                report.failed.append(f"{ds.id}/{year}: {type(exc).__name__}: {exc}"[:200])
+                continue
+
+            if not raw.strip():
+                report.failed.append(f"{ds.id}/{year}: 空响应")
+                continue
+
+            sha = hashlib.sha256(raw).hexdigest()
+            tag = f"{ds.id}/{year}"
+            if not is_past and latest_sha.get(tag) == sha:
+                report.skipped_unchanged += 1
+                continue
+
+            if len(raw) > remaining:
+                report.capped.append(key)
+                continue
+
+            try:
+                store.put(key, raw, content_type="text/csv")
+            except ObjectExists:
+                report.skipped_existing += 1
+                continue
+
+            remaining -= len(raw)
+            report.bytes_written += len(raw)
+            report.written.append(key)
+            latest_sha[tag] = sha
+            manifest_records.append(
+                {
+                    "key": key,
+                    "dataset": ds.id,
+                    "year": year,
+                    "tag": tag,
+                    "bytes": len(raw),
+                    "sha256": sha,
+                    "url": url,
+                    "fetched_at": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+            )
+
+    if not dry_run and manifest_records:
+        report.manifest = _write_manifest(store, TREASURY_MANIFEST_PREFIX, manifest_records, ts)
+    return report
+
+
+def sync_kenneth_french(
+    repo_root: Path,
+    store: Store,
+    *,
+    fetch: Fetch = vision.http_get,
+    now: datetime | None = None,
+    room: int = 10**12,
+    dry_run: bool = False,
+) -> SyncReport:
+    """Mirror dated Kenneth French ZIP snapshots into append-only storage (SHA-256 deduped)."""
+    ts = (now or datetime.now(UTC)).astimezone(UTC)
+    asof = ts.strftime("%Y%m%d")
+    report = SyncReport(source="kenneth-french")
+
+    existing_keys = set(store.keys(FRENCH_RAW_PREFIX))
+    latest_sha = _latest_manifest_hashes(store, FRENCH_MANIFEST_PREFIX)
+    manifest_records: list[dict] = []
+    remaining = max(0, room)
+
+    for ds in load_french_datasets(repo_root):
+        key = f"{FRENCH_RAW_PREFIX}{ds.id}/{asof}_{ds.file}"
+        if key in existing_keys:
+            report.skipped_existing += 1
+            continue
+        if dry_run:
+            report.written.append(key)
+            continue
+
+        try:
+            raw = fetch(ds.url)
+        except Exception as exc:
+            report.failed.append(f"{ds.id}: {type(exc).__name__}: {exc}"[:200])
+            continue
+
+        sha = hashlib.sha256(raw).hexdigest()
+        if latest_sha.get(ds.id) == sha:
+            report.skipped_unchanged += 1
+            continue
+
+        if len(raw) > remaining:
+            report.capped.append(key)
+            continue
+
+        try:
+            store.put(key, raw, content_type="application/zip")
+        except ObjectExists:
+            report.skipped_existing += 1
+            continue
+
+        remaining -= len(raw)
+        report.bytes_written += len(raw)
+        report.written.append(key)
+        latest_sha[ds.id] = sha
+        manifest_records.append(
+            {
+                "key": key,
+                "dataset": ds.id,
+                "tag": ds.id,
+                "bytes": len(raw),
+                "sha256": sha,
+                "url": ds.url,
+                "fetched_at": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        )
+
+    if not dry_run and manifest_records:
+        report.manifest = _write_manifest(store, FRENCH_MANIFEST_PREFIX, manifest_records, ts)
+    return report
+
+
+# --- Deterministic CSV / ZIP parsers ---
+
+
+def _parse_treasury_date(raw: str) -> date:
+    s = raw.strip()
+    if "/" in s:
+        mm, dd, yyyy = s.split("/")
+        return date(int(yyyy), int(mm), int(dd))
+    return date.fromisoformat(s)
+
+
+def _treasury_knowable(d: date) -> datetime:
+    """Conservative release time: 18:00 EST (23:00 UTC), strictly after 15:30-18:00 ET release."""
+    return datetime(d.year, d.month, d.day, 23, 0, 0, tzinfo=UTC)
+
+
+def _french_knowable(d: date) -> datetime:
+    """Conservative monthly-lagged release time: end of the following calendar month."""
+    if d.month == 12:
+        ny, nm = d.year + 1, 1
+    else:
+        ny, nm = d.year, d.month + 1
+    last_day = calendar.monthrange(ny, nm)[1]
+    return datetime(ny, nm, last_day, 23, 59, 59, tzinfo=UTC)
+
+
+def _empty_tidy_frame() -> pl.DataFrame:
+    return pl.DataFrame(
+        schema={
+            "date": pl.Date,
+            "series": pl.String,
+            "value": pl.Float64,
+            "knowable_time": pl.Datetime("us", "UTC"),
+        }
+    )
+
+
+def parse_treasury_csv(raw: bytes) -> pl.DataFrame:
+    """Parse a U.S. Treasury daily interest-rate CSV into a tidy long Polars DataFrame.
+
+    Yields are converted from percentage points (e.g. `4.25`) to decimal (`0.0425`).
+    Handles changing historical maturity columns seamlessly in tidy `(date, series, value)` form.
+    """
+    text = raw.decode("utf-8-sig")
+    reader = csv.reader(io.StringIO(text))
+    header: list[str] | None = None
+    for row in reader:
+        if any(cell.strip() for cell in row):
+            header = [re.sub(r"\s+", " ", c.strip()) for c in row]
+            break
+    if not header or header[0].lower() != "date":
+        raise ValueError("财政部 CSV 缺少 Date 表头")
+
+    series_cols = header[1:]
+    dates: list[date] = []
+    series: list[str] = []
+    values: list[float] = []
+    knowables: list[datetime] = []
+
+    for row in reader:
+        if not row or not row[0].strip():
+            continue
+        d = _parse_treasury_date(row[0])
+        kt = _treasury_knowable(d)
+        for col_name, cell in zip(series_cols, row[1:], strict=False):
+            if not col_name:
+                continue
+            token = cell.strip()
+            if not token or token.upper() in {"N/A", "NA", "ND", "-"}:
+                continue
+            val = float(token)
+            if not math.isfinite(val):
+                continue
+            dates.append(d)
+            series.append(col_name)
+            values.append(val / 100.0)
+            knowables.append(kt)
+
+    if not dates:
+        return _empty_tidy_frame()
+
+    return (
+        pl.DataFrame(
+            {
+                "date": dates,
+                "series": series,
+                "value": values,
+                "knowable_time": pl.Series(knowables).cast(pl.Datetime("us", "UTC")),
+            }
+        )
+        .unique(subset=["date", "series"], keep="last")
+        .sort("date", "series")
+    )
+
+
+def parse_french_zip(raw: bytes) -> pl.DataFrame:
+    """Parse the primary daily return table from a Kenneth French ZIP archive.
+
+    Extracts the first consecutive block of `YYYYMMDD` daily rows (for multi-table files
+    such as 49 Industries, this is the primary Value-Weighted Daily Returns table),
+    maps missing sentinels (`-99.99`, `-999`, etc.) to null/omitted, and divides
+    percentage returns by 100 into decimal returns.
+    """
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        csv_infos = [i for i in zf.infolist() if i.filename.lower().endswith(".csv")]
+        if not csv_infos:
+            raise ValueError("Kenneth French ZIP 中未找到 CSV 文件")
+        info = csv_infos[0]
+        if info.file_size > MAX_UNZIPPED_BYTES:
+            raise ValueError(f"ZIP 解压体积超限：{info.file_size} > {MAX_UNZIPPED_BYTES}")
+        content = zf.read(info)
+        if len(content) > MAX_UNZIPPED_BYTES:
+            raise ValueError("ZIP 解压后字节数超限")
+
+    lines = content.decode("latin-1").splitlines()
+    first_data_idx: int | None = None
+    for idx, line in enumerate(lines):
+        first_cell = line.split(",", 1)[0].strip()
+        if _DATE_8.match(first_cell):
+            first_data_idx = idx
+            break
+    if first_data_idx is None or first_data_idx == 0:
+        raise ValueError("Kenneth French CSV 中未找到 YYYYMMDD 日频数据段或表头")
+
+    # Find the nearest non-empty comma-separated header line above the first data row.
+    header_cols: list[str] | None = None
+    for back in range(first_data_idx - 1, -1, -1):
+        cand = lines[back].strip()
+        if cand and "," in cand:
+            header_cols = [re.sub(r"\s+", " ", c.strip()) for c in lines[back].split(",")[1:]]
+            break
+    if not header_cols or not any(header_cols):
+        raise ValueError("Kenneth French CSV 表头解析失败")
+
+    dates: list[date] = []
+    series: list[str] = []
+    values: list[float] = []
+    knowables: list[datetime] = []
+
+    for line in lines[first_data_idx:]:
+        parts = [p.strip() for p in line.split(",")]
+        if not parts or not _DATE_8.match(parts[0]):
+            break  # End of primary daily block (e.g. blank line before equal-weighted table)
+        token_d = parts[0]
+        d = date(int(token_d[:4]), int(token_d[4:6]), int(token_d[6:8]))
+        kt = _french_knowable(d)
+        for col_name, cell in zip(header_cols, parts[1:], strict=False):
+            if not col_name or not cell or cell in _FRENCH_MISSING:
+                continue
+            val = float(cell)
+            if not math.isfinite(val) or abs(val + 99.99) < 1e-6 or abs(val + 999.0) < 1e-6:
+                continue
+            dates.append(d)
+            series.append(col_name)
+            values.append(val / 100.0)
+            knowables.append(kt)
+
+    if not dates:
+        return _empty_tidy_frame()
+
+    return (
+        pl.DataFrame(
+            {
+                "date": dates,
+                "series": series,
+                "value": values,
+                "knowable_time": pl.Series(knowables).cast(pl.Datetime("us", "UTC")),
+            }
+        )
+        .unique(subset=["date", "series"], keep="last")
+        .sort("date", "series")
+    )
+
+
+# --- Append-only Parquet part builders ---
+
+
+def _existing_parts(store: Store, dataset_prefix: str, dataset: str) -> dict[str, dict]:
+    buckets: dict[str, dict] = defaultdict(lambda: {"next": 1, "seen_inputs": set()})
+    for key in store.keys(f"{dataset_prefix}{dataset}/{VERSION}/"):
+        match = _PART_KEY.search(key)
+        if not match:
+            continue
+        b = buckets[match["bucket"]]
+        b["next"] = max(b["next"], int(match["part"]) + 1)
+        if match["ext"] == "inputs.json":
+            doc = json.loads(store.get(key))
+            for inp in doc.get("inputs", []):
+                b["seen_inputs"].add((inp.get("key"), inp.get("sha256")))
+    return buckets
+
+
+def _write_parquet_part(
+    store: Store,
+    *,
+    dataset_prefix: str,
+    dataset: str,
+    bucket: str,
+    part_no: int,
+    frame: pl.DataFrame,
+    input_meta: list[dict],
+    room: int,
+) -> int | None:
+    """Write parquet, sha256 checksum, and inputs manifest; returns bytes written or None."""
+    buf = io.BytesIO()
+    frame.write_parquet(buf, compression="zstd")
+    pq_bytes = buf.getvalue()
+    pq_key = f"{dataset_prefix}{dataset}/{VERSION}/{bucket}.r{part_no:02d}.parquet"
+    chk_key = build.checksum_key(pq_key)
+    chk_bytes = build.checksum_doc(pq_key, pq_bytes)
+    inp_key = f"{dataset_prefix}{dataset}/{VERSION}/{bucket}.r{part_no:02d}.inputs.json"
+    inp_bytes = json.dumps(
+        {"dataset": dataset, "bucket": bucket, "rows": frame.height, "inputs": input_meta},
+        sort_keys=True,
+    ).encode("utf-8")
+
+    total = len(pq_bytes) + len(chk_bytes) + len(inp_bytes)
+    if total > room:
+        return None
+    store.put(pq_key, pq_bytes, content_type="application/octet-stream")
+    store.put(chk_key, chk_bytes, content_type="application/json")
+    store.put(inp_key, inp_bytes, content_type="application/json")
+    return total
+
+
+def build_us_treasury(store: Store, *, room: int = 10**12) -> BuildReport:
+    """Build append-only Parquet tables for all raw U.S. Treasury CSVs not yet materialized."""
+    report = BuildReport(source="us-treasury")
+    grouped: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for key in sorted(store.keys(TREASURY_RAW_PREFIX)):
+        match = _TREASURY_KEY.match(key)
+        if match:
+            grouped[(match["dataset"], match["year"])].append(key)
+
+    remaining = max(0, room)
+    parts_by_ds: dict[str, dict[str, dict]] = {}
+
+    for (dataset, year), raw_keys in sorted(grouped.items()):
+        if dataset not in parts_by_ds:
+            parts_by_ds[dataset] = _existing_parts(store, TREASURY_DATASET_PREFIX, dataset)
+        info = parts_by_ds[dataset][year]
+
+        # Build the latest snapshot for this (dataset, year) if its (key, sha256) isn't built yet.
+        latest_key = raw_keys[-1]
+        raw_bytes = store.get(latest_key)
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+        if (latest_key, sha) in info["seen_inputs"]:
+            continue
+
+        frame = parse_treasury_csv(raw_bytes)
+        written = _write_parquet_part(
+            store,
+            dataset_prefix=TREASURY_DATASET_PREFIX,
+            dataset=dataset,
+            bucket=year,
+            part_no=info["next"],
+            frame=frame,
+            input_meta=[{"key": latest_key, "sha256": sha, "bytes": len(raw_bytes)}],
+            room=remaining,
+        )
+        if written is None:
+            report.capped.append(f"{dataset}/{year}")
+            continue
+        info["next"] += 1
+        info["seen_inputs"].add((latest_key, sha))
+        remaining -= written
+        report.parts += 1
+        report.rows += frame.height
+        report.bytes_written += written
+
+    return report
+
+
+def build_kenneth_french(store: Store, *, room: int = 10**12) -> BuildReport:
+    """Build append-only Parquet tables for all raw Kenneth French ZIP snapshots not yet built."""
+    report = BuildReport(source="kenneth-french")
+    grouped: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for key in sorted(store.keys(FRENCH_RAW_PREFIX)):
+        match = _FRENCH_KEY.match(key)
+        if match:
+            grouped[(match["dataset"], match["asof"])].append(key)
+
+    remaining = max(0, room)
+    parts_by_ds: dict[str, dict[str, dict]] = {}
+
+    for (dataset, asof), raw_keys in sorted(grouped.items()):
+        if dataset not in parts_by_ds:
+            parts_by_ds[dataset] = _existing_parts(store, FRENCH_DATASET_PREFIX, dataset)
+        bucket = f"snapshot_{asof}"
+        info = parts_by_ds[dataset][bucket]
+
+        raw_key = raw_keys[-1]
+        raw_bytes = store.get(raw_key)
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+        if (raw_key, sha) in info["seen_inputs"]:
+            continue
+
+        frame = parse_french_zip(raw_bytes)
+        written = _write_parquet_part(
+            store,
+            dataset_prefix=FRENCH_DATASET_PREFIX,
+            dataset=dataset,
+            bucket=bucket,
+            part_no=info["next"],
+            frame=frame,
+            input_meta=[{"key": raw_key, "sha256": sha, "bytes": len(raw_bytes)}],
+            room=remaining,
+        )
+        if written is None:
+            report.capped.append(f"{dataset}/{bucket}")
+            continue
+        info["next"] += 1
+        info["seen_inputs"].add((raw_key, sha))
+        remaining -= written
+        report.parts += 1
+        report.rows += frame.height
+        report.bytes_written += written
+
+    return report

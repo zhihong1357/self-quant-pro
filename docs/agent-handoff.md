@@ -2,6 +2,19 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-11-29（PR #35，叠在 PR #34 上）· Antigravity · 工具 A：U2 零成本基础源（美国财政部 + Kenneth French）只增同步与建表
+
+**进展**
+- 按所有者拍板（组合做法：选项 1 审 PR #34 + 并行完成 A → B），先交付 PR #34 的独立审查包（供模型 B 复核），并顺次交付工具 A（**PR #35**，`antigravity/u2-base-sources-ingestion`，基于 PR #34 分支，**零触碰 9 个锁定文件与任何冻结文件、零新增依赖、与草稿 PR #32 零冲突**）：
+  1. **`src/sqp/data/u2_base.py`**：
+     - 读取 `registry/sources/us-treasury.toml` 与 `registry/sources/kenneth-french.toml`，严格只增不改同步至 `raw/us-treasury/` 与 `raw/kenneth-french/` 并写 `manifests/`（当年财政部与 Kenneth French 均按日期快照 + SHA-256 去重，不覆写也不膨胀存储桶，严格遵守 4.5 GB 空间上限）。
+     - 确定性解析与整洁长表 Parquet 建表（`date`、`series`、`value`、`knowable_time` + `.sha256.json` + `.inputs.json`）：财政部利率除 100 转小数、自动兼容各年新增期限列、`knowable_time` 保守取当日 `23:00Z`（18:00 EST，无夏令时前视）；Kenneth French 仅提取主日频段（避免混入等权/年度段）、自动剔除 `-99.99`/`-999` 缺失哨兵、除 100 转小数、`knowable_time` 保守取次月末（月度 CRSP 滞后），含 50 MB 解压体积保护。
+  2. **`src/sqp/cli.py`**：新增 `sqp data sync-u2-base` 与 `sqp data build-u2-base`（支持 `--local`、`--source`、`--start-year`/`--end-year`、`--dry-run`，日志零交易数值输出）。
+  3. **`tests/test_u2_base.py`**：覆盖财政部与 Kenneth French 解析、多表隔离、哨兵剔除、SHA-256 去重、只增快照、4.5 GB 空间封顶、校验和核对与 CLI 干跑。
+
+**下一步**
+- 等 PR #34 经模型 B 复核合并进 `main` 后，GitHub 自动把本 PR 基准切回 `main`，即可直接以 merge commit 合并。进 G3 后按需补一条云端同步工作流即可把 1926/1990 零成本基础表入桶。
+
 ## 2026-11-29（PR #34）· Antigravity · G3 零冲突抢跑：纯噪声误报率校准引擎、有效独立试验数与 C6 确定性门禁构件
 
 **进展**

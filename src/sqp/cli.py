@@ -16,7 +16,7 @@ from pathlib import Path
 
 from sqp import inherit, ledger, stats, storage
 from sqp.checks import run_all
-from sqp.data import binance_api, build, gen1, profile, vision
+from sqp.data import binance_api, build, gen1, profile, u2_base, vision
 from sqp.data.pit import PointInTime
 from sqp.repo import GitError, Repo
 from sqp.research import calibration, run
@@ -333,6 +333,67 @@ def _data_profile(args: argparse.Namespace) -> int:
     return 0
 
 
+def _data_sync_u2_base(args: argparse.Namespace) -> int:
+    root = Path(args.repo)
+    factory, limit = _store_factory(args)
+    store = factory()
+    used = sum(store.sizes().values())
+    room = max(0, limit - used)
+    sources = ("us-treasury", "kenneth-french") if args.source == "all" else (args.source,)
+    failed = 0
+    for src in sources:
+        if src == "us-treasury":
+            rep = u2_base.sync_us_treasury(
+                root,
+                store,
+                start_year=args.start_year,
+                end_year=args.end_year,
+                room=room,
+                dry_run=args.dry_run,
+            )
+        else:
+            rep = u2_base.sync_kenneth_french(root, store, room=room, dry_run=args.dry_run)
+        room = max(0, room - rep.bytes_written)
+        action = "计划同步" if args.dry_run else "已写入"
+        print(
+            f"[{rep.source}] {action} {len(rep.written)} 个对象（{_mb(rep.bytes_written)}），"
+            f"跳过已存在 {rep.skipped_existing}、未变化 {rep.skipped_unchanged}"
+        )
+        if rep.manifest:
+            print(f"[{rep.source}] 清单：{rep.manifest}")
+        if rep.capped:
+            print(f"[{rep.source}] 触及存储上限未写：{len(rep.capped)} 个")
+        if rep.failed:
+            failed += len(rep.failed)
+            print(f"[{rep.source}] 失败 {len(rep.failed)} 项：")
+            for line in rep.failed:
+                print(f"  {line}")
+    return 1 if failed else 0
+
+
+def _data_build_u2_base(args: argparse.Namespace) -> int:
+    factory, limit = _store_factory(args)
+    store = factory()
+    used = sum(store.sizes().values())
+    room = max(0, limit - used)
+    sources = ("us-treasury", "kenneth-french") if args.source == "all" else (args.source,)
+    capped = 0
+    for src in sources:
+        rep = (
+            u2_base.build_us_treasury(store, room=room)
+            if src == "us-treasury"
+            else u2_base.build_kenneth_french(store, room=room)
+        )
+        room = max(0, room - rep.bytes_written)
+        capped += len(rep.capped)
+        print(
+            f"[{rep.source}] 新建分块 {rep.parts} 个、{rep.rows:,} 行（{_mb(rep.bytes_written)}）"
+        )
+        if rep.capped:
+            print(f"[{rep.source}] 触及存储上限未写：{len(rep.capped)} 个")
+    return 1 if capped else 0
+
+
 def _calibrate(args: argparse.Namespace) -> int:
     thresholds = calibration.GateThresholds(
         t_stat=args.t,
@@ -482,6 +543,35 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--local", help="用这个本机目录，而不是谷歌云存储桶")
     f.add_argument("--cache", help="把读过的月度表缓存在这个本机目录")
     f.set_defaults(func=_data_profile)
+    su = data_sub.add_parser(
+        "sync-u2-base",
+        help="同步 U2 零成本基础源（美国财政部利率曲线与 Kenneth French 因子库，只增不改）",
+    )
+    su.add_argument("--repo", default=".", help="读哪个仓库的数据源登记和存储配置")
+    su.add_argument("--local", help="存进这个本机目录，而不是谷歌云存储桶")
+    su.add_argument(
+        "--source",
+        choices=("all", "us-treasury", "kenneth-french"),
+        default="all",
+        help="同步哪个数据源，默认全部",
+    )
+    su.add_argument("--start-year", type=int, help="财政部起始年份（可选）")
+    su.add_argument("--end-year", type=int, help="财政部截止年份（可选）")
+    su.add_argument("--dry-run", action="store_true", help="只列出计划，不下载")
+    su.set_defaults(func=_data_sync_u2_base)
+    bu = data_sub.add_parser(
+        "build-u2-base",
+        help="把存好的 U2 零成本基础源整理成带校验和的 Parquet 研究表（只增不改）",
+    )
+    bu.add_argument("--repo", default=".", help="读哪个仓库的存储配置")
+    bu.add_argument("--local", help="用这个本机目录，而不是谷歌云存储桶")
+    bu.add_argument(
+        "--source",
+        choices=("all", "us-treasury", "kenneth-french"),
+        default="all",
+        help="整理哪个数据源，默认全部",
+    )
+    bu.set_defaults(func=_data_build_u2_base)
 
     p = sub.add_parser("record", help="录制（决策 0027）")
     record_sub = p.add_subparsers(dest="record_command", required=True)
