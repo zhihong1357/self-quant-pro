@@ -35,3 +35,6 @@
 | [0029](0029-recorder-30-minute-rows.md) | 录制任务的 K 线和持仓量改成每 30 分钟一条；换粒度就开新的数据集名字 |
 | [0030](0030-h0009-waits-for-the-model.md) | H-0009 不单独做前向检验：规格现在冻结、预先承诺进入 G4 的候选池；只靠前向数据的检验，注册前也要过功效检验 |
 | [0031](0031-one-time-vault-approval-and-blind-replication.md) | 一次性金库批准绑定单张试验卡；已用掉的假说族经“四联锁”通道做盲复现 |
+| [0032](0032-btc-eth-001-study-n5-and-isolation-order.md) | 合入 `btc_eth_001` 盲复现研究与合成彩排，补齐 N5 与三文件必锁，并将方案 B 硬期限前移至消耗金库批准之前 |
+| [0033](0033-study-subprocess-isolation.md) | 研究代码 Linux 内核子进程隔离沙箱（方案 B）、九文件全链路 L4 锁与 PR #30 遗留项 P1–P6 |
+| [0034](0034-u2-etf-first-principles-design.md) | U2（美国上市跨资产 ETF）第一性原理设计：双轨非平稳架构、五项前置方案、数据源条款避坑与存储余量核查 |
