@@ -31,19 +31,25 @@ NOISE_REGIMES = ("gaussian", "fat_tail_t4", "ar1_pos", "fat_tail_ar1")
 _Z = NormalDist()
 
 
-# --- 1. Pure-Python Jacobi symmetric eigensolver & effective independent trials ---
+# --- 1. Pure-Python Jacobi symmetric eigendecomposition & effective independent trials ---
 
 
-def symmetric_eigenvalues(
+def symmetric_eigendecomposition(
     matrix: Sequence[Sequence[float]],
     *,
     tol: float = 1e-12,
     max_sweeps: int = 100,
-) -> tuple[float, ...]:
-    """Eigenvalues of a real symmetric matrix (descending) via classical Jacobi rotations."""
+) -> tuple[tuple[float, ...], tuple[tuple[float, ...], ...]]:
+    """Eigenvalues (descending) and orthonormal eigenvectors (columns) of a symmetric matrix.
+
+    Uses classical Jacobi rotations; raises RuntimeError if off-diagonal elements do not
+    converge within `max_sweeps` sweeps (never returns silently inaccurate results).
+    """
     n = len(matrix)
     if n == 0:
         raise ValueError("矩阵不能为空")
+    if max_sweeps < 1:
+        raise ValueError("max_sweeps 至少为 1")
     a = [[float(v) for v in row] for row in matrix]
     for i, row in enumerate(a):
         if len(row) != n:
@@ -60,7 +66,11 @@ def symmetric_eigenvalues(
             a[j][i] = avg
 
     if n == 1:
-        return (a[0][0],)
+        return (a[0][0],), ((1.0,),)
+
+    vecs = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+    converged = False
+    max_off = 0.0
 
     for _ in range(max_sweeps):
         max_off = 0.0
@@ -98,23 +108,76 @@ def symmetric_eigenvalues(
                     a[p][r] = nrp
                     a[r][q] = nrq
                     a[q][r] = nrq
+
+                for r in range(n):
+                    vrp = vecs[r][p]
+                    vrq = vecs[r][q]
+                    vecs[r][p] = c * vrp - s * vrq
+                    vecs[r][q] = s * vrp + c * vrq
+
+        # Verify actual remaining off-diagonal norm after this sweep.
+        rem_off = 0.0
+        for p in range(n - 1):
+            for q in range(p + 1, n):
+                val = abs(a[p][q])
+                if val > rem_off:
+                    rem_off = val
+        max_off = rem_off
         if max_off <= tol:
+            converged = True
             break
 
-    vals = [a[i][i] for i in range(n)]
-    vals.sort(reverse=True)
-    return tuple(vals)
+    if not converged:
+        raise RuntimeError(
+            f"Jacobi 特征值求解在 {max_sweeps} 轮内未收敛（剩余最大非对角元 {max_off:.3e}）"
+        )
+
+    order = sorted(range(n), key=lambda i: a[i][i], reverse=True)
+    eigvals = tuple(a[i][i] for i in order)
+    eigvecs = tuple(tuple(vecs[r][c] for c in order) for r in range(n))
+    return eigvals, eigvecs
+
+
+def symmetric_eigenvalues(
+    matrix: Sequence[Sequence[float]],
+    *,
+    tol: float = 1e-12,
+    max_sweeps: int = 100,
+) -> tuple[float, ...]:
+    """Eigenvalues of a real symmetric matrix (descending) via classical Jacobi rotations."""
+    eigvals, _ = symmetric_eigendecomposition(matrix, tol=tol, max_sweeps=max_sweeps)
+    return eigvals
+
+
+def expected_max_z_bldp(n: int) -> float:
+    """Bailey & Lopez de Prado (2014) expected max of `n` iid standard normals."""
+    if n <= 1:
+        return 0.0
+    z1 = _Z.inv_cdf(1.0 - 1.0 / n)
+    z2 = _Z.inv_cdf(1.0 - 1.0 / (n * math.e))
+    return (1.0 - stats.EULER_MASCHERONI) * z1 + stats.EULER_MASCHERONI * z2
 
 
 @dataclass(frozen=True)
 class EffectiveTrialsResult:
-    """Effective independent trial count estimated from a correlation matrix."""
+    """Effective independent trial count estimated from a correlation matrix.
+
+    `conservative_trials` is the max-equivalent independent trial count N used for DSR
+    deflation: the smallest integer N in [1, M] whose Bailey & Lopez de Prado expected-max
+    hurdle covers the Monte Carlo upper confidence bound (E_hat + 2*se) of E[max_i Z_i]
+    for Z ~ N(0, C).
+
+    `participation_ratio`, `spectral_entropy`, and `li_ji` are spectral diagnostics only
+    and are NOT used to set the DSR hurdle (spectral dispersion under-counts high-rho sets).
+    """
 
     nominal_trials: int
+    expected_max_z: float
+    expected_max_z_se: float
+    conservative_trials: int
     participation_ratio: float
     spectral_entropy: float
     li_ji: float
-    conservative_trials: int
     mean_abs_offdiag_corr: float
     eigenvalues: tuple[float, ...]
 
@@ -155,20 +218,75 @@ def correlation_matrix(return_series: Sequence[Sequence[float]]) -> list[list[fl
     return corr
 
 
-def effective_trials_from_corr(corr: Sequence[Sequence[float]]) -> EffectiveTrialsResult:
-    """Compute effective independent trial counts from an M x M correlation matrix.
+def _mc_expected_max_z(
+    eigvals: Sequence[float],
+    eigvecs: Sequence[Sequence[float]],
+    *,
+    draws: int,
+    seed: int,
+) -> tuple[float, float]:
+    """Estimate E[max_i Z_i] and its standard error for Z ~ N(0, V diag(lambda+) V^T).
 
-    Implements three standard spectral estimators:
-    - Participation ratio (Bretherton et al. 1999): M^2 / sum(lambda_i^2)
-    - Spectral entropy effective rank (Roy & Vetterli 2007): exp(-sum(p_i * ln(p_i)))
-    - Li & Ji (2005) eigenvalue-floor count: sum(I(lambda_i >= 1) + (lambda_i - floor(lambda_i)))
+    Uses antithetic pairs `(g, -g)` so `m_k = 0.5 * (max(Lg) - min(Lg))` is strictly
+    unbiased with substantially reduced variance and exact 0.0 for identical trials.
+    """
+    m = len(eigvals)
+    pos_cols = [(idx, math.sqrt(ev)) for idx, ev in enumerate(eigvals) if ev > 1e-12]
+    if not pos_cols:
+        return 0.0, 0.0
+    # Factor rows: L[i][j] = V[i][col_j] * sqrt(lambda_j)
+    factor = [[eigvecs[i][c] * root for c, root in pos_cols] for i in range(m)]
+    r = len(pos_cols)
 
-    `conservative_trials` takes `min(M, max(1, ceil(max(participation_ratio, spectral_entropy))))`,
-    erring on the strict side for DSR multiple-testing deflation.
+    # Exact fast-path for all-identical (rank-1 equal-row) correlation matrix.
+    if r == 1 and all(abs(factor[i][0] - factor[0][0]) <= 1e-9 for i in range(1, m)):
+        return 0.0, 0.0
+
+    pairs = max(100, draws // 2)
+    rng = random.Random(seed)
+    gauss = rng.gauss
+    sample_means: list[float] = []
+
+    for _ in range(pairs):
+        g = [gauss(0.0, 1.0) for _ in range(r)]
+        hi = -math.inf
+        lo = math.inf
+        for row in factor:
+            val = 0.0
+            for lj, gj in zip(row, g, strict=True):
+                val += lj * gj
+            if val > hi:
+                hi = val
+            if val < lo:
+                lo = val
+        sample_means.append(0.5 * (hi - lo))
+
+    mean = sum(sample_means) / pairs
+    var = sum((x - mean) ** 2 for x in sample_means) / (pairs - 1)
+    se = math.sqrt(var / pairs)
+    return mean, se
+
+
+def effective_trials_from_corr(
+    corr: Sequence[Sequence[float]],
+    *,
+    mc_draws: int = 4000,
+    seed: int = 0,
+) -> EffectiveTrialsResult:
+    """Compute max-equivalent effective independent trials from an M x M correlation matrix.
+
+    Finds the smallest integer N in [1, M] such that `expected_max_z_bldp(N) >= E_hat + 2*se`,
+    where `E_hat` estimates E[max_i Z_i] for Z ~ N(0, corr) via deterministic antithetic
+    Monte Carlo using the Jacobi factor `L = V diag(sqrt(lambda+))`.
+
+    Also reports spectral diagnostics (`participation_ratio`, `spectral_entropy`, `li_ji`)
+    for inspection only; they are NOT used to set `conservative_trials`.
     """
     m = len(corr)
     if m == 0:
         raise ValueError("相关矩阵不能为空")
+    if mc_draws < 200:
+        raise ValueError("mc_draws 至少为 200")
     for i in range(m):
         if len(corr[i]) != m:
             raise ValueError("相关矩阵必须是方阵")
@@ -182,15 +300,17 @@ def effective_trials_from_corr(corr: Sequence[Sequence[float]]) -> EffectiveTria
     if m == 1:
         return EffectiveTrialsResult(
             nominal_trials=1,
+            expected_max_z=0.0,
+            expected_max_z_se=0.0,
+            conservative_trials=1,
             participation_ratio=1.0,
             spectral_entropy=1.0,
             li_ji=1.0,
-            conservative_trials=1,
             mean_abs_offdiag_corr=0.0,
             eigenvalues=(1.0,),
         )
 
-    raw_eigs = symmetric_eigenvalues(corr)
+    raw_eigs, eigvecs = symmetric_eigendecomposition(corr)
     if raw_eigs[-1] < -1e-6:
         raise ValueError(f"矩阵不是半正定相关矩阵（最小特征值 {raw_eigs[-1]:.3e}）")
     eigs = [max(0.0, e) for e in raw_eigs]
@@ -212,7 +332,6 @@ def effective_trials_from_corr(corr: Sequence[Sequence[float]]) -> EffectiveTria
 
     li_ji = 0.0
     for e in eigs:
-        # Clamp near-integer eigenvalues (e.g. 1.0 - 1e-14) so orthogonal trials give exact M.
         rounded_e = round(e)
         if abs(e - rounded_e) <= 1e-9:
             e = float(rounded_e)
@@ -220,29 +339,51 @@ def effective_trials_from_corr(corr: Sequence[Sequence[float]]) -> EffectiveTria
     li_ji = max(1.0, min(float(m), li_ji))
 
     off_sum = 0.0
+    max_abs_off = 0.0
     for i in range(m):
         for j in range(i + 1, m):
-            off_sum += abs(float(corr[i][j]))
+            val = abs(float(corr[i][j]))
+            off_sum += val
+            if val > max_abs_off:
+                max_abs_off = val
     mean_abs_corr = off_sum / (m * (m - 1) / 2.0)
 
-    # Guard against 1.0000000000000002 ceiling to 2 for identical copies.
-    upper = max(pr, spec_ent)
-    conservative = min(m, max(1, math.ceil(upper - 1e-9)))
+    if max_abs_off <= 1e-12:
+        e_max = expected_max_z_bldp(m)
+        e_se = 0.0
+        conservative = m
+    else:
+        e_max, e_se = _mc_expected_max_z(eigs, eigvecs, draws=mc_draws, seed=seed)
+        target = e_max + 2.0 * e_se
+        conservative = m
+        for cand in range(1, m + 1):
+            if expected_max_z_bldp(cand) >= target - 1e-12:
+                conservative = cand
+                break
 
     return EffectiveTrialsResult(
         nominal_trials=m,
+        expected_max_z=e_max,
+        expected_max_z_se=e_se,
+        conservative_trials=conservative,
         participation_ratio=pr,
         spectral_entropy=spec_ent,
         li_ji=li_ji,
-        conservative_trials=conservative,
         mean_abs_offdiag_corr=mean_abs_corr,
         eigenvalues=tuple(eigs),
     )
 
 
-def effective_independent_trials(return_series: Sequence[Sequence[float]]) -> EffectiveTrialsResult:
-    """Estimate effective independent trials directly from M equal-length return series."""
-    return effective_trials_from_corr(correlation_matrix(return_series))
+def effective_independent_trials(
+    return_series: Sequence[Sequence[float]],
+    *,
+    mc_draws: int = 4000,
+    seed: int = 0,
+) -> EffectiveTrialsResult:
+    """Estimate max-equivalent independent trials directly from M equal-length return series."""
+    return effective_trials_from_corr(
+        correlation_matrix(return_series), mc_draws=mc_draws, seed=seed
+    )
 
 
 # --- 2. Pure-noise synthetic series generators (strictly zero true alpha) ---
@@ -453,6 +594,7 @@ def calibrate_null_thresholds(
     pairwise_corr: float = 0.0,
     regimes: Sequence[str] = NOISE_REGIMES,
     thresholds: GateThresholds = GateThresholds(),
+    neff_draws: int = 800,
     seed: int = 42,
 ) -> tuple[RegimeCalibrationResult, ...]:
     """Measure empirical FPR (trials_per_rep=1) or FWER (trials_per_rep>1) on pure noise.
@@ -505,7 +647,9 @@ def calibrate_null_thresholds(
                         generate_null_returns(periods, regime=regime, rng=rng)
                         for _ in range(trials_per_rep)
                     ]
-                n_eff = effective_independent_trials(family).conservative_trials
+                n_eff = effective_independent_trials(
+                    family, mc_draws=neff_draws, seed=seed
+                ).conservative_trials
 
             n_eff_sum += n_eff
             # Pick the best-Sharpe trial (worst-case researcher data-mining selection).
