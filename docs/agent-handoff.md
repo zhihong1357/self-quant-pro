@@ -2,6 +2,22 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-11-30（PR #37，决策 0035）· Antigravity · 上线 U2 零成本基础源定时同步与私有存储桶一键盘点工作流
+
+**进展**
+- **PR #34（`cca1899`）、PR #35（`2730d94`）、PR #36（`08bdd77`）已由所有者全部合并进 `main`**，`main` 云端 CI（run `46429424290`）全绿。
+- 核实草稿 **PR #32**（`H-0010` / `T-0007`）对最新 `main@08bdd77` 仍保持 `MERGEABLE`（零冲突），`uv run sqp trial code-hashes btc_eth_001 --from-main` 9 个锁定核心文件指纹仍与批准 `#1` 逐字节一致。
+- 紧扣 2026-12-01 U2 前向时钟启动与模型 B 第 9 轮 C2 建议，开出零冲突小 PR（**PR #37**，`antigravity/u2-base-sync-and-inventory-workflows`，**零改动任何 Python 代码、零触碰 9 个锁定文件、零触碰 `STAGE`/`config/`/`registry/`**）：
+  1. **[决策 0035](decisions/0035-u2-base-sync-and-inventory-workflows.md)** 与 `docs/decisions/README.md`：按冻结规则明确列名授权新增两份工作流。
+  2. **`.github/workflows/u2-base-sync.yml`**：每日 `01:23 UTC` 同步并建表美国财政部利率曲线（`us-treasury`），每周三 `02:37 UTC` 同步并建表 Kenneth French（`kenneth-french`），支持 `workflow_dispatch` 手动触发与 `--dry-run`；无密钥谷歌云联合身份认证，动作全钉提交哈希，参数全经环境变量与正则校验。
+  3. **`.github/workflows/bucket-inventory.yml`**：仅手动触发的只读元数据盘点入口，默认检查 `2026-11` 月度表就绪状态与 `--inspect-gen1-dates`（Deribit/GEX 提交日期覆盖），将零行情数值摘要同步输出到 Actions 运行摘要卡（`GITHUB_STEP_SUMMARY`）。
+
+**下一步**
+- 所有者合并 PR #37（`Create a merge commit`）后，建议立刻在 GitHub Actions 页面手动点一次：
+  1. `u2-base-sync`（`source=all`，把 1926/1990 零成本历史基线一次性入桶建表，从此明天 12-01 起自动按日更新）；
+  2. `bucket-inventory`（一键查看 4.5 GB 余量、`2026-11` 就绪状态、东京 30 分钟缺口/停摆小时数与第一代 Deribit/GEX 日期覆盖）。
+- **PR #32 继续保持草稿**，待 12 月初通过 `bucket-inventory` 看到 `2026-11：已就绪` 且复核 9 文件指纹无误后，解除草稿并合并开跑 `T-0007` 验收进 G3。
+
 ## 2026-11-29/30（PR #36，叠在 PR #35 上，模型 B 第 9 轮全部签字可合并）· Antigravity · 工具 B：只读私有存储桶覆盖度盘点（`sqp data inventory`，零交易数值）
 
 **进展**

@@ -1,0 +1,117 @@
+name: u2-base-sync
+
+# 把 U2 零成本基础源（美国财政部每日利率曲线 + Kenneth French 因子/行业日频库）
+# 原样只增同步进私有存储桶并整理成整洁长表 Parquet（决策 0034、决策 0035）。
+# 落盘前完整校验防毒丸；按 SHA-256 去重不膨胀；日志只打印对象计数与失败明细，零行情数值。
+# 定时：财政部每日 01:23 UTC（美东晚间发布后）；Kenneth French 每周三 02:37 UTC。
+
+on:
+  schedule:
+    - cron: "23 1 * * *"
+    - cron: "37 2 * * 3"
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "同步哪个零成本基础源"
+        type: choice
+        default: all
+        options:
+          - all
+          - us-treasury
+          - kenneth-french
+      start_year:
+        description: "仅财政部生效：起始年份（4 位数字，留空按默认起始年）"
+        required: false
+        default: ""
+      end_year:
+        description: "仅财政部生效：结束年份（4 位数字，留空到今年）"
+        required: false
+        default: ""
+      dry_run:
+        description: "只列出计划，不下载也不建表"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: u2-base-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+      - name: 安装依赖
+        run: uv sync --locked
+      - name: 决定本轮同步源
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          INPUT_SOURCE: ${{ inputs.source }}
+        run: |
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            if [ "$SCHEDULE" = "23 1 * * *" ]; then
+              src="us-treasury"
+            elif [ "$SCHEDULE" = "37 2 * * 3" ]; then
+              src="kenneth-french"
+            else
+              echo "未识别的定时表达式：$SCHEDULE" >&2
+              exit 1
+            fi
+          else
+            src="${INPUT_SOURCE:-all}"
+          fi
+          case "$src" in
+            all|us-treasury|kenneth-french) ;;
+            *) echo "非法数据源：$src" >&2; exit 1 ;;
+          esac
+          echo "source=$src" >> "$GITHUB_OUTPUT"
+      - name: 读取存储配置
+        id: cfg
+        run: |
+          uv run python - >> "$GITHUB_OUTPUT" <<'PY'
+          import tomllib
+          with open("config/storage.toml", "rb") as f:
+              gcp = tomllib.load(f)["gcp"]
+          print(f"provider={gcp['workload_identity_provider']}")
+          print(f"project={gcp['project_id']}")
+          PY
+      - name: 连上谷歌云（联合身份，没有密钥）
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ steps.cfg.outputs.provider }}
+          project_id: ${{ steps.cfg.outputs.project }}
+      - name: 同步原始文件（落盘前校验，只增不改）
+        env:
+          SOURCE: ${{ steps.plan.outputs.source }}
+          START_YEAR: ${{ inputs.start_year }}
+          END_YEAR: ${{ inputs.end_year }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          args=(--source "$SOURCE")
+          if [ -n "$START_YEAR" ]; then
+            [[ "$START_YEAR" =~ ^[0-9]{4}$ ]] || { echo "start_year 必须是 4 位年份" >&2; exit 1; }
+            args+=(--start-year "$START_YEAR")
+          fi
+          if [ -n "$END_YEAR" ]; then
+            [[ "$END_YEAR" =~ ^[0-9]{4}$ ]] || { echo "end_year 必须是 4 位年份" >&2; exit 1; }
+            args+=(--end-year "$END_YEAR")
+          fi
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          uv run sqp data sync-u2-base "${args[@]}"
+      - name: 整理成研究用 Parquet 表
+        if: ${{ !cancelled() && inputs.dry_run != true }}
+        env:
+          SOURCE: ${{ steps.plan.outputs.source }}
+        run: uv run sqp data build-u2-base --source "$SOURCE"

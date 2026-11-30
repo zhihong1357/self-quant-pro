@@ -38,3 +38,4 @@
 | [0032](0032-btc-eth-001-study-n5-and-isolation-order.md) | 合入 `btc_eth_001` 盲复现研究与合成彩排，补齐 N5 与三文件必锁，并将方案 B 硬期限前移至消耗金库批准之前 |
 | [0033](0033-study-subprocess-isolation.md) | 研究代码 Linux 内核子进程隔离沙箱（方案 B）、九文件全链路 L4 锁与 PR #30 遗留项 P1–P6 |
 | [0034](0034-u2-etf-first-principles-design.md) | U2（美国上市跨资产 ETF）第一性原理设计：双轨非平稳架构、五项前置方案、数据源条款避坑与存储余量核查 |
+| [0035](0035-u2-base-sync-and-inventory-workflows.md) | 新增 U2 零成本基础源定时同步（财政部每日/Kenneth French 每周）与手动只读存储桶覆盖度盘点工作流 |
