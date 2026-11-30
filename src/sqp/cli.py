@@ -341,6 +341,7 @@ def _data_sync_u2_base(args: argparse.Namespace) -> int:
     room = max(0, limit - used)
     sources = ("us-treasury", "kenneth-french") if args.source == "all" else (args.source,)
     failed = 0
+    capped = 0
     for src in sources:
         if src == "us-treasury":
             rep = u2_base.sync_us_treasury(
@@ -362,13 +363,14 @@ def _data_sync_u2_base(args: argparse.Namespace) -> int:
         if rep.manifest:
             print(f"[{rep.source}] 清单：{rep.manifest}")
         if rep.capped:
+            capped += len(rep.capped)
             print(f"[{rep.source}] 触及存储上限未写：{len(rep.capped)} 个")
         if rep.failed:
             failed += len(rep.failed)
             print(f"[{rep.source}] 失败 {len(rep.failed)} 项：")
             for line in rep.failed:
                 print(f"  {line}")
-    return 1 if failed else 0
+    return 1 if (failed or capped) else 0
 
 
 def _data_build_u2_base(args: argparse.Namespace) -> int:
@@ -378,6 +380,7 @@ def _data_build_u2_base(args: argparse.Namespace) -> int:
     room = max(0, limit - used)
     sources = ("us-treasury", "kenneth-french") if args.source == "all" else (args.source,)
     capped = 0
+    failed = 0
     for src in sources:
         rep = (
             u2_base.build_us_treasury(store, room=room)
@@ -386,12 +389,17 @@ def _data_build_u2_base(args: argparse.Namespace) -> int:
         )
         room = max(0, room - rep.bytes_written)
         capped += len(rep.capped)
+        failed += len(rep.failed)
         print(
             f"[{rep.source}] 新建分块 {rep.parts} 个、{rep.rows:,} 行（{_mb(rep.bytes_written)}）"
         )
         if rep.capped:
             print(f"[{rep.source}] 触及存储上限未写：{len(rep.capped)} 个")
-    return 1 if capped else 0
+        if rep.failed:
+            print(f"[{rep.source}] 失败 {len(rep.failed)} 项：")
+            for line in rep.failed:
+                print(f"  {line}")
+    return 1 if (capped or failed) else 0
 
 
 def _calibrate(args: argparse.Namespace) -> int:

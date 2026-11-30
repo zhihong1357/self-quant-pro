@@ -2,18 +2,20 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
-## 2026-11-29（PR #35，叠在 PR #34 上）· Antigravity · 工具 A：U2 零成本基础源（美国财政部 + Kenneth French）只增同步与建表
+## 2026-11-29/30（PR #35，叠在 PR #34 上，含模型 B 第 8 轮复审修订）· Antigravity · 工具 A：U2 零成本基础源（美国财政部 + Kenneth French）只增同步与建表
 
 **进展**
-- 按所有者拍板（组合做法：选项 1 审 PR #34 + 并行完成 A → B），先交付 PR #34 的独立审查包（供模型 B 复核），并顺次交付工具 A（**PR #35**，`antigravity/u2-base-sources-ingestion`，基于 PR #34 分支，**零触碰 9 个锁定文件与任何冻结文件、零新增依赖、与草稿 PR #32 零冲突**）：
+- 已合并最新 PR #34（`3b1734b`），并按模型 B 第 8 轮独立审查（`review_result_b8_pr34_pr35_pr36.md`）完成 PR #35 全部 2 项阻塞（**B1–B2**）、1 项建议（**S1**）与增强（**C2**）修订，保持**零触碰 9 个锁定核心文件与任何冻结文件、零新增依赖、与草稿 PR #32 零冲突**：
   1. **`src/sqp/data/u2_base.py`**：
-     - 读取 `registry/sources/us-treasury.toml` 与 `registry/sources/kenneth-french.toml`，严格只增不改同步至 `raw/us-treasury/` 与 `raw/kenneth-french/` 并写 `manifests/`（当年财政部与 Kenneth French 均按日期快照 + SHA-256 去重，不覆写也不膨胀存储桶，严格遵守 4.5 GB 空间上限）。
-     - 确定性解析与整洁长表 Parquet 建表（`date`、`series`、`value`、`knowable_time` + `.sha256.json` + `.inputs.json`）：财政部利率除 100 转小数、自动兼容各年新增期限列、`knowable_time` 保守取当日 `23:00Z`（18:00 EST，无夏令时前视）；Kenneth French 仅提取主日频段（避免混入等权/年度段）、自动剔除 `-99.99`/`-999` 缺失哨兵、除 100 转小数、`knowable_time` 保守取次月末（月度 CRSP 滞后），含 50 MB 解压体积保护。
-  2. **`src/sqp/cli.py`**：新增 `sqp data sync-u2-base` 与 `sqp data build-u2-base`（支持 `--local`、`--source`、`--start-year`/`--end-year`、`--dry-run`，日志零交易数值输出）。
-  3. **`tests/test_u2_base.py`**：覆盖财政部与 Kenneth French 解析、多表隔离、哨兵剔除、SHA-256 去重、只增快照、4.5 GB 空间封顶、校验和核对与 CLI 干跑。
+     - **B1（跨年终版排序已修）**：新增 `_treasury_order` 将全年终版 `{year}.csv` 严格排在所有 `{year}_asof_{YYYYMMDD}.csv` 快照之后，杜绝 `.`（0x2E）小于 `_`（0x5F）导致跨年后终版永不建表。
+     - **B2（落盘前校验 + 建表逐项隔离已修）**：`sync_us_treasury` 与 `sync_kenneth_french` 在写入只增存储前先完成完整解析校验（财政部要求 `Date` 表头且 ≥ 1 行，French 要求有效 ZIP 且 ≥ 1 行），彻底阻断 HTTP 200 错误网页变成永久毒丸；`BuildReport` 增加 `failed` 列表，建表循环逐项 `try/except` 隔离坏对象不连累其他年份/快照。
+     - **S1（财政部冬令时缓冲 + 前向首见时间已修）**：`_treasury_knowable` 统一改保守次日 `00:00Z`（19:00 EST / 20:00 EDT，冬夏令时均留 ≥ 1 小时缓冲）；对 `2026-12-01` 起的 U2 前向观测，按清单 `fetched_at` 追溯每个 `(date, series)` 的**首次抓到时间**并取 `max(00:00Z, first_seen)`（跨快照与跨年终版不漂移）。
+     - **C2（冲突重复行报错已修）**：新增 `_dedup_or_raise`，同日同序列同值去重，同日同序列不同值直接抛 `ValueError`，不再静默 `keep="last"`。
+  2. **`src/sqp/cli.py`**：`sqp data sync-u2-base` 与 `sqp data build-u2-base` 在存在失败项或触顶时均打印明细并返回非零退出码 `1`。
+  3. **`tests/test_u2_base.py`**：补齐跨年 3 步复现（B1 + S1 首见时间）、HTTP 200 HTML 毒丸 3 步复现与坏对象建表隔离（B2）、冲突值报错（C2）全部回归测试。
 
 **下一步**
-- 等 PR #34 经模型 B 复核合并进 `main` 后，GitHub 自动把本 PR 基准切回 `main`，即可直接以 merge commit 合并。进 G3 后按需补一条云端同步工作流即可把 1926/1990 零成本基础表入桶。
+- 等 PR #34 与本 PR 经模型 B 复核签字后，先合并 PR #34、再以 `Create a merge commit` 合并 PR #35。进 G3 后按需补一条云端同步工作流即可把 1926/1990 零成本基础表入桶。
 
 ## 2026-11-29/30（PR #34，含模型 B 第 8 轮复审修订）· Antigravity · G3 零冲突抢跑：纯噪声误报率校准引擎、有效独立试验数与 C6 确定性门禁构件
 
