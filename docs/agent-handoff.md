@@ -2,23 +2,23 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
-## 2026-11-29/30（PR #34，含模型 B 第 8 轮复审修订）· Antigravity · G3 零冲突抢跑：纯噪声误报率校准引擎、有效独立试验数与 C6 确定性门禁构件
+## 2026-11-29/30（PR #34，含模型 B 第 8/9 轮复审修订）· Antigravity · G3 零冲突抢跑：纯噪声误报率校准引擎、有效独立试验数与 C6 确定性门禁构件
 
 **进展**
 - **PR #33（决策 0034 + 冻结 `U2.toml`）已合并进 `main`（`853e386`）**，`main` 云端 CI（run `46282904912`）全绿，U2 `2026-12-01` 前向时钟已在 12 月 1 日前干净锁盘。
 - 核实待命草稿 **PR #32**（`H-0010` / `T-0007`）对最新 `main@853e386` 保持 `MERGEABLE`（零冲突），`uv run sqp trial code-hashes btc_eth_001 --from-main` 算出的 9 文件指纹仍与批准 `#1` 逐字节一致。
-- 按模型 B 第 8 轮独立审查（`review_result_b8_pr34_pr35_pr36.md`）意见完成全部 3 项阻塞（**B1–B3**）、7 项建议（**S1–S7**）与多项增强（**C2/C3/C4/C6**）修订，保持**零触碰 9 个锁定核心文件、零触碰任何冻结文件（含 `config/protocol.toml` 与 `STAGE`）、零新增外部依赖**：
+- 按模型 B 第 8 轮独立审查（`review_result_b8_pr34_pr35_pr36.md`）及第 9 轮复审（`review_result_b9_pr34_pr35_pr36_round2.md`）意见完成全部阻塞与建议修订（保持**零触碰 9 个锁定核心文件、零触碰任何冻结文件（含 `config/protocol.toml` 与 `STAGE`）、零新增外部依赖**）：
   1. **`src/sqp/research/calibration.py` + `sqp calibrate` 命令（G3 核心验收工具，纯合成数据，不计试验次数）**：
-     - **B1 + S3 已修**：Jacobi 升级为特征值+特征向量完整分解（`symmetric_eigendecomposition`）且不收敛时显式抛 `RuntimeError`；`conservative_trials` 改为**蒙特卡洛最大值等价独立试验数**（对 $L = V\operatorname{diag}(\sqrt{\lambda^+})$ 用对偶抽样估 $\hat{E}[\max_i Z_i]$ 及标准误，取最小整数 $N \in [1, M]$ 使 `E_BLdP(N) >= E_hat + 2*se`），已通过模型 B 全部 4 个等相关解析 oracle（含 $M=20,\rho=0.90$ 与 $M=30,\rho=0.95$）及区块簇对照；PR / 谱熵有效秩 / Li-Ji 仅留作诊断字段、不进入 DSR。
-     - **纯噪声误报率/族错误率校准器（`calibrate_null_thresholds`）**：覆盖 4 种零优势体制（`gaussian`、`fat_tail_t4`、`ar1_pos`、`fat_tail_ar1`+GARCH），复用 `engine.summarize` 同口径肥尾标准误与 Bartlett HAC，并采用精确连续 Lo(2002) HAC 修正的 `dsr_hac`（提示：首轮 300 轮仅作定性摸底，G3 冻结 `config/protocol.toml` 前须跑 ≥ 2,000–5,000 轮）。
-     - **S2 已修**：为 `engine.py` 端到端核验补齐**前视金丝雀**（诚实标 `knowable_time = t+1` 被拒、伪造 `t` 立刻炸出夏普 > 20）与**收益错位金丝雀**（正确引擎近零、错位一期立刻炸出夏普 > 20）；删去“25 轮 0/25 误报证明无偏差”的不严谨表述（0/25 单侧 95% 上界约 11%）。
-  2. **`src/sqp/research/gates.py`（模型 B C6 清单确定性门禁构件，已修 B2/B3/S1/S4/S5/S6/S7/C2–C4）**：
-     - **S4**：`ewma_correlation` 遇到退化/常数方差（如停牌）返回 `None`，彻底杜绝浮点舍入假相关；显式权重对照误差 `≤ 1e-14`。
-     - **S1 + C2**：`calibrate_cusum_thresholds` 新增 `ar1_phi` 与经验残差平稳块自助法（Politis–Romano），防止正自相关导致 3 倍误退役；新增滞后一期标准化辅助函数 `standardize_for_cusum`（须输入未降风险的影子策略收益）。
-     - **B2 + S6**：`check_role_registration` 采用 NFKC + strip + casefold 规范化阻断大小写/空格/全角绕过，严禁 `bool` 混入危机符号，并支持对照已冻结 `HedgeSpec` 阻断二次登记篡改参照组合或阈值。
-     - **B3 + S7**：`apply_no_trade_band` 校验 `Σcurrent ≤ 1`，总权重超 1 时**仅从买入交易腿按比例扣减、区间内持仓分毫不动**；换手字段统一为 `traded_abs = Σ|Δw|`，与 `engine.portfolio_returns` 口径 1:1 对齐。
-     - **S5 + C3 + C4**：`check_modern_decay_floor` 禁负 `min_floor`；`check_cross_asset_breadth` 与 `check_regime_coverage` 校验 ID 唯一、非有限统计量记失败不静默剔除、校验 `0 ≤ active ≤ total`，并将默认 `min_eligible_regimes` 提至 3。
-  3. **`tests/test_calibration_and_gates.py`**：补齐全部 B1 oracle、B2 绕过、B3 缩放、S1–S7 与 C2–C4 回归测试。
+     - **B1 + S3 + 第 9 轮 S1 已修**：Jacobi 升级为特征值+特征向量完整分解（`symmetric_eigendecomposition`）且不收敛显式抛 `RuntimeError`；`conservative_trials` 改为**无上限封顶的蒙特卡洛最大值等价独立试验数**（独立分支改用精确数值积分 `_expected_max_z_iid`，取消 `N <= M` 封顶以覆盖 Slepian 负相关小族如“信号+反向”及 `M=2` 独立情形），已通过模型 B 35 例等相关、3 种区块簇与 `M=2` 负相关/独立全部校验；PR / 谱熵有效秩 / Li-Ji 仅作诊断字段。
+     - **纯噪声误报率/族错误率校准器（`calibrate_null_thresholds`）**：覆盖 4 种零优势体制（`gaussian`、`fat_tail_t4`、`ar1_pos`、`fat_tail_ar1`+GARCH），复用 `engine.summarize` 同口径肥尾标准误与 Bartlett HAC，并采用精确连续 Lo(2002) HAC 修正的 `dsr_hac`（提示：G3 冻结 `config/protocol.toml` 前须跑 ≥ 2,000–5,000 轮）。
+     - **S2 已修**：为 `engine.py` 端到端核验补齐前视金丝雀与收益错位金丝雀。
+  2. **`src/sqp/research/gates.py`（模型 B C6 清单确定性门禁构件，已修第 8/9 轮全部 B/S 项）**：
+     - **S4**：`ewma_correlation` 遇到退化/常数方差返回 `None`；显式权重对照误差 `≤ 1e-14`。
+     - **S1 + C2**：`calibrate_cusum_thresholds` 新增 `ar1_phi` 与平稳块自助法（G3 冻结前可接入 Politis–White 自动块长并与 AR(1) 交叉取严）；`standardize_for_cusum` 返回 `(offset, z_series)` 且去除 `assert`。
+     - **B2 + S6 + 第 9 轮 S2/S3**：`_canon_id` 增补严格 ASCII 白名单 `^[a-z0-9][a-z0-9._-]{0,63}$`（同时阻断零宽空格/ZWJ/BOM/软连字符/西里尔同形字）；严禁 `bool` 混入危机符号；`prior_role == "crisis_hedge"` 时若未传冻结规格或缺失该族一律**失败即停（fail closed）**。
+     - **B3 + S7 + 第 9 轮 C3**：`apply_no_trade_band` 校验 `Σcurrent ≤ 1`，超 1 时仅从买入交易腿按比例扣减（区间内持仓分毫不动），削减后落到区间以下的碎额买入直接取消回到原仓位；换手字段统一为 `traded_abs = Σ|Δw|`。
+     - **S5 + C3 + C4**：`check_modern_decay_floor` 禁负 `min_floor`；`check_cross_asset_breadth` 与 `check_regime_coverage` 校验 ID 唯一、非有限统计量记失败、`0 ≤ active ≤ total`，默认 `min_eligible_regimes = 3`。
+  3. **`tests/test_calibration_and_gates.py`**：补齐全部第 8/9 轮回归与对抗测试。
 
 **下一步**
 - 交付复审包供模型 B 快速复核 PR #34（B1–B3、S1–S7）、PR #35（B1–B2、S1、C2）与 PR #36（C1–C3）；签字后依次以 `Create a merge commit` 合并 PR #34 → PR #35 → PR #36。

@@ -158,14 +158,44 @@ def expected_max_z_bldp(n: int) -> float:
     return (1.0 - stats.EULER_MASCHERONI) * z1 + stats.EULER_MASCHERONI * z2
 
 
+def _expected_max_z_iid(m: int) -> float:
+    """Exact numerical E[max of m iid N(0, 1)] via midpoint quadrature."""
+    if m <= 1:
+        return 0.0
+    h = 0.01
+    return h * sum(
+        (i * h) * m * _Z.pdf(i * h) * (_Z.cdf(i * h) ** (m - 1)) for i in range(-1000, 1001)
+    )
+
+
+def _min_bldp_trials(target: float) -> int:
+    """Smallest integer N >= 1 such that `expected_max_z_bldp(N) >= target`."""
+    if target <= 1e-12:
+        return 1
+    lo, hi = 1, 2
+    while expected_max_z_bldp(hi) < target - 1e-12:
+        lo = hi
+        hi *= 2
+        if hi > 10_000_000:
+            raise ValueError(f"目标期望最大值过大，无法映射到有限试验数：{target:.4f}")
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if expected_max_z_bldp(mid) >= target - 1e-12:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+
 @dataclass(frozen=True)
 class EffectiveTrialsResult:
     """Effective independent trial count estimated from a correlation matrix.
 
-    `conservative_trials` is the max-equivalent independent trial count N used for DSR
-    deflation: the smallest integer N in [1, M] whose Bailey & Lopez de Prado expected-max
-    hurdle covers the Monte Carlo upper confidence bound (E_hat + 2*se) of E[max_i Z_i]
-    for Z ~ N(0, C).
+    `conservative_trials` is the max-equivalent independent trial count N >= 1 used for DSR
+    deflation: the smallest integer N whose Bailey & Lopez de Prado expected-max hurdle covers
+    the upper confidence bound (E_hat + 2*se) of E[max_i Z_i] for Z ~ N(0, C). Note that by
+    Slepian's inequality (and BLdP's slight underestimate at M=2), negatively correlated or
+    small independent families can legitimately yield N > M.
 
     `participation_ratio`, `spectral_entropy`, and `li_ji` are spectral diagnostics only
     and are NOT used to set the DSR hurdle (spectral dispersion under-counts high-rho sets).
@@ -275,9 +305,11 @@ def effective_trials_from_corr(
 ) -> EffectiveTrialsResult:
     """Compute max-equivalent effective independent trials from an M x M correlation matrix.
 
-    Finds the smallest integer N in [1, M] such that `expected_max_z_bldp(N) >= E_hat + 2*se`,
+    Finds the smallest integer N >= 1 such that `expected_max_z_bldp(N) >= E_hat + 2*se`,
     where `E_hat` estimates E[max_i Z_i] for Z ~ N(0, corr) via deterministic antithetic
-    Monte Carlo using the Jacobi factor `L = V diag(sqrt(lambda+))`.
+    Monte Carlo using the Jacobi factor `L = V diag(sqrt(lambda+))` (or exact numerical
+    quadrature when `corr` is the identity matrix). Does NOT cap N at M so negatively
+    correlated or small independent families (e.g. signal + opposite) are never under-counted.
 
     Also reports spectral diagnostics (`participation_ratio`, `spectral_entropy`, `li_ji`)
     for inspection only; they are NOT used to set `conservative_trials`.
@@ -349,17 +381,12 @@ def effective_trials_from_corr(
     mean_abs_corr = off_sum / (m * (m - 1) / 2.0)
 
     if max_abs_off <= 1e-12:
-        e_max = expected_max_z_bldp(m)
+        e_max = _expected_max_z_iid(m)
         e_se = 0.0
-        conservative = m
+        conservative = max(m, _min_bldp_trials(e_max))
     else:
         e_max, e_se = _mc_expected_max_z(eigs, eigvecs, draws=mc_draws, seed=seed)
-        target = e_max + 2.0 * e_se
-        conservative = m
-        for cand in range(1, m + 1):
-            if expected_max_z_bldp(cand) >= target - 1e-12:
-                conservative = cand
-                break
+        conservative = _min_bldp_trials(e_max + 2.0 * e_se)
 
     return EffectiveTrialsResult(
         nominal_trials=m,
