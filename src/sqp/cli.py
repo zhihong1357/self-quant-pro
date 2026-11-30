@@ -1,5 +1,5 @@
-"""Command line: `sqp check`, `sqp power`, `sqp ledger append`, `sqp inherit scan|verify`,
-`sqp storage check`, `sqp data sync|build|profile`, `sqp trial run`."""
+"""Command line: `sqp check`, `sqp power`, `sqp calibrate`, `sqp ledger append`,
+`sqp inherit scan|verify`, `sqp storage check`, `sqp data sync|build|profile`, `sqp trial run`."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from sqp.checks import run_all
 from sqp.data import binance_api, build, gen1, profile, vision
 from sqp.data.pit import PointInTime
 from sqp.repo import GitError, Repo
-from sqp.research import run
+from sqp.research import calibration, run
 
 
 def _check(args: argparse.Namespace) -> int:
@@ -333,6 +333,59 @@ def _data_profile(args: argparse.Namespace) -> int:
     return 0
 
 
+def _calibrate(args: argparse.Namespace) -> int:
+    thresholds = calibration.GateThresholds(
+        t_stat=args.t,
+        deflated_sharpe=args.dsr,
+        drop_best_trades=args.drop_best,
+        min_positive_quarters=args.min_quarters,
+    )
+    results = calibration.calibrate_null_thresholds(
+        periods=args.days,
+        periods_per_year=args.days_per_year,
+        replications=args.replications,
+        trials_per_rep=args.trials,
+        pairwise_corr=args.corr,
+        thresholds=thresholds,
+        seed=args.seed,
+    )
+    print(
+        f"纯噪声误报率校准（样本 {args.days} 期 / 年化 {args.days_per_year:g}，"
+        f"每轮 {args.trials} 次试验、相关系数 {args.corr:.2f}，"
+        f"重复 {args.replications} 轮，种子 {args.seed}）"
+    )
+    print(
+        f"门槛：t ≥ {args.t:g}，DSR ≥ {args.dsr:g}，"
+        f"去最好 {args.drop_best} 期仍正，正收益季度 ≥ {args.min_quarters}/4"
+    )
+    print(
+        "| 噪声体制 | 有效试验 N_eff | 原始 t 误报率 | HAC t 误报率 | HAC+原DSR "
+        "| 全套门禁误报率 | 均值最大夏普 | 95%分位最大夏普 |"
+    )
+    print("|---|---|---|---|---|---|---|---|")
+    for r in results:
+        print(
+            f"| {r.regime} | {r.mean_effective_trials:.2f} | "
+            f"{r.fpr_raw_t:.2%} | {r.fpr_hac_t:.2%} | "
+            f"{r.fpr_hac_and_dsr_raw:.2%} | {r.fpr_full_protocol:.2%} | "
+            f"{r.mean_max_sharpe:.2f} | {r.p95_max_sharpe:.2f} |"
+        )
+    if args.engine_panel:
+        eng = calibration.calibrate_engine_panel_noise(
+            replications=args.panel_replications,
+            periods_per_year=args.days_per_year,
+            t_threshold=args.t,
+            seed=args.seed,
+        )
+        print(
+            f"\n真实横截面引擎纯噪声核验（{eng.replications} 轮 × {eng.symbols} 品种 "
+            f"× {eng.periods} 期，单边成本 {eng.cost_rate:.4%}）："
+            f"毛夏普均值 {eng.mean_gross_sharpe:+.2f}（HAC 误报率 {eng.fpr_gross_t_hac:.2%}），"
+            f"净夏普均值 {eng.mean_net_sharpe:+.2f}（HAC 误报率 {eng.fpr_net_t_hac:.2%}）。"
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sqp", description="self-quant-pro：治理检查与研究工具")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -349,6 +402,30 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--power", type=float, default=0.8, help="想要的把握")
     p.add_argument("--trials", type=int, default=0, help="累计试验次数（含继承的）")
     p.set_defaults(func=_power)
+
+    p = sub.add_parser("calibrate", help="G3 纯噪声误报率校准（全合成数据，不计试验次数）")
+    p.add_argument("--days", type=int, default=639, help="样本长度（期数），默认 U1 确认集 639")
+    p.add_argument("--days-per-year", type=float, default=365.0, help="加密 365，股票 252")
+    p.add_argument("--replications", type=int, default=400, help="蒙特卡洛重复轮数")
+    p.add_argument(
+        "--trials",
+        type=int,
+        default=10,
+        help="每轮挑最优的试验次数（1=单次，>1=族内多重检验）",
+    )
+    p.add_argument("--corr", type=float, default=0.0, help="族内试验成对相关系数（0 到 <1）")
+    p.add_argument("--t", type=float, default=3.0, help="t 统计量门槛")
+    p.add_argument("--dsr", type=float, default=0.95, help="折损夏普（DSR）门槛")
+    p.add_argument("--drop-best", type=int, default=2, help="去掉最好的期数后收益仍须为正")
+    p.add_argument("--min-quarters", type=int, default=3, help="4 等分期内正收益期数下限")
+    p.add_argument("--seed", type=int, default=42, help="固定随机种子")
+    p.add_argument(
+        "--engine-panel",
+        action="store_true",
+        help="同时跑真实横截面引擎端到端纯噪声核验",
+    )
+    p.add_argument("--panel-replications", type=int, default=25, help="横截面引擎核验轮数")
+    p.set_defaults(func=_calibrate)
 
     p = sub.add_parser("ledger", help="账本工具")
     ledger_sub = p.add_subparsers(dest="ledger_command", required=True)
