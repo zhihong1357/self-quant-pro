@@ -307,6 +307,83 @@ def test_duplicate_identical_deduped_but_conflicting_values_raise() -> None:
         u2_base.parse_french_zip(conflict_zip)
 
 
+def test_treasury_revised_forward_value_advances_knowable_time(tmp_path: Path) -> None:
+    """Round-9 S1: a revised forward observation must take the revision's capture timestamp."""
+    store = storage.LocalStore(tmp_path)
+    stage = {"mode": "dec15"}
+
+    def fake_fetch(_url: str) -> bytes:
+        if stage["mode"] == "dec15":
+            return b"Date,2 Yr,10 Yr\n12/14/2026,3.80,4.10\n"
+        if stage["mode"] == "dec16":
+            return b"Date,2 Yr,10 Yr\n12/14/2026,3.80,4.20\n"
+        return b"Date,2 Yr,10 Yr\n12/14/2026,3.80,4.20\n12/31/2026,3.85,4.25\n"
+
+    t_dec15 = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+    t_dec16 = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+    t_jan05 = datetime(2027, 1, 5, 12, 0, tzinfo=UTC)
+
+    u2_base.sync_us_treasury(
+        REPO, store, fetch=fake_fetch, now=t_dec15, start_year=2026, end_year=2026
+    )
+    stage["mode"] = "dec16"
+    u2_base.sync_us_treasury(
+        REPO, store, fetch=fake_fetch, now=t_dec16, start_year=2026, end_year=2026
+    )
+    stage["mode"] = "jan05"
+    u2_base.sync_us_treasury(
+        REPO, store, fetch=fake_fetch, now=t_jan05, start_year=2026, end_year=2026
+    )
+
+    rep = u2_base.build_us_treasury(store)
+    assert rep.parts == 3
+    assert not rep.failed
+    df = pl.read_parquet(
+        io.BytesIO(store.get("datasets/us-treasury/ust-par-yield-curve/v1/2026.r01.parquet"))
+    )
+    # Unchanged 2 Yr keeps Dec 15 capture time.
+    kt_2y = df.filter((pl.col("date") == date(2026, 12, 14)) & (pl.col("series") == "2 Yr"))[
+        "knowable_time"
+    ].item()
+    assert kt_2y == t_dec15
+    # Revised 10 Yr (4.10 -> 4.20 on Dec 16) MUST advance to Dec 16 (not Dec 15, not Jan 5).
+    row_10y = df.filter((pl.col("date") == date(2026, 12, 14)) & (pl.col("series") == "10 Yr"))
+    assert row_10y["value"].item() == pytest.approx(0.0420, abs=1e-12)
+    assert row_10y["knowable_time"].item() == t_dec16
+
+
+def test_missing_or_corrupt_manifest_fails_closed_for_forward_dates(tmp_path: Path) -> None:
+    """Round-9 S2: missing fetched_at on forward dates and corrupt manifest lines fail closed."""
+    store = storage.LocalStore(tmp_path)
+    # Raw forward Treasury snapshot without any manifest record -> MUST fail closed (0 parts).
+    store.put(
+        "raw/us-treasury/ust-par-yield-curve/2026_asof_20261220.csv",
+        b"Date,10 Yr\n12/15/2026,4.55\n",
+    )
+    rep_missing = u2_base.build_us_treasury(store)
+    assert rep_missing.parts == 0
+    assert any("缺少清单抓取时间" in err for err in rep_missing.failed)
+
+    # Corrupt manifest lines (bad JSON & missing fetched_at) MUST be reported, never skipped.
+    store.put(
+        "manifests/us-treasury/20261220T000000Z.jsonl",
+        b'{not-json\n{"key": "raw/us-treasury/ust-par-yield-curve/2026_asof_20261220.csv"}\n',
+    )
+    rep_corrupt = u2_base.build_us_treasury(store)
+    assert rep_corrupt.parts == 0
+    assert any("清单格式错误" in err for err in rep_corrupt.failed)
+    assert any("清单缺少 key 或 fetched_at" in err for err in rep_corrupt.failed)
+
+    # Same fail-closed protection for forward Kenneth French snapshot missing manifest fetched_at.
+    store.put(
+        "raw/kenneth-french/ff-5-factors-daily/20261220_ff.zip",
+        _make_zip("factors.CSV", "Header\n,Mkt-RF\n20261215,0.40\n"),
+    )
+    rep_french = u2_base.build_kenneth_french(store)
+    assert rep_french.parts == 0
+    assert any("缺少清单抓取时间" in err for err in rep_french.failed)
+
+
 def test_cli_sync_u2_base_dry_run_and_build_empty(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
