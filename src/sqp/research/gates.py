@@ -9,16 +9,28 @@ from __future__ import annotations
 
 import math
 import random
+import re
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 VALID_ROLES = frozenset({"return_driver", "crisis_hedge"})
+_VALID_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
 def _canon_id(text: str) -> str:
-    """NFKC + strip + casefold canonicalizer preventing whitespace/case/fullwidth bypasses."""
-    return unicodedata.normalize("NFKC", text).strip().casefold()
+    """NFKC + strip + casefold canonicalizer with strict ASCII allowlist.
+
+    Blocks whitespace, case, fullwidth, invisible characters (ZWSP/ZWJ/BOM/soft-hyphen),
+    and cross-script homoglyphs (e.g. Cyrillic) across family, slot, and regime IDs.
+    """
+    canon = unicodedata.normalize("NFKC", text).strip().casefold()
+    if not _VALID_ID_RE.match(canon):
+        raise ValueError(
+            f"非法标识符 {text!r}：规范化后仅允许 1-64 位小写 ASCII 字母/数字/._-"
+            "（禁止不可见或同形字符）"
+        )
+    return canon
 
 
 @dataclass(frozen=True)
@@ -45,8 +57,7 @@ def ewma_alpha(*, half_life: float | None = None, span: float | None = None) -> 
         if not math.isfinite(half_life) or half_life <= 0:
             raise ValueError("half_life 必须是有限正数")
         return 1.0 - 2.0 ** (-1.0 / half_life)
-    assert span is not None
-    if not math.isfinite(span) or span < 1.0:
+    if span is None or not math.isfinite(span) or span < 1.0:
         raise ValueError("span 必须是不少于 1 的有限数值")
     return 2.0 / (span + 1.0)
 
@@ -167,13 +178,13 @@ def standardize_for_cusum(
     span: float | None = None,
     min_periods: int = 20,
     vol_floor: float = 1e-8,
-) -> list[float]:
-    """Produce lagged standardized returns `z_t = r_t / sigma_{t-1}` for CUSUM monitoring.
+) -> tuple[int, list[float]]:
+    """Produce `(offset, z_series)` with lagged `z_t = r_t / sigma_{t-1}` for CUSUM monitoring.
 
-    ALWAYS feed unscaled shadow strategy returns (NOT 0.5x warn-scaled live returns) so a
-    warning state does not contaminate the CUSUM statistic. Uses strictly lagged causal
-    per-period EWMA volatility (`sigma_{t-1}`) so current bar shocks are never attenuated
-    by their own variance contribution.
+    Returns `(min_periods, z_series)` so `z_series[i]` corresponds exactly to
+    `shadow_returns[offset + i]` (making CUSUM's `retire_index` map cleanly to
+    `offset + retire_index`). ALWAYS feed unscaled shadow strategy returns (NOT 0.5x
+    warn-scaled live returns) so a warning state does not contaminate the CUSUM statistic.
     """
     if min_periods < 2:
         raise ValueError("min_periods 至少为 2")
@@ -189,10 +200,11 @@ def standardize_for_cusum(
     out: list[float] = []
     for t in range(min_periods, len(shadow_returns)):
         prev_sigma = vols[t - 1]
-        assert prev_sigma is not None
+        if prev_sigma is None:
+            raise RuntimeError(f"第 {t - 1} 期滞后波动率缺失")
         r = float(shadow_returns[t])
         out.append(r / max(vol_floor, prev_sigma))
-    return out
+    return min_periods, out
 
 
 @dataclass(frozen=True)
@@ -655,8 +667,18 @@ def check_role_registration(
                 details={"family": family, "missing": missing},
             )
 
-        # Verify against previously frozen hedge spec if re-registering in the same family.
-        if existing_hedge_specs is not None:
+        # Fail closed: re-registering an existing crisis_hedge family MUST provide its
+        # previously frozen HedgeSpec so benchmark/weight/metric/threshold cannot be tampered with.
+        if prior_role == "crisis_hedge":
+            if existing_hedge_specs is None:
+                return GateVerdict(
+                    passed=False,
+                    reason=(
+                        f"假说族 {family} 已按 crisis_hedge 登记，"
+                        "但未提供已冻结的对冲规格表（拒绝放行）"
+                    ),
+                    details={"family": family, "missing_frozen_spec": True},
+                )
             canon_specs: dict[str, HedgeSpec] = {}
             for k, spec in existing_hedge_specs.items():
                 ck = _canon_id(k)
@@ -664,36 +686,49 @@ def check_role_registration(
                     raise ValueError(f"对冲规格表里 {k!r} 规范化后存在冲突")
                 canon_specs[ck] = spec
             prior_spec = canon_specs.get(canon_family)
-            if prior_spec is not None:
-                assert crisis_predictions is not None
-                assert benchmark_portfolio is not None
-                assert hedge_weight is not None
-                assert contribution_metric is not None
-                assert contribution_threshold is not None
-                mismatches: list[str] = []
-                if dict(prior_spec.crisis_predictions) != dict(crisis_predictions):
-                    mismatches.append("crisis_predictions")
-                if _canon_id(prior_spec.benchmark_portfolio) != _canon_id(benchmark_portfolio):
-                    mismatches.append("benchmark_portfolio")
-                if not math.isclose(prior_spec.hedge_weight, hedge_weight, rel_tol=0, abs_tol=1e-9):
-                    mismatches.append("hedge_weight")
-                if _canon_id(prior_spec.contribution_metric) != _canon_id(contribution_metric):
-                    mismatches.append("contribution_metric")
-                if not math.isclose(
-                    prior_spec.contribution_threshold,
-                    contribution_threshold,
-                    rel_tol=0,
-                    abs_tol=1e-12,
-                ):
-                    mismatches.append("contribution_threshold")
-                if mismatches:
-                    return GateVerdict(
-                        passed=False,
-                        reason=(
-                            f"假说族 {family} 的对冲规格已冻结，禁止篡改：" + "、".join(mismatches)
-                        ),
-                        details={"family": family, "mismatches": mismatches},
-                    )
+            if prior_spec is None:
+                return GateVerdict(
+                    passed=False,
+                    reason=(
+                        f"假说族 {family} 已按 crisis_hedge 登记，"
+                        "但冻结规格表缺少该族记录（拒绝放行）"
+                    ),
+                    details={"family": family, "missing_frozen_spec": True},
+                )
+            if (
+                crisis_predictions is None
+                or benchmark_portfolio is None
+                or hedge_weight is None
+                or contribution_metric is None
+                or contribution_threshold is None
+            ):
+                raise RuntimeError("对冲规格校验前字段缺失")
+            prior_preds = {_canon_id(k): v for k, v in prior_spec.crisis_predictions.items()}
+            curr_preds = {_canon_id(k): v for k, v in crisis_predictions.items()}
+            mismatches: list[str] = []
+            if prior_preds != curr_preds:
+                mismatches.append("crisis_predictions")
+            if _canon_id(prior_spec.benchmark_portfolio) != _canon_id(benchmark_portfolio):
+                mismatches.append("benchmark_portfolio")
+            if not math.isclose(prior_spec.hedge_weight, hedge_weight, rel_tol=0, abs_tol=1e-9):
+                mismatches.append("hedge_weight")
+            if _canon_id(prior_spec.contribution_metric) != _canon_id(contribution_metric):
+                mismatches.append("contribution_metric")
+            if not math.isclose(
+                prior_spec.contribution_threshold,
+                contribution_threshold,
+                rel_tol=0,
+                abs_tol=1e-12,
+            ):
+                mismatches.append("contribution_threshold")
+            if mismatches:
+                return GateVerdict(
+                    passed=False,
+                    reason=(
+                        f"假说族 {family} 的对冲规格已冻结，禁止篡改：" + "、".join(mismatches)
+                    ),
+                    details={"family": family, "mismatches": mismatches},
+                )
 
     return GateVerdict(
         passed=True,
@@ -736,6 +771,8 @@ def apply_no_trade_band(
     If keeping in-band legs while executing buys would make `sum(new_weights) > 1.0`, the
     excess is deducted proportionally ONLY from the buying traded legs (`target > current`)
     so in-band legs are NEVER disturbed (guaranteed feasible whenever `sum(current) <= 1`).
+    Any trimmed buy that shrinks strictly below `band_abs` is canceled back to `current`
+    so sub-band dust trades never pay unnecessary transaction costs.
     """
     if not math.isfinite(band_abs) or band_abs < 0.0:
         raise ValueError("band_abs 必须是非负有限数值")
@@ -782,7 +819,13 @@ def apply_no_trade_band(
         trim_ratio = min(1.0, excess / total_buy)
         for n, delta in buys.items():
             cw = float(current_weights.get(n, 0.0))
-            proposed[n] = cw + delta * (1.0 - trim_ratio)
+            trimmed_delta = delta * (1.0 - trim_ratio)
+            # Cancel trimmed buys that fall strictly below the no-trade band (leaves cash,
+            # keeps sum <= 1.0, and avoids paying fees on sub-band dust trades).
+            if trimmed_delta < band_abs - 1e-12:
+                proposed[n] = cw
+            else:
+                proposed[n] = cw + trimmed_delta
 
     new_weights = {n: w for n, w in proposed.items() if w > 1e-15}
     traded = tuple(

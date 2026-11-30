@@ -2,10 +2,10 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
-## 2026-11-29/30（PR #36，叠在 PR #35 上，含模型 B 第 8 轮复审增强）· Antigravity · 工具 B：只读私有存储桶覆盖度盘点（`sqp data inventory`，零交易数值）
+## 2026-11-29/30（PR #36，叠在 PR #35 上，模型 B 第 9 轮全部签字可合并）· Antigravity · 工具 B：只读私有存储桶覆盖度盘点（`sqp data inventory`，零交易数值）
 
 **进展**
-- 已合并最新 PR #35（`9290d17`，含 PR #34 `3b1734b`），并在模型 B 判定“PR #36 无阻塞、代码可合并”的基础上顺手落地全部 3 项稳健性增强（**C1–C3**），保持**零触碰 9 个锁定核心文件与任何冻结文件、零新增依赖、与草稿 PR #32 零冲突**：
+- 模型 B 第 9 轮复核（`review_result_b9_pr34_pr35_pr36_round2.md`）已对 **PR #34、PR #35、PR #36 全部签字“可合并”**（PR #36 零新问题；PR #34 3 条 S 项与 PR #35 2 条 S 项已顺手修完并入本栈，已合并最新 PR #35 `1a724af` 与 PR #34 `a51779f`），保持**零触碰 9 个锁定核心文件与任何冻结文件、零新增依赖、与草稿 PR #32 零冲突**：
   1. **`src/sqp/data/inventory.py` + `sqp data inventory` 命令**：
      - 严格遵守决策 0011，**不读取、不打印任何价格/收益/持仓量/资金费率/GEX 等市场数值**，仅统计元数据（空间余量、Vision 月表与 `--check-month`、东京 30 分钟窗口覆盖与精确缺口、第一代归档 Deribit/GEX 日期覆盖、U2 基础源覆盖）。
      - **C1（防 git 选项注入已修）**：`_inspect_bundle_commit_dates` 强制校验清单 `tip` 匹配 `^[0-9a-f]{40}$`（不匹配即拒绝），并在传入 `tip` 时使用 `--end-of-options`。
@@ -14,41 +14,42 @@
   2. **`tests/test_inventory.py`**：补齐 C1（恶意 `--output=...` `tip` 拦截）、C2（反向/零长度窗口计数）与 C3（`stale_hours` 精确校验）回归测试。
 
 **下一步**
-- 交付第 2 轮复核包供模型 B 快速复核 PR #34（B1–B3、S1–S7）、PR #35（B1–B2、S1、C2）与 PR #36（C1–C3）；全部签字后按顺序以 **Create a merge commit** 合并：PR #34 → PR #35 → PR #36。
+- 按模型 B 签字建议，确认三条 PR 云端 CI 双绿后，所有者直接按顺序以 **Create a merge commit** 合并：**PR #34 → PR #35 → PR #36**（无需再走一轮完整复审）。
+- 合并完成后立刻另开一个小 PR（附新增工作流决策记录）添加 **U2 零成本基础源定时同步工作流**（财政部每日、Kenneth French 每周），避免 `2026-12-01` 起前向观测的首见时间白白延迟。
 - **PR #32 继续保持草稿**，待 12 月初币安 `2026-11` 月度归档入桶并复核一次 9 文件指纹后，解除草稿并 merge commit 合并开跑 `T-0007` 验收进 G3。
 
-## 2026-11-29/30（PR #35，叠在 PR #34 上，含模型 B 第 8 轮复审修订）· Antigravity · 工具 A：U2 零成本基础源（美国财政部 + Kenneth French）只增同步与建表
+## 2026-11-29/30（PR #35，叠在 PR #34 上，含模型 B 第 8/9 轮复审修订）· Antigravity · 工具 A：U2 零成本基础源（美国财政部 + Kenneth French）只增同步与建表
 
 **进展**
-- 已合并最新 PR #34（`3b1734b`），并按模型 B 第 8 轮独立审查（`review_result_b8_pr34_pr35_pr36.md`）完成 PR #35 全部 2 项阻塞（**B1–B2**）、1 项建议（**S1**）与增强（**C2**）修订，保持**零触碰 9 个锁定核心文件与任何冻结文件、零新增依赖、与草稿 PR #32 零冲突**：
+- 已合并最新 PR #34（`a51779f`），并按模型 B 第 8 轮独立审查与第 9 轮复核（`review_result_b9_pr34_pr35_pr36_round2.md`）完成 PR #35 全部阻塞与建议修订，保持**零触碰 9 个锁定核心文件与任何冻结文件、零新增依赖、与草稿 PR #32 零冲突**：
   1. **`src/sqp/data/u2_base.py`**：
      - **B1（跨年终版排序已修）**：新增 `_treasury_order` 将全年终版 `{year}.csv` 严格排在所有 `{year}_asof_{YYYYMMDD}.csv` 快照之后，杜绝 `.`（0x2E）小于 `_`（0x5F）导致跨年后终版永不建表。
      - **B2（落盘前校验 + 建表逐项隔离已修）**：`sync_us_treasury` 与 `sync_kenneth_french` 在写入只增存储前先完成完整解析校验（财政部要求 `Date` 表头且 ≥ 1 行，French 要求有效 ZIP 且 ≥ 1 行），彻底阻断 HTTP 200 错误网页变成永久毒丸；`BuildReport` 增加 `failed` 列表，建表循环逐项 `try/except` 隔离坏对象不连累其他年份/快照。
-     - **S1（财政部冬令时缓冲 + 前向首见时间已修）**：`_treasury_knowable` 统一改保守次日 `00:00Z`（19:00 EST / 20:00 EDT，冬夏令时均留 ≥ 1 小时缓冲）；对 `2026-12-01` 起的 U2 前向观测，按清单 `fetched_at` 追溯每个 `(date, series)` 的**首次抓到时间**并取 `max(00:00Z, first_seen)`（跨快照与跨年终版不漂移）。
+     - **S1 + 第 9 轮 S1/S2（冬令时缓冲 + 防修订前视首见时间 + 缺失清单失败即停已修）**：`_treasury_knowable` 统一改保守次日 `00:00Z`（19:00 EST / 20:00 EDT）；对 `2026-12-01` 起的 U2 前向观测，`_treasury_first_seen` 按 `(date, series, value)` 连续一致段追溯**当前值首次出现**的 `fetched_at`（若次日修订了前一日数值，新值自动采用修订后首次抓到的时间，彻底阻断修订前视）；`_manifest_fetched_at` 遇到坏行/缺字段不再静默跳过而是上报 `report.failed`，且任何前向日期（≥ 2026-12-01）拿不到清单 `fetched_at` 时**失败即停（拒绝退回规则时间）**。注（C1）：Kenneth French 历史回测（< 2026-12-01）使用的是所选快照的重构后历史版本，研究时须按快照 ID 固定版本并记入账本。
      - **C2（冲突重复行报错已修）**：新增 `_dedup_or_raise`，同日同序列同值去重，同日同序列不同值直接抛 `ValueError`，不再静默 `keep="last"`。
   2. **`src/sqp/cli.py`**：`sqp data sync-u2-base` 与 `sqp data build-u2-base` 在存在失败项或触顶时均打印明细并返回非零退出码 `1`。
-  3. **`tests/test_u2_base.py`**：补齐跨年 3 步复现（B1 + S1 首见时间）、HTTP 200 HTML 毒丸 3 步复现与坏对象建表隔离（B2）、冲突值报错（C2）全部回归测试。
+  3. **`tests/test_u2_base.py`**：补齐跨年 3 步复现、修订值首见时间推进、前向缺失清单与坏清单行失败即停、HTTP 200 HTML 毒丸与坏对象隔离、冲突值报错全部回归测试。
 
 **下一步**
-- 等 PR #34 与本 PR 经模型 B 复核签字后，先合并 PR #34、再以 `Create a merge commit` 合并 PR #35。进 G3 后按需补一条云端同步工作流即可把 1926/1990 零成本基础表入桶。
+- PR #34 → PR #35 → PR #36 合并后，立刻另开一个小 PR（伴随一份新增工作流决策记录）新增 U2 定时抓取工作流（财政部每日、Kenneth French 每周），避免 `2026-12-01` 起前向观测的 `fetched_at` 白白延迟。
 
-## 2026-11-29/30（PR #34，含模型 B 第 8 轮复审修订）· Antigravity · G3 零冲突抢跑：纯噪声误报率校准引擎、有效独立试验数与 C6 确定性门禁构件
+## 2026-11-29/30（PR #34，含模型 B 第 8/9 轮复审修订）· Antigravity · G3 零冲突抢跑：纯噪声误报率校准引擎、有效独立试验数与 C6 确定性门禁构件
 
 **进展**
 - **PR #33（决策 0034 + 冻结 `U2.toml`）已合并进 `main`（`853e386`）**，`main` 云端 CI（run `46282904912`）全绿，U2 `2026-12-01` 前向时钟已在 12 月 1 日前干净锁盘。
 - 核实待命草稿 **PR #32**（`H-0010` / `T-0007`）对最新 `main@853e386` 保持 `MERGEABLE`（零冲突），`uv run sqp trial code-hashes btc_eth_001 --from-main` 算出的 9 文件指纹仍与批准 `#1` 逐字节一致。
-- 按模型 B 第 8 轮独立审查（`review_result_b8_pr34_pr35_pr36.md`）意见完成全部 3 项阻塞（**B1–B3**）、7 项建议（**S1–S7**）与多项增强（**C2/C3/C4/C6**）修订，保持**零触碰 9 个锁定核心文件、零触碰任何冻结文件（含 `config/protocol.toml` 与 `STAGE`）、零新增外部依赖**：
+- 按模型 B 第 8 轮独立审查（`review_result_b8_pr34_pr35_pr36.md`）及第 9 轮复审（`review_result_b9_pr34_pr35_pr36_round2.md`）意见完成全部阻塞与建议修订（保持**零触碰 9 个锁定核心文件、零触碰任何冻结文件（含 `config/protocol.toml` 与 `STAGE`）、零新增外部依赖**）：
   1. **`src/sqp/research/calibration.py` + `sqp calibrate` 命令（G3 核心验收工具，纯合成数据，不计试验次数）**：
-     - **B1 + S3 已修**：Jacobi 升级为特征值+特征向量完整分解（`symmetric_eigendecomposition`）且不收敛时显式抛 `RuntimeError`；`conservative_trials` 改为**蒙特卡洛最大值等价独立试验数**（对 $L = V\operatorname{diag}(\sqrt{\lambda^+})$ 用对偶抽样估 $\hat{E}[\max_i Z_i]$ 及标准误，取最小整数 $N \in [1, M]$ 使 `E_BLdP(N) >= E_hat + 2*se`），已通过模型 B 全部 4 个等相关解析 oracle（含 $M=20,\rho=0.90$ 与 $M=30,\rho=0.95$）及区块簇对照；PR / 谱熵有效秩 / Li-Ji 仅留作诊断字段、不进入 DSR。
-     - **纯噪声误报率/族错误率校准器（`calibrate_null_thresholds`）**：覆盖 4 种零优势体制（`gaussian`、`fat_tail_t4`、`ar1_pos`、`fat_tail_ar1`+GARCH），复用 `engine.summarize` 同口径肥尾标准误与 Bartlett HAC，并采用精确连续 Lo(2002) HAC 修正的 `dsr_hac`（提示：首轮 300 轮仅作定性摸底，G3 冻结 `config/protocol.toml` 前须跑 ≥ 2,000–5,000 轮）。
-     - **S2 已修**：为 `engine.py` 端到端核验补齐**前视金丝雀**（诚实标 `knowable_time = t+1` 被拒、伪造 `t` 立刻炸出夏普 > 20）与**收益错位金丝雀**（正确引擎近零、错位一期立刻炸出夏普 > 20）；删去“25 轮 0/25 误报证明无偏差”的不严谨表述（0/25 单侧 95% 上界约 11%）。
-  2. **`src/sqp/research/gates.py`（模型 B C6 清单确定性门禁构件，已修 B2/B3/S1/S4/S5/S6/S7/C2–C4）**：
-     - **S4**：`ewma_correlation` 遇到退化/常数方差（如停牌）返回 `None`，彻底杜绝浮点舍入假相关；显式权重对照误差 `≤ 1e-14`。
-     - **S1 + C2**：`calibrate_cusum_thresholds` 新增 `ar1_phi` 与经验残差平稳块自助法（Politis–Romano），防止正自相关导致 3 倍误退役；新增滞后一期标准化辅助函数 `standardize_for_cusum`（须输入未降风险的影子策略收益）。
-     - **B2 + S6**：`check_role_registration` 采用 NFKC + strip + casefold 规范化阻断大小写/空格/全角绕过，严禁 `bool` 混入危机符号，并支持对照已冻结 `HedgeSpec` 阻断二次登记篡改参照组合或阈值。
-     - **B3 + S7**：`apply_no_trade_band` 校验 `Σcurrent ≤ 1`，总权重超 1 时**仅从买入交易腿按比例扣减、区间内持仓分毫不动**；换手字段统一为 `traded_abs = Σ|Δw|`，与 `engine.portfolio_returns` 口径 1:1 对齐。
-     - **S5 + C3 + C4**：`check_modern_decay_floor` 禁负 `min_floor`；`check_cross_asset_breadth` 与 `check_regime_coverage` 校验 ID 唯一、非有限统计量记失败不静默剔除、校验 `0 ≤ active ≤ total`，并将默认 `min_eligible_regimes` 提至 3。
-  3. **`tests/test_calibration_and_gates.py`**：补齐全部 B1 oracle、B2 绕过、B3 缩放、S1–S7 与 C2–C4 回归测试。
+     - **B1 + S3 + 第 9 轮 S1 已修**：Jacobi 升级为特征值+特征向量完整分解（`symmetric_eigendecomposition`）且不收敛显式抛 `RuntimeError`；`conservative_trials` 改为**无上限封顶的蒙特卡洛最大值等价独立试验数**（独立分支改用精确数值积分 `_expected_max_z_iid`，取消 `N <= M` 封顶以覆盖 Slepian 负相关小族如“信号+反向”及 `M=2` 独立情形），已通过模型 B 35 例等相关、3 种区块簇与 `M=2` 负相关/独立全部校验；PR / 谱熵有效秩 / Li-Ji 仅作诊断字段。
+     - **纯噪声误报率/族错误率校准器（`calibrate_null_thresholds`）**：覆盖 4 种零优势体制（`gaussian`、`fat_tail_t4`、`ar1_pos`、`fat_tail_ar1`+GARCH），复用 `engine.summarize` 同口径肥尾标准误与 Bartlett HAC，并采用精确连续 Lo(2002) HAC 修正的 `dsr_hac`（提示：G3 冻结 `config/protocol.toml` 前须跑 ≥ 2,000–5,000 轮）。
+     - **S2 已修**：为 `engine.py` 端到端核验补齐前视金丝雀与收益错位金丝雀。
+  2. **`src/sqp/research/gates.py`（模型 B C6 清单确定性门禁构件，已修第 8/9 轮全部 B/S 项）**：
+     - **S4**：`ewma_correlation` 遇到退化/常数方差返回 `None`；显式权重对照误差 `≤ 1e-14`。
+     - **S1 + C2**：`calibrate_cusum_thresholds` 新增 `ar1_phi` 与平稳块自助法（G3 冻结前可接入 Politis–White 自动块长并与 AR(1) 交叉取严）；`standardize_for_cusum` 返回 `(offset, z_series)` 且去除 `assert`。
+     - **B2 + S6 + 第 9 轮 S2/S3**：`_canon_id` 增补严格 ASCII 白名单 `^[a-z0-9][a-z0-9._-]{0,63}$`（同时阻断零宽空格/ZWJ/BOM/软连字符/西里尔同形字）；严禁 `bool` 混入危机符号；`prior_role == "crisis_hedge"` 时若未传冻结规格或缺失该族一律**失败即停（fail closed）**。
+     - **B3 + S7 + 第 9 轮 C3**：`apply_no_trade_band` 校验 `Σcurrent ≤ 1`，超 1 时仅从买入交易腿按比例扣减（区间内持仓分毫不动），削减后落到区间以下的碎额买入直接取消回到原仓位；换手字段统一为 `traded_abs = Σ|Δw|`。
+     - **S5 + C3 + C4**：`check_modern_decay_floor` 禁负 `min_floor`；`check_cross_asset_breadth` 与 `check_regime_coverage` 校验 ID 唯一、非有限统计量记失败、`0 ≤ active ≤ total`，默认 `min_eligible_regimes = 3`。
+  3. **`tests/test_calibration_and_gates.py`**：补齐全部第 8/9 轮回归与对抗测试。
 
 **下一步**
 - 交付复审包供模型 B 快速复核 PR #34（B1–B3、S1–S7）、PR #35（B1–B2、S1、C2）与 PR #36（C1–C3）；签字后依次以 `Create a merge commit` 合并 PR #34 → PR #35 → PR #36。
