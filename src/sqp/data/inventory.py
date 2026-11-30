@@ -44,6 +44,7 @@ _U2_TREASURY_DS = re.compile(
 _U2_FRENCH_DS = re.compile(
     r"^datasets/kenneth-french/(?P<dataset>[^/]+)/v\d+/snapshot_(?P<asof>\d{8})\.r\d{2,}\.inputs\.json$"
 )
+_GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 
 
 @dataclass(frozen=True)
@@ -78,7 +79,9 @@ class TokyoDatasetCoverage:
     bytes: int
     earliest_utc: str | None
     latest_utc: str | None
+    stale_hours: float | None
     covered_hours: float
+    anomalous_windows: int
     gap_count: int
     total_gap_hours: float
     largest_gaps: tuple[GapWindow, ...]
@@ -180,10 +183,11 @@ def _vision_coverage(
     return tuple(out)
 
 
-def _tokyo_coverage(sizes: dict[str, int]) -> tuple[TokyoDatasetCoverage, ...]:
+def _tokyo_coverage(sizes: dict[str, int], *, now: datetime) -> tuple[TokyoDatasetCoverage, ...]:
     intervals_by_ds: dict[str, list[tuple[datetime, datetime]]] = defaultdict(list)
     obj_count: dict[str, int] = defaultdict(int)
     byte_total: dict[str, int] = defaultdict(int)
+    anomalous_count: dict[str, int] = defaultdict(int)
 
     for key, nbytes in sizes.items():
         m = _TOKYO_WINDOW.match(key)
@@ -196,6 +200,8 @@ def _tokyo_coverage(sizes: dict[str, int]) -> tuple[TokyoDatasetCoverage, ...]:
         byte_total[ds] += nbytes
         if t1 > t0:
             intervals_by_ds[ds].append((t0, t1))
+        else:
+            anomalous_count[ds] += 1
 
     out: list[TokyoDatasetCoverage] = []
     for ds in sorted(obj_count):
@@ -208,7 +214,9 @@ def _tokyo_coverage(sizes: dict[str, int]) -> tuple[TokyoDatasetCoverage, ...]:
                     bytes=byte_total[ds],
                     earliest_utc=None,
                     latest_utc=None,
+                    stale_hours=None,
                     covered_hours=0.0,
+                    anomalous_windows=anomalous_count[ds],
                     gap_count=0,
                     total_gap_hours=0.0,
                     largest_gaps=(),
@@ -225,6 +233,7 @@ def _tokyo_coverage(sizes: dict[str, int]) -> tuple[TokyoDatasetCoverage, ...]:
                 merged.append((s, e))
 
         covered_h = sum((e - s).total_seconds() / 3600.0 for s, e in merged)
+        stale_h = round(max(0.0, (now - merged[-1][1]).total_seconds() / 3600.0), 1)
         gaps: list[GapWindow] = []
         for idx in range(1, len(merged)):
             gs, ge = merged[idx - 1][1], merged[idx][0]
@@ -245,7 +254,9 @@ def _tokyo_coverage(sizes: dict[str, int]) -> tuple[TokyoDatasetCoverage, ...]:
                 bytes=byte_total[ds],
                 earliest_utc=merged[0][0].strftime("%Y-%m-%dT%H:%MZ"),
                 latest_utc=merged[-1][1].strftime("%Y-%m-%dT%H:%MZ"),
+                stale_hours=stale_h,
                 covered_hours=round(covered_h, 2),
+                anomalous_windows=anomalous_count[ds],
                 gap_count=len(gaps),
                 total_gap_hours=round(sum(g.hours for g in gaps), 2),
                 largest_gaps=tuple(gaps_sorted[:5]),
@@ -263,6 +274,8 @@ def _inspect_bundle_commit_dates(
     """Restore git bundles into a temp bare repo and count unique commit dates (zero values!)."""
     if not bundle_keys:
         return None, None, 0, 0
+    if tip is not None and not _GIT_SHA.match(tip):
+        raise ValueError(f"非法的 git 提交哈希：{tip}")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         bare = root / "restore.git"
@@ -279,8 +292,10 @@ def _inspect_bundle_commit_dates(
                 check=True,
                 capture_output=True,
             )
-        ref = tip if tip else "--all"
-        cmd = ["git", "-C", str(bare), "log", "--format=%cs", ref]
+        if tip is not None:
+            cmd = ["git", "-C", str(bare), "log", "--format=%cs", "--end-of-options", tip]
+        else:
+            cmd = ["git", "-C", str(bare), "log", "--format=%cs", "--all"]
         if paths:
             cmd.extend(["--", *paths])
         proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
@@ -430,7 +445,7 @@ def inspect_bucket(
         remaining_bytes=max(0, limit_bytes - total_bytes),
         by_prefix=_summarize_prefixes(sizes),
         vision=_vision_coverage(sizes, check_month=check_month),
-        tokyo=_tokyo_coverage(sizes),
+        tokyo=_tokyo_coverage(sizes, now=ts),
         gen1=_gen1_coverage(repo_root, store, sizes, now=ts, inspect_dates=inspect_gen1_dates),
         u2_base=_u2_base_coverage(sizes),
     )
@@ -474,9 +489,12 @@ def format_inventory(inv: BucketInventory) -> str:
             if t.gap_count
             else "，连续无缺口"
         )
+        stale_txt = f"，距今 {t.stale_hours:.1f} 小时" if t.stale_hours is not None else ""
+        anom_txt = f"，异常窗口 {t.anomalous_windows} 个" if t.anomalous_windows else ""
         lines.append(
             f"  - {t.dataset}：{t.earliest_utc} 至 {t.latest_utc}，"
-            f"覆盖 {t.covered_hours:.1f} 小时（{t.objects} 个对象，{_mb(t.bytes)}{gap_txt}）"
+            f"覆盖 {t.covered_hours:.1f} 小时（{t.objects} 个对象，{_mb(t.bytes)}"
+            f"{stale_txt}{anom_txt}{gap_txt}）"
         )
         for g in t.largest_gaps:
             lines.append(f"      缺口：{g.start_utc} → {g.end_utc}（{g.hours:.1f} 小时）")

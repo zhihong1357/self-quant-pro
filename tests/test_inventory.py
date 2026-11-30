@@ -107,11 +107,13 @@ def test_inventory_vision_tokyo_gen1_u2_and_zero_leakage(tmp_path: Path) -> None
     assert v.missing_months == ("2026-09",)
     assert v.check_month_ready is False
 
-    # Tokyo checks: 24h + 18h = 42h covered, 1 gap of 6.0h.
+    # Tokyo checks: 24h + 18h = 42h covered, 1 gap of 6.0h, 36.0h stale, 0 anomalous.
     assert len(inv.tokyo) == 1
     t = inv.tokyo[0]
     assert t.dataset == "open-interest-30m"
     assert t.covered_hours == pytest.approx(42.0)
+    assert t.stale_hours == pytest.approx(36.0)
+    assert t.anomalous_windows == 0
     assert t.gap_count == 1
     assert t.total_gap_hours == pytest.approx(6.0)
     assert t.largest_gaps[0].start_utc == "2026-11-27T00:00Z"
@@ -138,7 +140,50 @@ def test_inventory_vision_tokyo_gen1_u2_and_zero_leakage(tmp_path: Path) -> None
     assert "987654321" not in rendered
     assert "987654321" not in as_json
     assert "目标月 2026-11：未到齐" in rendered
+    assert "距今 36.0 小时" in rendered
     assert "缺 1 天" in rendered
+
+
+def test_inventory_c1_c2_c3_hardening(tmp_path: Path) -> None:
+    """Verify Model B PR #36 C1 (git option injection), C2 (anomalous windows), C3 (stale_hours)."""
+    store = storage.LocalStore(tmp_path / "bucket")
+
+    # C2 + C3: mix of valid, reversed, and zero-length Tokyo windows.
+    store.put("raw/binance-api/um/funding-rate/20261128T00Z_20261128T12Z.jsonl.gz", b"ok")
+    store.put("raw/binance-api/um/funding-rate/20261128T18Z_20261128T12Z.jsonl.gz", b"rev")
+    store.put("raw/binance-api/um/funding-rate/20261128T12Z_20261128T12Z.jsonl.gz", b"zero")
+    # Dataset containing ONLY an anomalous window reports stale_hours=None and anomalous_windows=1.
+    store.put("raw/binance-api/um/klines-30m/20261128T10Z_20261128T10Z.jsonl.gz", b"only-zero")
+
+    now = datetime(2026, 11, 29, 0, 30, tzinfo=UTC)
+    inv = inventory.inspect_bucket(REPO, store, limit_bytes=4_500_000_000, now=now)
+    by_ds = {t.dataset: t for t in inv.tokyo}
+
+    fr = by_ds["funding-rate"]
+    assert fr.objects == 3
+    assert fr.covered_hours == pytest.approx(12.0)
+    assert fr.anomalous_windows == 2
+    assert fr.stale_hours == pytest.approx(12.5)
+
+    kl = by_ds["klines-30m"]
+    assert kl.objects == 1
+    assert kl.covered_hours == pytest.approx(0.0)
+    assert kl.anomalous_windows == 1
+    assert kl.stale_hours is None
+
+    rendered = inventory.format_inventory(inv)
+    assert "异常窗口 2 个" in rendered
+    assert "距今 12.5 小时" in rendered
+    assert "异常窗口 1 个" in rendered
+
+    # C1: git log option injection via malicious manifest `tip` MUST be rejected before subprocess.
+    _create_gen1_bundle_in_store(tmp_path, store)
+    bundles = [k for k in store.keys("raw/gen1/") if k.endswith(".bundle")]
+    assert len(bundles) == 1
+    for bad_tip in ("--output=/tmp/should_not_exist", "-n1", "not-a-sha", "A" * 40):
+        with pytest.raises(ValueError, match="非法的 git 提交哈希"):
+            inventory._inspect_bundle_commit_dates(store, bundles, bad_tip, ("data/gex",))
+    assert not Path("/tmp/should_not_exist").exists()
 
 
 def test_cli_data_inventory_text_and_json(
