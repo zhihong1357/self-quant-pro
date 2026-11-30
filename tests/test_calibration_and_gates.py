@@ -91,6 +91,15 @@ def test_effective_independent_trials_bounds_and_block_clusters() -> None:
     assert ident.expected_max_z == pytest.approx(0.0, abs=1e-12)
     assert ident.conservative_trials == 1
 
+    # S1: Negatively correlated & small independent families must NOT under-count under Slepian.
+    opp2 = calibration.effective_trials_from_corr([[1.0, -1.0], [-1.0, 1.0]])
+    assert _e_bldp(opp2.conservative_trials) >= math.sqrt(2.0 / math.pi) - 1e-6
+    neg2 = calibration.effective_trials_from_corr([[1.0, -0.5], [-0.5, 1.0]])
+    assert _e_bldp(neg2.conservative_trials) >= 0.691
+    eye2 = calibration.effective_trials_from_corr([[1.0, 0.0], [0.0, 1.0]])
+    assert eye2.conservative_trials == 3
+    assert _e_bldp(eye2.conservative_trials) >= 1.0 / math.sqrt(math.pi)
+
     # Exact identity correlation matrix (4 orthogonal trials) -> exactly 4.
     eye4 = [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
     ortho = calibration.effective_trials_from_corr(eye4)
@@ -354,10 +363,11 @@ def test_cusum_s1_ar1_bootstrap_c2_lagged_std_warn_recovery_and_irreversibility(
     assert cal_boot.noise_model.startswith("stationary_bootstrap")
     assert 0.0 < cal_boot.warn_h < cal_boot.retire_h
 
-    # C2: Lagged standardization uses sigma_{t-1} strictly.
+    # C2: Lagged standardization returns `(offset, z_series)` using sigma_{t-1} strictly.
     shadow = [0.01, -0.01] * 12 + [0.20]
-    zs = gates.standardize_for_cusum(shadow, half_life=5.0, min_periods=20)
-    assert len(zs) == len(shadow) - 20
+    offset, zs = gates.standardize_for_cusum(shadow, half_life=5.0, min_periods=20)
+    assert offset == 20
+    assert len(zs) == len(shadow) - offset
     # Final 0.20 shock divided by calm sigma_{t-1} = 0.01 gives z = 20.0 (unattenuated!).
     assert zs[-1] == pytest.approx(20.0, abs=1e-9)
 
@@ -397,7 +407,7 @@ def test_b2_b3_s5_s6_s7_c3_c4_all_gates_hardened() -> None:
             role="crisis_hedge",
             existing_family_roles=prior_roles,
             crisis_predictions={"covid": 1},
-            benchmark_portfolio="60/40",
+            benchmark_portfolio="60_40",
             hedge_weight=0.2,
             contribution_metric="dd",
             contribution_threshold=0.05,
@@ -405,7 +415,28 @@ def test_b2_b3_s5_s6_s7_c3_c4_all_gates_hardened() -> None:
         assert not v.passed
         assert "洗白" in v.reason
 
-    # S6: Bool `True` rejected in crisis_predictions, and frozen hedge spec tampering blocked.
+    # Round-9 S2: Invisible chars (ZWSP/ZWJ/BOM/soft-hyphen) & Cyrillic homoglyphs MUST raise.
+    for tricky in ("trend\u200b", "tr\u200dend", "\ufefftrend", "trend\u00ad", "tr\u0435nd"):
+        with pytest.raises(ValueError, match="非法标识符"):
+            gates.check_role_registration(
+                family=tricky,
+                role="crisis_hedge",
+                existing_family_roles=prior_roles,
+                crisis_predictions={"covid": 1},
+                benchmark_portfolio="60_40",
+                hedge_weight=0.2,
+                contribution_metric="dd",
+                contribution_threshold=0.05,
+            )
+        with pytest.raises(ValueError, match="非法标识符"):
+            gates.check_cross_asset_breadth(
+                [gates.SlotObservation("US", 0.5, 1000), gates.SlotObservation(tricky, 0.5, 1000)],
+                min_slots=2,
+                min_periods_per_slot=500,
+                min_positive_fraction=0.5,
+            )
+
+    # S6 + Round-9 S3: Bool rejected, missing frozen spec fails closed (None/{}), tampering blocked.
     bool_bad = gates.check_role_registration(
         family="tail",
         role="crisis_hedge",
@@ -417,6 +448,21 @@ def test_b2_b3_s5_s6_s7_c3_c4_all_gates_hardened() -> None:
         contribution_threshold=0.05,
     )
     assert not bool_bad.passed
+
+    for missing_specs in (None, {}):
+        fail_closed = gates.check_role_registration(
+            family="tail",
+            role="crisis_hedge",
+            existing_family_roles={"tail": "crisis_hedge"},
+            existing_hedge_specs=missing_specs,
+            crisis_predictions={"covid": 1, "hike_2022": 1},
+            benchmark_portfolio="other_bench",
+            hedge_weight=0.20,
+            contribution_metric="max_drawdown_reduction",
+            contribution_threshold=1e-9,
+        )
+        assert not fail_closed.passed
+        assert "拒绝放行" in fail_closed.reason
 
     frozen_specs = {
         "tail": gates.HedgeSpec(
@@ -440,17 +486,40 @@ def test_b2_b3_s5_s6_s7_c3_c4_all_gates_hardened() -> None:
     )
     assert not tampered.passed
     assert "contribution_threshold" in tampered.reason
+    exact_ok = gates.check_role_registration(
+        family="TAIL ",
+        role="crisis_hedge",
+        existing_family_roles={"tail": "crisis_hedge"},
+        existing_hedge_specs=frozen_specs,
+        crisis_predictions={"covid": 1, "hike_2022": 1},
+        benchmark_portfolio="temp_core",
+        hedge_weight=0.20,
+        contribution_metric="max_drawdown_reduction",
+        contribution_threshold=0.05,
+    )
+    assert exact_ok.passed
 
-    # B3: In-band leg MUST remain untouched even when sum(proposed) > 1.0!
-    reb_cap = gates.apply_no_trade_band(
+    # B3 + Round-9 C3: In-band leg stays untouched; trimmed buy >= band executes, < band cancels.
+    reb_trim_ok = gates.apply_no_trade_band(
+        {"A": 0.20, "B": 0.68},
+        {"A": 0.35, "B": 0.65},
+        band_abs=0.04,
+    )
+    assert reb_trim_ok.weights["B"] == pytest.approx(0.68, abs=1e-12)  # untouched!
+    assert reb_trim_ok.weights["A"] == pytest.approx(0.32, abs=1e-12)  # +12pp >= 4pp band
+    assert sum(reb_trim_ok.weights.values()) <= 1.0 + 1e-12
+    assert reb_trim_ok.traded_names == ("A",)
+
+    reb_dust_cancel = gates.apply_no_trade_band(
         {"A": 0.30, "B": 0.68},
         {"A": 0.35, "B": 0.65},
         band_abs=0.04,
     )
-    assert reb_cap.weights["B"] == pytest.approx(0.68, abs=1e-12)  # untouched!
-    assert reb_cap.weights["A"] == pytest.approx(0.32, abs=1e-12)  # buy trimmed from +5pp to +2pp
-    assert sum(reb_cap.weights.values()) <= 1.0 + 1e-12
-    assert reb_cap.traded_names == ("A",)
+    assert reb_dust_cancel.weights["B"] == pytest.approx(0.68, abs=1e-12)  # untouched!
+    assert reb_dust_cancel.weights["A"] == pytest.approx(0.30, abs=1e-12)  # +2pp < 4pp canceled!
+    assert reb_dust_cancel.traded_names == ()
+    assert sum(reb_dust_cancel.weights.values()) <= 1.0 + 1e-12
+
     # S7: Cash -> 50% A gives traded_abs = 0.50, matching engine.portfolio_returns turnover 1:1.
     reb_cash = gates.apply_no_trade_band({}, {"A": 0.50}, band_abs=0.04)
     assert reb_cash.traded_abs == pytest.approx(0.50, abs=1e-12)
