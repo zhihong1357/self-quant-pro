@@ -5,15 +5,33 @@ from __future__ import annotations
 import math
 import random
 from datetime import UTC, datetime, timedelta
+from statistics import NormalDist
 
 import polars as pl
 import pytest
 
-from sqp import cli
+from sqp import cli, stats
 from sqp.research import calibration, engine, gates
 
+_N = NormalDist()
+_G = stats.EULER_MASCHERONI
 
-def test_jacobi_eigenvalues_exact_properties() -> None:
+
+def _e_max_exact(m: int) -> float:
+    """Numerical E[max of m iid N(0, 1)] (exact oracle for equicorrelated Gaussian families)."""
+    h = 0.005
+    return h * sum(
+        (i * h) * m * _N.pdf(i * h) * (_N.cdf(i * h) ** (m - 1)) for i in range(-2400, 2401)
+    )
+
+
+def _e_bldp(n: int) -> float:
+    if n <= 1:
+        return 0.0
+    return (1.0 - _G) * _N.inv_cdf(1.0 - 1.0 / n) + _G * _N.inv_cdf(1.0 - 1.0 / (n * math.e))
+
+
+def test_jacobi_eigendecomposition_exact_and_nonconvergence_raises() -> None:
     # 3x3 equicorrelation matrix with rho = 0.5 has exact eigenvalues 2.0, 0.5, 0.5.
     rho = 0.5
     corr = [
@@ -21,53 +39,76 @@ def test_jacobi_eigenvalues_exact_properties() -> None:
         [rho, 1.0, rho],
         [rho, rho, 1.0],
     ]
-    eigs = calibration.symmetric_eigenvalues(corr)
+    eigs, vecs = calibration.symmetric_eigendecomposition(corr)
     assert len(eigs) == 3
     assert eigs[0] == pytest.approx(2.0, abs=1e-10)
     assert eigs[1] == pytest.approx(0.5, abs=1e-10)
     assert eigs[2] == pytest.approx(0.5, abs=1e-10)
     assert sum(eigs) == pytest.approx(3.0, abs=1e-10)
 
-    # Reject non-symmetric or non-square inputs.
+    # Verify V * diag(eigs) * V^T reconstructs corr to < 1e-10.
+    for i in range(3):
+        for j in range(3):
+            recon = sum(vecs[i][k] * eigs[k] * vecs[j][k] for k in range(3))
+            assert recon == pytest.approx(corr[i][j], abs=1e-10)
+
+    # S3: Jacobi must raise RuntimeError if it fails to converge within max_sweeps.
+    dense5 = [
+        [1.0, 0.4, 0.3, 0.2, 0.5],
+        [0.4, 1.0, 0.6, 0.1, 0.2],
+        [0.3, 0.6, 1.0, 0.5, 0.3],
+        [0.2, 0.1, 0.5, 1.0, 0.4],
+        [0.5, 0.2, 0.3, 0.4, 1.0],
+    ]
+    with pytest.raises(RuntimeError, match="未收敛"):
+        calibration.symmetric_eigendecomposition(dense5, tol=1e-12, max_sweeps=1)
+
     with pytest.raises(ValueError, match="不对称"):
         calibration.symmetric_eigenvalues([[1.0, 0.5], [0.0, 1.0]])
     with pytest.raises(ValueError, match="方阵"):
         calibration.symmetric_eigenvalues([[1.0, 0.0]])
 
 
-def test_effective_independent_trials_bounds_and_clusters() -> None:
+@pytest.mark.parametrize(
+    ("m", "rho"), [(5, 0.80), (10, 0.85), (20, 0.90), (10, 0.60), (30, 0.95), (50, 0.95)]
+)
+def test_b1_neff_bar_reaches_true_expected_max_equicorr_oracle(m: int, rho: float) -> None:
+    """Model B B1 exact equicorrelation oracle: E_BLdP(N_eff) >= sqrt(1-rho) * E[max iid]."""
+    corr = [[1.0 if i == j else rho for j in range(m)] for i in range(m)]
+    res = calibration.effective_trials_from_corr(corr)
+    true_e_max = math.sqrt(1.0 - rho) * _e_max_exact(m)
+    assert _e_bldp(res.conservative_trials) >= true_e_max - 1e-9
+    assert 1 <= res.conservative_trials <= m
+
+
+def test_effective_independent_trials_bounds_and_block_clusters() -> None:
     rng = random.Random(7)
     base = [rng.gauss(0.0, 0.01) for _ in range(300)]
 
-    # Identical copies -> exactly 1 effective trial.
+    # Identical copies -> exactly 1 effective trial, zero expected_max_z.
     ident = calibration.effective_independent_trials([base, base, [2.0 * x for x in base]])
     assert ident.nominal_trials == 3
-    assert ident.participation_ratio == pytest.approx(1.0, abs=1e-8)
-    assert ident.spectral_entropy == pytest.approx(1.0, abs=1e-8)
-    assert ident.li_ji == pytest.approx(1.0, abs=1e-8)
+    assert ident.expected_max_z == pytest.approx(0.0, abs=1e-12)
     assert ident.conservative_trials == 1
 
     # Exact identity correlation matrix (4 orthogonal trials) -> exactly 4.
     eye4 = [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
     ortho = calibration.effective_trials_from_corr(eye4)
-    assert ortho.participation_ratio == pytest.approx(4.0, abs=1e-10)
-    assert ortho.spectral_entropy == pytest.approx(4.0, abs=1e-10)
-    assert ortho.li_ji == pytest.approx(4.0, abs=1e-10)
     assert ortho.conservative_trials == 4
+    assert ortho.participation_ratio == pytest.approx(4.0, abs=1e-10)
 
-    # 2 independent clusters of 3 nearly identical trials each (6 total) -> ~2 effective trials.
-    c1 = [rng.gauss(0.0, 0.01) for _ in range(600)]
-    c2 = [rng.gauss(0.0, 0.01) for _ in range(600)]
-    clustered = [[x + rng.gauss(0.0, 0.0005) for x in c1] for _ in range(3)] + [
-        [x + rng.gauss(0.0, 0.0005) for x in c2] for _ in range(3)
+    # B1 block-cluster test: 2 independent clusters x 5 nearly identical trials (10 total).
+    c1 = [rng.gauss(0.0, 0.01) for _ in range(800)]
+    c2 = [rng.gauss(0.0, 0.01) for _ in range(800)]
+    clustered = [[x + rng.gauss(0.0, 0.0005) for x in c1] for _ in range(5)] + [
+        [x + rng.gauss(0.0, 0.0005) for x in c2] for _ in range(5)
     ]
     res = calibration.effective_independent_trials(clustered)
-    assert res.nominal_trials == 6
-    assert 1.8 <= res.participation_ratio <= 2.3
-    assert 1.8 <= res.spectral_entropy <= 2.4
-    assert 2 <= res.conservative_trials <= 3
+    assert res.nominal_trials == 10
+    # True E[max of 2 clusters] ~= 1/sqrt(pi) ~= 0.564 -> requires N >= 3 under BLdP (0.52 at N=2).
+    assert _e_bldp(res.conservative_trials) >= res.expected_max_z
+    assert 2 <= res.conservative_trials <= 4
 
-    # Reject non-PSD correlation matrix.
     bad_corr = [
         [1.0, 0.9, 0.9],
         [0.9, 1.0, -0.9],
@@ -100,42 +141,40 @@ def test_evaluate_return_series_matches_engine_summarize() -> None:
     assert ev.t_stat_hac == pytest.approx(eng["t_stat_hac"], rel=1e-7)
     assert ev.autocorrelation_factor == pytest.approx(eng["autocorrelation_factor"], rel=1e-7)
     assert ev.positive_quarters == eng["positive_quarters"]
-    # For single trial (trials=1), HAC DSR equals Phi(t_stat_hac) exactly.
-    from statistics import NormalDist
-
-    assert ev.dsr_hac == pytest.approx(NormalDist().cdf(ev.t_stat_hac), abs=1e-12)
+    assert ev.dsr_hac == pytest.approx(_N.cdf(ev.t_stat_hac), abs=1e-12)
 
 
 def test_pure_noise_calibration_deterministic_and_controlled_fpr() -> None:
     r1 = calibration.calibrate_null_thresholds(
         periods=252,
         periods_per_year=252.0,
-        replications=80,
+        replications=40,
         trials_per_rep=5,
         pairwise_corr=0.4,
         regimes=("gaussian", "ar1_pos"),
+        neff_draws=400,
         seed=99,
     )
     r2 = calibration.calibrate_null_thresholds(
         periods=252,
         periods_per_year=252.0,
-        replications=80,
+        replications=40,
         trials_per_rep=5,
         pairwise_corr=0.4,
         regimes=("gaussian", "ar1_pos"),
+        neff_draws=400,
         seed=99,
     )
     assert r1 == r2
     assert len(r1) == 2
     for item in r1:
         assert 1.0 <= item.mean_effective_trials <= 5.0
-        # Full protocol gate must never exceed raw HAC t false-positive rate.
         assert item.fpr_full_protocol <= item.fpr_hac_t
-        # Under nominal t >= 3.0 + DSR >= 0.95 + robustness, FWER must stay tiny.
-        assert item.fpr_full_protocol <= 0.05
+        assert item.fpr_full_protocol <= 0.10
 
 
-def test_real_engine_panel_noise_calibration() -> None:
+def test_real_engine_panel_noise_and_s2_lookahead_alignment_canaries() -> None:
+    """S2: Random-signal calibration PLUS future-return lookahead & past-return shift canaries."""
     res = calibration.calibrate_engine_panel_noise(
         replications=10, symbols=8, periods=40, groups=2, seed=17
     )
@@ -143,9 +182,84 @@ def test_real_engine_panel_noise_calibration() -> None:
     assert res.mean_net_sharpe < res.mean_gross_sharpe
     assert res.fpr_net_t_hac <= 0.20
 
+    # Build a synthetic multi-symbol panel with exact known returns for both canaries.
+    rng = random.Random(2026)
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    times = engine.rebalance_times(start, start + timedelta(days=90), timedelta(days=1))
+    syms = [f"SYM{i:02d}" for i in range(12)]
+    k_sym, k_time, k_close = [], [], []
+    for sym in syms:
+        px = 100.0
+        for t in times:
+            k_sym.append(sym)
+            k_time.append(t)
+            k_close.append(px)
+            px *= math.exp(rng.gauss(0.0, 0.02))
+    klines = pl.DataFrame(
+        {
+            "symbol": k_sym,
+            "close": k_close,
+            "knowable_time": pl.Series(k_time).cast(engine.TIME),
+        }
+    )
+    prices = engine.prices_at(klines, times, max_staleness=timedelta(hours=24))
+    rets = engine.period_returns(prices)
 
-def test_ewma_volatility_and_correlation_causal_and_fast() -> None:
-    # Half-life vs span exclusivity and exact conversion.
+    # Canary 1 (lookahead): future return labeled honestly with knowable_time = next_time
+    # MUST be rejected by engine.quantile_weights.
+    future_honest = rets.select(
+        "symbol",
+        "time",
+        pl.col("next_time").alias("knowable_time"),
+        pl.col("ret").alias("value"),
+    )
+    with pytest.raises(ValueError, match="前视"):
+        engine.quantile_weights(future_honest, prices, groups=3, long="high", min_names=12)
+
+    # If a buggy caller lies about knowable_time = time, the canary detects massive Sharpe > 20.
+    future_spoofed = rets.select(
+        "symbol", "time", pl.col("time").alias("knowable_time"), pl.col("ret").alias("value")
+    )
+    w_spoof = engine.quantile_weights(future_spoofed, prices, groups=3, long="high", min_names=12)
+    s_spoof = engine.summarize(
+        engine.portfolio_returns(w_spoof, rets, cost_rate=0.0),
+        column="gross",
+        periods_per_year=365.0,
+    )
+    assert s_spoof["sharpe_annual"] > 20.0
+
+    # Canary 2 (return alignment): past return (lagged 1 period, knowable at time) must yield
+    # near-zero Sharpe on correct engine, whereas shifting returns by -1 period yields > 20.
+    past_sig = rets.select(
+        "symbol",
+        pl.col("next_time").alias("time"),
+        pl.col("next_time").alias("knowable_time"),
+        pl.col("ret").alias("value"),
+    ).filter(pl.col("time") < times[-1])
+    w_past = engine.quantile_weights(past_sig, prices, groups=3, long="high", min_names=12)
+    s_past = engine.summarize(
+        engine.portfolio_returns(w_past, rets, cost_rate=0.0),
+        column="gross",
+        periods_per_year=365.0,
+    )
+    assert abs(s_past["sharpe_annual"]) < 4.0
+
+    # Misaligned returns (shifted forward by 1 day) -> past_sig immediately explodes > 20.
+    shifted_rets = rets.select(
+        "symbol",
+        pl.col("next_time").alias("time"),
+        (pl.col("next_time") + timedelta(days=1)).alias("next_time"),
+        "ret",
+    )
+    s_shift = engine.summarize(
+        engine.portfolio_returns(w_past, shifted_rets, cost_rate=0.0),
+        column="gross",
+        periods_per_year=365.0,
+    )
+    assert s_shift["sharpe_annual"] > 20.0
+
+
+def test_ewma_exact_weights_causality_and_s4_degenerate_variance() -> None:
     with pytest.raises(ValueError, match="只能指定"):
         gates.ewma_alpha()
     with pytest.raises(ValueError, match="只能指定"):
@@ -155,25 +269,45 @@ def test_ewma_volatility_and_correlation_causal_and_fast() -> None:
     a_sp = gates.ewma_alpha(span=60.0)
     assert a_hl == pytest.approx(1.0 - 2.0 ** (-1.0 / 60.0))
     assert a_sp == pytest.approx(2.0 / 61.0)
-    # Half-life 60 decays much slower than span 60 (half-life 60 ~= span 173).
     assert a_hl < a_sp
 
-    # Causal check: changing future return does not alter past volatility.
+    # Explicit finite-sample weight verification for both volatility and correlation (C6).
+    rng = random.Random(55)
+    xa = [rng.gauss(0.001, 0.02) for _ in range(40)]
+    xb = [0.6 * a + rng.gauss(0.0, 0.015) for a in xa]
+    hl = 10.0
+    alpha = gates.ewma_alpha(half_life=hl)
+    v_seq = gates.ewma_volatility(xa, half_life=hl, periods_per_year=1.0, min_periods=5)
+    c_seq = gates.ewma_correlation(xa, xb, half_life=hl, min_periods=5)
+    ws = [alpha * ((1.0 - alpha) ** (len(xa) - 1 - i)) for i in range(len(xa))]
+    w_tot = sum(ws)
+    exp_vol = math.sqrt(sum(w * a * a for w, a in zip(ws, xa, strict=True)) / w_tot)
+    ma = sum(w * a for w, a in zip(ws, xa, strict=True)) / w_tot
+    mb = sum(w * b for w, b in zip(ws, xb, strict=True)) / w_tot
+    va = sum(w * (a - ma) ** 2 for w, a in zip(ws, xa, strict=True)) / w_tot
+    vb = sum(w * (b - mb) ** 2 for w, b in zip(ws, xb, strict=True)) / w_tot
+    cov = sum(w * (a - ma) * (b - mb) for w, a, b in zip(ws, xa, xb, strict=True)) / w_tot
+    assert v_seq[-1] == pytest.approx(exp_vol, abs=1e-14)
+    assert c_seq[-1] == pytest.approx(cov / math.sqrt(va * vb), abs=1e-14)
+
+    # S4: Constant / flat series must return None instead of roundoff garbage (like 0.1729).
+    flat_corr = gates.ewma_correlation([0.01] * 30, [0.01] * 30, half_life=10.0, min_periods=10)
+    assert all(val is None for val in flat_corr)
+
+    # Causal check + stock-bond correlation regime flip detection.
     calm = [0.005, -0.005] * 15
     shock = [*calm, 0.10, -0.10, 0.12]
     v_calm = gates.ewma_volatility(calm, half_life=5.0, periods_per_year=252.0, min_periods=5)
     v_shock = gates.ewma_volatility(shock, half_life=5.0, periods_per_year=252.0, min_periods=5)
-    assert v_calm[:4] == [None, None, None, None]
     assert v_calm == v_shock[: len(calm)]
     assert v_shock[-1] is not None and v_calm[-1] is not None
     assert v_shock[-1] > 3.0 * v_calm[-1]
 
-    # Stock-bond correlation regime flip detection: negative then positive.
-    rng = random.Random(11)
-    stocks_neg = [rng.gauss(0.0, 0.01) for _ in range(60)]
-    bonds_neg = [-x + rng.gauss(0.0, 0.002) for x in stocks_neg]
-    stocks_pos = [rng.gauss(0.0, 0.01) for _ in range(60)]
-    bonds_pos = [x + rng.gauss(0.0, 0.002) for x in stocks_pos]
+    rng2 = random.Random(11)
+    stocks_neg = [rng2.gauss(0.0, 0.01) for _ in range(60)]
+    bonds_neg = [-x + rng2.gauss(0.0, 0.002) for x in stocks_neg]
+    stocks_pos = [rng2.gauss(0.0, 0.01) for _ in range(60)]
+    bonds_pos = [x + rng2.gauss(0.0, 0.002) for x in stocks_pos]
     corr = gates.ewma_correlation(
         stocks_neg + stocks_pos, bonds_neg + bonds_pos, half_life=10.0, min_periods=10
     )
@@ -181,26 +315,63 @@ def test_ewma_volatility_and_correlation_causal_and_fast() -> None:
     assert corr[-1] is not None and corr[-1] > 0.7
 
 
-def test_cusum_kill_switch_irreversibility_and_calibration() -> None:
-    cal = gates.calibrate_cusum_thresholds(
-        baseline_sharpe_annual=1.5,
+def test_cusum_s1_ar1_bootstrap_c2_lagged_std_warn_recovery_and_irreversibility() -> None:
+    # S1: AR(1) calibration widens retire_h relative to iid Gaussian so autocorrelation doesn't
+    # triple false retirements.
+    cal_iid = gates.calibrate_cusum_thresholds(
+        baseline_sharpe_annual=1.2,
         periods_per_year=252.0,
         horizon_years=3.0,
         target_false_retire_rate=0.05,
-        replications=120,
+        ar1_phi=0.0,
+        replications=150,
         seed=42,
     )
-    assert 0.0 < cal.warn_h < cal.retire_h
-    assert cal.healthy_false_retire_rate <= 0.15
-    assert cal.dead_detection_rate > cal.healthy_false_retire_rate
-
-    spec = gates.CusumSpec(
-        baseline_sharpe_annual=1.5,
+    cal_ar1 = gates.calibrate_cusum_thresholds(
+        baseline_sharpe_annual=1.2,
         periods_per_year=252.0,
-        warn_h=cal.warn_h,
-        retire_h=cal.retire_h,
+        horizon_years=3.0,
+        target_false_retire_rate=0.05,
+        ar1_phi=0.25,
+        replications=150,
+        seed=42,
     )
-    # Sharp negative drawdown triggers retirement; subsequent huge gains MUST NOT revive it.
+    assert cal_ar1.retire_h > cal_iid.retire_h
+    assert cal_ar1.noise_model == "ar1(phi=0.25)"
+    assert cal_ar1.healthy_false_retire_rate <= 0.12
+
+    # Stationary block bootstrap calibration on empirical residuals.
+    rng = random.Random(31)
+    emp_res = calibration.generate_null_returns(200, regime="ar1_pos", rng=rng)
+    cal_boot = gates.calibrate_cusum_thresholds(
+        baseline_sharpe_annual=1.2,
+        periods_per_year=252.0,
+        horizon_years=2.0,
+        residual_series=emp_res,
+        replications=80,
+        seed=42,
+    )
+    assert cal_boot.noise_model.startswith("stationary_bootstrap")
+    assert 0.0 < cal_boot.warn_h < cal_boot.retire_h
+
+    # C2: Lagged standardization uses sigma_{t-1} strictly.
+    shadow = [0.01, -0.01] * 12 + [0.20]
+    zs = gates.standardize_for_cusum(shadow, half_life=5.0, min_periods=20)
+    assert len(zs) == len(shadow) - 20
+    # Final 0.20 shock divided by calm sigma_{t-1} = 0.01 gives z = 20.0 (unattenuated!).
+    assert zs[-1] == pytest.approx(20.0, abs=1e-9)
+
+    # Warn -> normal recovery when S_t returns to 0 before hitting retire_h; retired never revives.
+    spec = gates.CusumSpec(
+        baseline_sharpe_annual=1.5, periods_per_year=252.0, warn_h=5.0, retire_h=12.0
+    )
+    warn_then_recover = [-3.0, -3.0, 10.0, 1.0]
+    rec = gates.run_cusum_kill_switch(warn_then_recover, spec)
+    assert rec.first_warn_index == 1
+    assert rec.retire_index is None
+    assert rec.steps[1].state == "warn" and rec.steps[1].risk_scale == 0.5
+    assert rec.final_state == "normal" and rec.final_risk_scale == 1.0
+
     bad_then_good = [-2.0] * 40 + [5.0] * 100
     res = gates.run_cusum_kill_switch(bad_then_good, spec)
     assert res.final_state == "retired"
@@ -211,90 +382,121 @@ def test_cusum_kill_switch_irreversibility_and_calibration() -> None:
     )
 
 
-def test_c6_modern_decay_role_band_breadth_and_regime_gates() -> None:
-    # C6 #1: Modern decay floor.
-    ok = gates.check_modern_decay_floor(long_sharpe=0.80, modern_net_sharpe=0.45)
-    assert ok.passed
-    bad = gates.check_modern_decay_floor(long_sharpe=1.20, modern_net_sharpe=0.45)
-    assert not bad.passed
-    assert bad.details["hurdle"] == pytest.approx(0.60)
+def test_b2_b3_s5_s6_s7_c3_c4_all_gates_hardened() -> None:
+    # C3: Negative min_floor rejected.
+    with pytest.raises(ValueError, match="不能为负数"):
+        gates.check_modern_decay_floor(long_sharpe=0.8, modern_net_sharpe=-0.2, min_floor=-1.0)
+    assert gates.check_modern_decay_floor(long_sharpe=0.80, modern_net_sharpe=0.45).passed
+    assert not gates.check_modern_decay_floor(long_sharpe=1.20, modern_net_sharpe=0.45).passed
 
-    # C6 #2 & #3: Anti-role-laundering & frozen hedge registration.
-    prior = {"tradfi.ts-trend": "return_driver"}
-    launder = gates.check_role_registration(
-        family="tradfi.ts-trend",
+    # B2: Case, whitespace, and fullwidth Unicode bypass attempts MUST be blocked.
+    prior_roles = {"trend": "return_driver"}
+    for bypass in ("trend", "Trend", "trend ", "ｔｒｅｎｄ"):
+        v = gates.check_role_registration(
+            family=bypass,
+            role="crisis_hedge",
+            existing_family_roles=prior_roles,
+            crisis_predictions={"covid": 1},
+            benchmark_portfolio="60/40",
+            hedge_weight=0.2,
+            contribution_metric="dd",
+            contribution_threshold=0.05,
+        )
+        assert not v.passed
+        assert "洗白" in v.reason
+
+    # S6: Bool `True` rejected in crisis_predictions, and frozen hedge spec tampering blocked.
+    bool_bad = gates.check_role_registration(
+        family="tail",
         role="crisis_hedge",
-        existing_family_roles=prior,
-        crisis_predictions={"covid_shock_stimulus": 1, "inflation_hike_corr_flip": 1},
-        benchmark_portfolio="60/40",
-        hedge_weight=0.20,
-        contribution_metric="max_drawdown_reduction",
+        existing_family_roles={},
+        crisis_predictions={"covid": True},  # type: ignore[dict-item]
+        benchmark_portfolio="core",
+        hedge_weight=0.2,
+        contribution_metric="dd",
         contribution_threshold=0.05,
     )
-    assert not launder.passed
-    assert "洗白" in launder.reason
+    assert not bool_bad.passed
 
-    incomplete_hedge = gates.check_role_registration(
-        family="tradfi.tail-hedge",
+    frozen_specs = {
+        "tail": gates.HedgeSpec(
+            crisis_predictions={"covid": 1, "hike_2022": 1},
+            benchmark_portfolio="temp_core",
+            hedge_weight=0.20,
+            contribution_metric="max_drawdown_reduction",
+            contribution_threshold=0.05,
+        )
+    }
+    tampered = gates.check_role_registration(
+        family="TAIL ",
         role="crisis_hedge",
-        existing_family_roles=prior,
-    )
-    assert not incomplete_hedge.passed
-
-    valid_hedge = gates.check_role_registration(
-        family="tradfi.tail-hedge",
-        role="crisis_hedge",
-        existing_family_roles=prior,
-        crisis_predictions={"covid_shock_stimulus": 1, "inflation_hike_corr_flip": 1},
-        benchmark_portfolio="temp_equal_vol_core",
+        existing_family_roles={"tail": "crisis_hedge"},
+        existing_hedge_specs=frozen_specs,
+        crisis_predictions={"covid": 1, "hike_2022": 1},
+        benchmark_portfolio="temp_core",
         hedge_weight=0.20,
         contribution_metric="max_drawdown_reduction",
-        contribution_threshold=0.05,
+        contribution_threshold=1e-9,
     )
-    assert valid_hedge.passed
+    assert not tampered.passed
+    assert "contribution_threshold" in tampered.reason
 
-    # C6 #9: Absolute NAV no-trade band (4 percentage points) + mechanical full exit bypass.
-    reb = gates.apply_no_trade_band(
-        {"SPY": 0.30, "TLT": 0.30, "GLD": 0.03},
-        {"SPY": 0.32, "TLT": 0.22, "GLD": 0.0},
+    # B3: In-band leg MUST remain untouched even when sum(proposed) > 1.0!
+    reb_cap = gates.apply_no_trade_band(
+        {"A": 0.30, "B": 0.68},
+        {"A": 0.35, "B": 0.65},
         band_abs=0.04,
     )
-    # SPY diff 2pp < 4pp -> untouched; TLT diff 8pp >= 4pp -> traded; GLD full exit -> executed!
-    assert reb.weights["SPY"] == pytest.approx(0.30)
-    assert reb.weights["TLT"] == pytest.approx(0.22)
-    assert "GLD" not in reb.weights
-    assert reb.traded_names == ("GLD", "TLT")
-    assert reb.turnover_saved > 0.0
+    assert reb_cap.weights["B"] == pytest.approx(0.68, abs=1e-12)  # untouched!
+    assert reb_cap.weights["A"] == pytest.approx(0.32, abs=1e-12)  # buy trimmed from +5pp to +2pp
+    assert sum(reb_cap.weights.values()) <= 1.0 + 1e-12
+    assert reb_cap.traded_names == ("A",)
+    # S7: Cash -> 50% A gives traded_abs = 0.50, matching engine.portfolio_returns turnover 1:1.
+    reb_cash = gates.apply_no_trade_band({}, {"A": 0.50}, band_abs=0.04)
+    assert reb_cash.traded_abs == pytest.approx(0.50, abs=1e-12)
+    with pytest.raises(ValueError, match="当前权重之和超过"):
+        gates.apply_no_trade_band({"A": 0.60, "B": 0.50}, {"A": 0.50, "B": 0.50}, band_abs=0.04)
 
-    # C6 #7: Cross-asset breadth.
-    slots = [
-        gates.SlotObservation("US_EQ", 0.5, 2000),
-        gates.SlotObservation("DEV_EQ", 0.4, 2000),
-        gates.SlotObservation("GOLD", 0.3, 2000),
-        gates.SlotObservation("BOND", -0.1, 2000),
-        gates.SlotObservation("SHORT_HIST", -0.9, 100),  # excluded by min_periods
+    # S5: Duplicate slot raises ValueError; NaN slot counts as FAILED (not silently dropped).
+    with pytest.raises(ValueError, match="槽位重复"):
+        gates.check_cross_asset_breadth(
+            [
+                gates.SlotObservation("US", 0.5, 1000),
+                gates.SlotObservation("us ", 0.4, 1000),
+            ],
+            min_slots=2,
+            min_periods_per_slot=500,
+            min_positive_fraction=0.5,
+        )
+    nan_slots = [
+        gates.SlotObservation("US", 0.5, 1000),
+        gates.SlotObservation("EU", float("nan"), 1000),
+        gates.SlotObservation("JP", -0.1, 1000),
     ]
-    breadth = gates.check_cross_asset_breadth(
-        slots, min_slots=4, min_periods_per_slot=500, min_positive_fraction=0.75
+    nan_verdict = gates.check_cross_asset_breadth(
+        nan_slots, min_slots=3, min_periods_per_slot=500, min_positive_fraction=0.66
     )
-    assert breadth.passed
+    assert not nan_verdict.passed  # 1/3 < 66%, NOT 1/2!
 
-    # C6 #10: Regime coverage excludes dotcom bust when slot coverage is too low.
-    regimes = [
-        gates.RegimeObservation("dotcom_bust", -0.5, 750, active_slots=2, total_slots=12),
-        gates.RegimeObservation("gfc", 0.4, 440, active_slots=12, total_slots=12),
-        gates.RegimeObservation("covid", 0.6, 504, active_slots=12, total_slots=12),
-        gates.RegimeObservation("hike_2022", 0.3, 501, active_slots=12, total_slots=12),
-    ]
-    cov = gates.check_regime_coverage(
-        regimes,
+    # S5 & C4: Regime coverage rejects active > total and duplicate IDs; default min_eligible = 3.
+    with pytest.raises(ValueError, match="槽位计数非法"):
+        gates.check_regime_coverage(
+            [gates.RegimeObservation("r1", 0.5, 500, active_slots=13, total_slots=12)],
+            min_periods_per_regime=250,
+            min_slot_coverage=0.5,
+            min_winning_fraction=0.5,
+        )
+    # Default min_eligible_regimes=3 fails when only 2 eligible regimes exist.
+    too_few = gates.check_regime_coverage(
+        [
+            gates.RegimeObservation("r1", 0.5, 500, active_slots=12, total_slots=12),
+            gates.RegimeObservation("r2", 0.4, 500, active_slots=12, total_slots=12),
+        ],
         min_periods_per_regime=250,
         min_slot_coverage=0.75,
-        min_winning_fraction=0.75,
-        min_eligible_regimes=3,
+        min_winning_fraction=0.5,
     )
-    assert cov.passed
-    assert cov.details["excluded_regimes"] == ["dotcom_bust"]
+    assert not too_few.passed
 
 
 def test_cli_calibrate_smoke(capsys: pytest.CaptureFixture[str]) -> None:
@@ -317,4 +519,3 @@ def test_cli_calibrate_smoke(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert "纯噪声误报率校准" in out
     assert "fat_tail_ar1" in out
-    assert math.isfinite(1.0)

@@ -15,33 +15,30 @@
 **下一步**
 - 等 PR #34 经模型 B 复核合并进 `main` 后，GitHub 自动把本 PR 基准切回 `main`，即可直接以 merge commit 合并。进 G3 后按需补一条云端同步工作流即可把 1926/1990 零成本基础表入桶。
 
-## 2026-11-29（PR #34）· Antigravity · G3 零冲突抢跑：纯噪声误报率校准引擎、有效独立试验数与 C6 确定性门禁构件
+## 2026-11-29/30（PR #34，含模型 B 第 8 轮复审修订）· Antigravity · G3 零冲突抢跑：纯噪声误报率校准引擎、有效独立试验数与 C6 确定性门禁构件
 
 **进展**
 - **PR #33（决策 0034 + 冻结 `U2.toml`）已合并进 `main`（`853e386`）**，`main` 云端 CI（run `46282904912`）全绿，U2 `2026-12-01` 前向时钟已在 12 月 1 日前干净锁盘。
 - 核实待命草稿 **PR #32**（`H-0010` / `T-0007`）对最新 `main@853e386` 保持 `MERGEABLE`（零冲突），`uv run sqp trial code-hashes btc_eth_001 --from-main` 算出的 9 文件指纹仍与批准 `#1` 逐字节一致。
-- 趁等 12 月初币安发布 `2026-11` 月度归档的 2 天空窗期，遵守“别让项目空等”且**零触碰 9 个锁定核心文件、零触碰任何冻结文件（含 `config/protocol.toml` 与 `STAGE`）、零新增外部依赖**，提交 **PR #34**（`antigravity/g3-calibration-and-deterministic-gates`）：
+- 按模型 B 第 8 轮独立审查（`review_result_b8_pr34_pr35_pr36.md`）意见完成全部 3 项阻塞（**B1–B3**）、7 项建议（**S1–S7**）与多项增强（**C2/C3/C4/C6**）修订，保持**零触碰 9 个锁定核心文件、零触碰任何冻结文件（含 `config/protocol.toml` 与 `STAGE`）、零新增外部依赖**：
   1. **`src/sqp/research/calibration.py` + `sqp calibrate` 命令（G3 核心验收工具，纯合成数据，不计试验次数）**：
-     - 纯 Python Jacobi 对称特征值求解器与**有效独立试验次数估计器（`effective_independent_trials`）**：同时输出参与比（Bretherton）、谱熵有效秩（Roy & Vetterli）与 Li-Ji 值，并取保守上界 `ceil(max(PR, entropy))` 供 DSR 折损（实测完全相同复制→1，正交→M，10 次成对相关 0.60 试验→`N_eff ≈ 4.8–5.0`）。
-     - **纯噪声误报率/族错误率校准器（`calibrate_null_thresholds`）**：覆盖 4 种严格零优势合成体制（`gaussian`、`fat_tail_t4`、`ar1_pos`、`fat_tail_ar1`+GARCH），复用与 `engine.summarize` 完全一致的 Mertens 肥尾标准误与 Bartlett HAC 滞后规则，并补充精确连续 Lo(2002) HAC 修正的 `dsr_hac`；
-     - **真实横截面引擎端到端纯噪声核验（`calibrate_engine_panel_noise`）**：把零优势合成行情与随机信号直接喂进生产引擎 `prices_at -> period_returns -> quantile_weights -> portfolio_returns -> summarize`。
-     - **本机首轮合成校准关键发现（供 G3 定稿 `config/protocol.toml` 直接引用）**：
-       - U1（639 期、年化 365、10 次独立试验、300 轮）：在正自相关 `ar1_pos` 纯噪声下，只看未经 HAC 修正的原始 `t ≥ 3.0` 误报率高达 **12.00%**；启用 **HAC `t_stat_hac ≥ 3.0` + HAC 修正 `DSR(N_eff) ≥ 0.95` + 去最好 2 期仍正 + 正收益季度 ≥ 3/4** 后，四体制全套门禁误报率全部压到 **0.33%–2.33%**；真实引擎端到端核验（25 轮 × 12 品种 × 90 期）毛/净夏普误报率均为 **0.00%**。
-       - U2（2,012 期、年化 252、10 次成对相关 0.60 试验、300 轮）：`ar1_pos` 原始 `t ≥ 3.0` 误报率 **7.67%**，启用全套门禁后四体制全部压到 **0.33%–2.00%**。
-  2. **`src/sqp/research/gates.py`（模型 B C6 清单中 8/10 项的纯确定性代码构件）**：
-     - `ewma_alpha` / `ewma_volatility` / `ewma_correlation`（C6 #4：强制二选一显式 `half_life` 或 `span`，严格因果，零前视）；
-     - `CusumSpec` / `run_cusum_kill_switch` / `calibrate_cusum_thresholds`（C6 #6：单边向下 Page CUSUM 唯一死亡开关，强制对回测均值打折 `haircut`、精确 SPRT 漂移 `k = slack_fraction * mu_0`、退役不可复活、支持蒙特卡洛按误报率标定 `warn_h`/`retire_h`）；
-     - `check_modern_decay_floor`（C6 #1）、`check_role_registration`（C6 #2/#3 反角色洗白 + 对冲四要素冻结）、`apply_no_trade_band`（C2/C6 #9 绝对组合市值百分点不交易区间，且机械清仓离场穿透区间）、`check_cross_asset_breadth`（C6 #7）、`check_regime_coverage`（C6 #10）。
-  3. **`tests/test_calibration_and_gates.py`**：覆盖 Jacobi 精确特征值、有效试验数边界与聚类、`evaluate_return_series` 与 `engine.summarize` 逐项一致、纯噪声确定性复现、真实引擎端到端、EWMA 因果性与股债相关翻正、CUSUM 不可复活、C6 全部门禁与 `sqp calibrate` CLI 冒烟。
+     - **B1 + S3 已修**：Jacobi 升级为特征值+特征向量完整分解（`symmetric_eigendecomposition`）且不收敛时显式抛 `RuntimeError`；`conservative_trials` 改为**蒙特卡洛最大值等价独立试验数**（对 $L = V\operatorname{diag}(\sqrt{\lambda^+})$ 用对偶抽样估 $\hat{E}[\max_i Z_i]$ 及标准误，取最小整数 $N \in [1, M]$ 使 `E_BLdP(N) >= E_hat + 2*se`），已通过模型 B 全部 4 个等相关解析 oracle（含 $M=20,\rho=0.90$ 与 $M=30,\rho=0.95$）及区块簇对照；PR / 谱熵有效秩 / Li-Ji 仅留作诊断字段、不进入 DSR。
+     - **纯噪声误报率/族错误率校准器（`calibrate_null_thresholds`）**：覆盖 4 种零优势体制（`gaussian`、`fat_tail_t4`、`ar1_pos`、`fat_tail_ar1`+GARCH），复用 `engine.summarize` 同口径肥尾标准误与 Bartlett HAC，并采用精确连续 Lo(2002) HAC 修正的 `dsr_hac`（提示：首轮 300 轮仅作定性摸底，G3 冻结 `config/protocol.toml` 前须跑 ≥ 2,000–5,000 轮）。
+     - **S2 已修**：为 `engine.py` 端到端核验补齐**前视金丝雀**（诚实标 `knowable_time = t+1` 被拒、伪造 `t` 立刻炸出夏普 > 20）与**收益错位金丝雀**（正确引擎近零、错位一期立刻炸出夏普 > 20）；删去“25 轮 0/25 误报证明无偏差”的不严谨表述（0/25 单侧 95% 上界约 11%）。
+  2. **`src/sqp/research/gates.py`（模型 B C6 清单确定性门禁构件，已修 B2/B3/S1/S4/S5/S6/S7/C2–C4）**：
+     - **S4**：`ewma_correlation` 遇到退化/常数方差（如停牌）返回 `None`，彻底杜绝浮点舍入假相关；显式权重对照误差 `≤ 1e-14`。
+     - **S1 + C2**：`calibrate_cusum_thresholds` 新增 `ar1_phi` 与经验残差平稳块自助法（Politis–Romano），防止正自相关导致 3 倍误退役；新增滞后一期标准化辅助函数 `standardize_for_cusum`（须输入未降风险的影子策略收益）。
+     - **B2 + S6**：`check_role_registration` 采用 NFKC + strip + casefold 规范化阻断大小写/空格/全角绕过，严禁 `bool` 混入危机符号，并支持对照已冻结 `HedgeSpec` 阻断二次登记篡改参照组合或阈值。
+     - **B3 + S7**：`apply_no_trade_band` 校验 `Σcurrent ≤ 1`，总权重超 1 时**仅从买入交易腿按比例扣减、区间内持仓分毫不动**；换手字段统一为 `traded_abs = Σ|Δw|`，与 `engine.portfolio_returns` 口径 1:1 对齐。
+     - **S5 + C3 + C4**：`check_modern_decay_floor` 禁负 `min_floor`；`check_cross_asset_breadth` 与 `check_regime_coverage` 校验 ID 唯一、非有限统计量记失败不静默剔除、校验 `0 ≤ active ≤ total`，并将默认 `min_eligible_regimes` 提至 3。
+  3. **`tests/test_calibration_and_gates.py`**：补齐全部 B1 oracle、B2 绕过、B3 缩放、S1–S7 与 C2–C4 回归测试。
 
 **下一步**
-- 所有者审阅（可按需交模型 B 审查）并合并 PR #34（`Create a merge commit`）；PR #34 与草稿 PR #32 零冲突、零触碰 9 个锁定文件。
+- 交付复审包供模型 B 快速复核 PR #34（B1–B3、S1–S7）、PR #35（B1–B2、S1、C2）与 PR #36（C1–C3）；签字后依次以 `Create a merge commit` 合并 PR #34 → PR #35 → PR #36。
 - **PR #32 仍保持草稿**，待 2026-12 月初币安 `2026-11` 月度归档入桶并复核一次 9 文件指纹后，解除草稿并合并跑 `T-0007` 验收进 G3。
-- 若在 `2026-11` 到齐前还有空档，可继续并行准备：① U2 零成本公共源（美国财政部 + Kenneth French）的同步/建表代码与测试；或 ② 只读私有桶覆盖度盘点工具 `sqp data inventory`（盘点 Deribit GEX 与东京 30 分钟 OI/资金费率覆盖度，零派生交易指标输出）。
 
 **踩到的坑**
-- 初版 `dsr_hac` 曾同时把 `sr / sqrt(lrr)` 与 `n / lrr` 传给 `stats.deflated_sharpe`，会造成对自相关方差膨胀因子 `lrr` 的双重惩罚；改为精确连续 Lo(2002) 缩放（标准误与预期最大空夏普均乘以 `sqrt(lrr)`），单次试验时严格满足 `dsr_hac == Phi(t_stat_hac)`。
-- 实测 CUSUM 死亡开关标定显示：对于年化夏普 0.8 的慢策略（打五折后日均 `mu_0 ≈ 0.0252`），若把制造工业教材的 `k = 0.5` 硬搬过来会永远不触发；必须按 `k = 0.5 * mu_0` 定标，并用蒙特卡洛按目标误杀率求 `warn_h` / `retire_h`。
+- 模型 B 第 8 轮复审抓出 3 个极有价值的真虫：① 谱熵有效秩（erank）在高相关族（ρ=0.85–0.95）会少算试验数导致 DSR 误报率翻倍，必须直接用蒙特卡洛最大值等价 N；② `apply_no_trade_band` 整体 `1/total` 缩放会破坏不交易区间约定，应只扣减买入交易腿；③ `ewma_correlation` 常数序列会产生浮点噪声相关系数，以及 CUSUM 在正自相关下高斯标定误杀率翻 3 倍。本轮已一次性根治。
 
 ## 2026-11-29（PR #32 草稿 + PR #33 含模型 B 复审修订）· Antigravity · G2 收尾待命、U2 第一性原理设计（决策 0034）与小团队降维边界
 
