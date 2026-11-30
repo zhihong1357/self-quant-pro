@@ -2,6 +2,22 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-11-29/30（PR #36，叠在 PR #35 上，模型 B 第 9 轮全部签字可合并）· Antigravity · 工具 B：只读私有存储桶覆盖度盘点（`sqp data inventory`，零交易数值）
+
+**进展**
+- 模型 B 第 9 轮复核（`review_result_b9_pr34_pr35_pr36_round2.md`）已对 **PR #34、PR #35、PR #36 全部签字“可合并”**（PR #36 零新问题；PR #34 3 条 S 项与 PR #35 2 条 S 项已顺手修完并入本栈，已合并最新 PR #35 `1a724af` 与 PR #34 `a51779f`），保持**零触碰 9 个锁定核心文件与任何冻结文件、零新增依赖、与草稿 PR #32 零冲突**：
+  1. **`src/sqp/data/inventory.py` + `sqp data inventory` 命令**：
+     - 严格遵守决策 0011，**不读取、不打印任何价格/收益/持仓量/资金费率/GEX 等市场数值**，仅统计元数据（空间余量、Vision 月表与 `--check-month`、东京 30 分钟窗口覆盖与精确缺口、第一代归档 Deribit/GEX 日期覆盖、U2 基础源覆盖）。
+     - **C1（防 git 选项注入已修）**：`_inspect_bundle_commit_dates` 强制校验清单 `tip` 匹配 `^[0-9a-f]{40}$`（不匹配即拒绝），并在传入 `tip` 时使用 `--end-of-options`。
+     - **C2（异常窗口显式上报已修）**：`TokyoDatasetCoverage` 新增 `anomalous_windows` 字段统计反向或零长度窗口（`t1 <= t0`），文本/JSON 报告均清晰标注。
+     - **C3（录制器停摆提示已修）**：`TokyoDatasetCoverage` 新增 `stale_hours`（`now - latest_utc`，单位小时），一眼可发现东京录制器停摆。
+  2. **`tests/test_inventory.py`**：补齐 C1（恶意 `--output=...` `tip` 拦截）、C2（反向/零长度窗口计数）与 C3（`stale_hours` 精确校验）回归测试。
+
+**下一步**
+- 按模型 B 签字建议，确认三条 PR 云端 CI 双绿后，所有者直接按顺序以 **Create a merge commit** 合并：**PR #34 → PR #35 → PR #36**（无需再走一轮完整复审）。
+- 合并完成后立刻另开一个小 PR（附新增工作流决策记录）添加 **U2 零成本基础源定时同步工作流**（财政部每日、Kenneth French 每周），避免 `2026-12-01` 起前向观测的首见时间白白延迟。
+- **PR #32 继续保持草稿**，待 12 月初币安 `2026-11` 月度归档入桶并复核一次 9 文件指纹后，解除草稿并 merge commit 合并开跑 `T-0007` 验收进 G3。
+
 ## 2026-11-29/30（PR #35，叠在 PR #34 上，含模型 B 第 8/9 轮复审修订）· Antigravity · 工具 A：U2 零成本基础源（美国财政部 + Kenneth French）只增同步与建表
 
 **进展**
