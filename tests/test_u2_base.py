@@ -35,7 +35,8 @@ def test_parse_treasury_csv_decimal_conversion_and_knowable_time() -> None:
     assert df.height == 6
     row = df.filter((pl.col("date") == date(2024, 1, 2)) & (pl.col("series") == "10 Yr"))
     assert row["value"].item() == pytest.approx(0.0395, abs=1e-12)
-    assert row["knowable_time"].item() == datetime(2024, 1, 2, 23, 0, 0, tzinfo=UTC)
+    # Next UTC midnight (00:00Z = 19:00 EST / 20:00 EDT): >= 1h buffer beyond 18:00 ET.
+    assert row["knowable_time"].item() == datetime(2024, 1, 3, 0, 0, 0, tzinfo=UTC)
 
 
 def test_parse_french_zip_extracts_primary_daily_table_and_drops_sentinels() -> None:
@@ -97,6 +98,7 @@ def test_sync_and_build_us_treasury_append_only_and_idempotent(tmp_path: Path) -
     b1 = u2_base.build_us_treasury(store)
     assert b1.parts == 6
     assert b1.rows == 6
+    assert not b1.failed
     # Verify sha256 checksum matches actual parquet bytes.
     pq_keys = [k for k in store.keys("datasets/us-treasury/") if k.endswith(".parquet")]
     assert len(pq_keys) == 6
@@ -142,12 +144,167 @@ def test_sync_and_build_kenneth_french_dedup_and_room_cap(tmp_path: Path) -> Non
     b1 = u2_base.build_kenneth_french(store)
     assert b1.parts == 10
     assert b1.rows == 5 * 2 + 5 * 4  # v1 has 2 tidy rows, v2 has 4 tidy rows
+    assert not b1.failed
 
     # Room cap stops writes cleanly without corrupting store.
     tiny = storage.LocalStore(tmp_path / "tiny")
     capped = u2_base.sync_kenneth_french(REPO, tiny, fetch=fake_fetch, now=t1, room=10)
     assert len(capped.written) == 0
     assert len(capped.capped) == 5
+
+
+def test_treasury_cross_year_final_file_and_forward_first_seen(tmp_path: Path) -> None:
+    """B1 + S1 regression: final `2026.csv` must supersede `2026_asof_*` and preserve first-seen."""
+    store = storage.LocalStore(tmp_path)
+    stage = {"mode": "dec15"}
+
+    def fake_fetch(_url: str) -> bytes:
+        if stage["mode"] == "dec15":
+            return b"Date,10 Yr\n01/02/2026,4.20\n12/14/2026,4.55\n"
+        return b"Date,10 Yr\n01/02/2026,4.20\n12/14/2026,4.55\n12/31/2026,4.65\n"
+
+    # Step 1: 2026-12-15 sync + build -> writes `2026_asof_20261215.csv` and `2026.r01.parquet`.
+    t_dec15 = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+    s1 = u2_base.sync_us_treasury(
+        REPO, store, fetch=fake_fetch, now=t_dec15, start_year=2026, end_year=2026
+    )
+    assert len(s1.written) == 3
+    assert all(k.endswith("2026_asof_20261215.csv") for k in s1.written)
+    b1 = u2_base.build_us_treasury(store)
+    assert b1.parts == 3
+
+    # Step 2: 2027-01-05 sync -> writes final `2026.csv` containing 12/31/2026.
+    stage["mode"] = "jan05"
+    t_jan05 = datetime(2027, 1, 5, 12, 0, tzinfo=UTC)
+    s2 = u2_base.sync_us_treasury(
+        REPO, store, fetch=fake_fetch, now=t_jan05, start_year=2026, end_year=2026
+    )
+    assert len(s2.written) == 3
+    assert all(k.endswith("/2026.csv") for k in s2.written)
+
+    # Step 3: build MUST materialize `2026.r02.parquet` from `2026.csv` (max date = 2026-12-31).
+    b2 = u2_base.build_us_treasury(store)
+    assert b2.parts == 3
+    assert not b2.failed
+    r02 = pl.read_parquet(
+        io.BytesIO(store.get("datasets/us-treasury/ust-par-yield-curve/v1/2026.r02.parquet"))
+    )
+    assert r02["date"].max() == date(2026, 12, 31)
+
+    # Verify S1 point-in-time knowable_time rules:
+    # - Historical pre-forward date (2026-01-02 < 2026-12-01): rule time 2026-01-03T00:00Z.
+    kt_hist = r02.filter(pl.col("date") == date(2026, 1, 2))["knowable_time"].item()
+    assert kt_hist == datetime(2026, 1, 3, 0, 0, 0, tzinfo=UTC)
+    # - Forward date first seen on 2026-12-15T12:00Z keeps its first-seen timestamp!
+    kt_dec14 = r02.filter(pl.col("date") == date(2026, 12, 14))["knowable_time"].item()
+    assert kt_dec14 == t_dec15
+    # - Forward date first seen only in final 2026.csv on 2027-01-05T12:00Z gets 2027-01-05T12:00Z.
+    kt_dec31 = r02.filter(pl.col("date") == date(2026, 12, 31))["knowable_time"].item()
+    assert kt_dec31 == t_jan05
+
+    # Early fetch before next UTC midnight still respects the 00:00Z floor.
+    early = datetime(2026, 12, 1, 21, 0, tzinfo=UTC)
+    df_early = u2_base.parse_treasury_csv(b"Date,10 Yr\n12/01/2026,4.50\n", fetched_at=early)
+    assert df_early["knowable_time"].item() == datetime(2026, 12, 2, 0, 0, 0, tzinfo=UTC)
+
+
+def test_html_poison_pill_blocked_before_put_treasury_and_french(tmp_path: Path) -> None:
+    """B2 regression: HTTP 200 HTML error page must never enter append-only storage."""
+    html_error = b"<!DOCTYPE html><html><body>Service temporarily unavailable</body></html>"
+    store = storage.LocalStore(tmp_path)
+
+    # Step 1 (Treasury): HTTP 200 HTML error page on completed past year 2025 -> 0 written!
+    t1 = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+    r_bad = u2_base.sync_us_treasury(
+        REPO, store, fetch=lambda _u: html_error, now=t1, start_year=2025, end_year=2025
+    )
+    assert r_bad.written == []
+    assert len(r_bad.failed) == 3
+    assert store.keys("raw/us-treasury/") == []
+
+    # Header-only empty CSV is also rejected before put.
+    r_empty = u2_base.sync_us_treasury(
+        REPO, store, fetch=lambda _u: b"Date,10 Yr\n", now=t1, start_year=2025, end_year=2025
+    )
+    assert r_empty.written == []
+    assert len(r_empty.failed) == 3
+
+    # Step 2 (Treasury): Next day upstream recovers -> writes cleanly (no permanent poison pill!).
+    t2 = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+    r_ok = u2_base.sync_us_treasury(
+        REPO,
+        store,
+        fetch=lambda _u: b"Date,10 Yr\n01/02/2025,4.55\n",
+        now=t2,
+        start_year=2025,
+        end_year=2025,
+    )
+    assert len(r_ok.written) == 3
+    assert r_ok.failed == []
+
+    # Step 3 (Treasury): Build succeeds cleanly.
+    b_ok = u2_base.build_us_treasury(store)
+    assert b_ok.parts == 3
+    assert b_ok.failed == []
+
+    # Same protection for Kenneth French: HTML page and empty-row ZIP both rejected before put.
+    f_bad = u2_base.sync_kenneth_french(REPO, store, fetch=lambda _u: html_error, now=t1)
+    assert f_bad.written == []
+    assert len(f_bad.failed) == 5
+    assert store.keys("raw/kenneth-french/") == []
+
+    empty_zip = _make_zip("factors.CSV", "Header\n,Mkt-RF\n20200102,-99.99\n")
+    f_empty = u2_base.sync_kenneth_french(REPO, store, fetch=lambda _u: empty_zip, now=t1)
+    assert f_empty.written == []
+    assert len(f_empty.failed) == 5
+
+    good_zip = _make_zip("factors.CSV", "Header\n,Mkt-RF\n20200102,0.50\n")
+    f_ok = u2_base.sync_kenneth_french(REPO, store, fetch=lambda _u: good_zip, now=t2)
+    assert len(f_ok.written) == 5
+    assert f_ok.failed == []
+
+
+def test_builders_isolate_corrupt_raw_objects_and_cli_exits_nonzero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """B2 builder isolation: one corrupt object fails cleanly without halting sibling builds."""
+    store = storage.LocalStore(tmp_path)
+    store.put("raw/us-treasury/ust-par-yield-curve/2024.csv", b"<!DOCTYPE html>oops")
+    store.put("raw/us-treasury/ust-par-yield-curve/2025.csv", b"Date,10 Yr\n01/02/2025,4.55\n")
+    store.put("raw/kenneth-french/ff-5-factors-daily/20261129_bad.zip", b"not-a-zip")
+    store.put(
+        "raw/kenneth-french/ff-5-factors-daily/20261130_ok.zip",
+        _make_zip("factors.CSV", "Header\n,Mkt-RF\n20200102,0.50\n"),
+    )
+
+    rc = cli.main(["data", "build-u2-base", "--local", str(tmp_path), "--source", "all"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "[us-treasury] 新建分块 1 个" in out
+    assert "[us-treasury] 失败 1 项" in out
+    assert "[kenneth-french] 新建分块 1 个" in out
+    assert "[kenneth-french] 失败 1 项" in out
+
+
+def test_duplicate_identical_deduped_but_conflicting_values_raise() -> None:
+    """C2 regression: identical duplicates deduplicate; conflicting values on same key raise."""
+    same_csv = b"Date,10 Yr\n01/02/2024,3.95\n01/02/2024,3.950\n"
+    df = u2_base.parse_treasury_csv(same_csv)
+    assert df.height == 1
+    assert df["value"].item() == pytest.approx(0.0395, abs=1e-12)
+
+    conflict_csv = b"Date,10 Yr\n01/02/2024,3.95\n01/02/2024,4.10\n"
+    with pytest.raises(ValueError, match="冲突值"):
+        u2_base.parse_treasury_csv(conflict_csv)
+
+    same_zip = _make_zip("factors.CSV", "Header\n,Mkt-RF\n19260701,0.10\n19260701,0.100\n")
+    fdf = u2_base.parse_french_zip(same_zip)
+    assert fdf.height == 1
+    assert fdf["value"].item() == pytest.approx(0.001, abs=1e-12)
+
+    conflict_zip = _make_zip("factors.CSV", "Header\n,Mkt-RF\n19260701,0.10\n19260701,0.25\n")
+    with pytest.raises(ValueError, match="冲突值"):
+        u2_base.parse_french_zip(conflict_zip)
 
 
 def test_cli_sync_u2_base_dry_run_and_build_empty(
