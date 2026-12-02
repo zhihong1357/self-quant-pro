@@ -237,11 +237,12 @@ def correlation_matrix(return_series: Sequence[Sequence[float]]) -> list[list[fl
         norms.append(norm)
 
     corr = [[1.0 if i == j else 0.0 for j in range(m)] for i in range(m)]
+    sumprod = math.sumprod
     for i in range(m):
         ci = centred[i]
         ni = norms[i]
         for j in range(i + 1, m):
-            dot = sum(a * b for a, b in zip(ci, centred[j], strict=True))
+            dot = sumprod(ci, centred[j])
             r = max(-1.0, min(1.0, dot / (ni * norms[j])))
             corr[i][j] = r
             corr[j][i] = r
@@ -275,6 +276,7 @@ def _mc_expected_max_z(
     pairs = max(100, draws // 2)
     rng = random.Random(seed)
     gauss = rng.gauss
+    sumprod = math.sumprod
     sample_means: list[float] = []
 
     for _ in range(pairs):
@@ -282,9 +284,7 @@ def _mc_expected_max_z(
         hi = -math.inf
         lo = math.inf
         for row in factor:
-            val = 0.0
-            for lj, gj in zip(row, g, strict=True):
-                val += lj * gj
+            val = sumprod(row, g)
             if val > hi:
                 hi = val
             if val < lo:
@@ -480,7 +480,7 @@ class GateThresholds:
 
     t_stat: float = 3.0
     deflated_sharpe: float = 0.95
-    drop_best_trades: int = 2
+    drop_best_periods: int = 2
     min_positive_quarters: int = 3
 
 
@@ -506,7 +506,7 @@ def evaluate_return_series(
     *,
     periods_per_year: float,
     trials: int,
-    drop_best_trades: int = 2,
+    drop_best_periods: int = 2,
 ) -> SeriesEvaluation:
     """Compute exact fat-tail t, Bartlett HAC t, raw & HAC-adjusted DSR, and robustness flags.
 
@@ -564,7 +564,7 @@ def evaluate_return_series(
     bar_hac = bar_iid * inflation
     dsr_hac = _Z.cdf((sr - bar_hac) / se_hac)
 
-    k_drop = min(max(0, drop_best_trades), n - 1)
+    k_drop = min(max(0, drop_best_periods), n - 1)
     if k_drop == 0:
         drop_pos = sum(vals) > 0.0
     else:
@@ -621,7 +621,7 @@ def calibrate_null_thresholds(
     pairwise_corr: float = 0.0,
     regimes: Sequence[str] = NOISE_REGIMES,
     thresholds: GateThresholds = GateThresholds(),
-    neff_draws: int = 800,
+    neff_draws: int = 4000,
     seed: int = 42,
 ) -> tuple[RegimeCalibrationResult, ...]:
     """Measure empirical FPR (trials_per_rep=1) or FWER (trials_per_rep>1) on pure noise.
@@ -686,7 +686,7 @@ def calibrate_null_thresholds(
                     series,
                     periods_per_year=periods_per_year,
                     trials=n_eff,
-                    drop_best_trades=thresholds.drop_best_trades,
+                    drop_best_periods=thresholds.drop_best_periods,
                 )
                 if best_eval is None or ev.sharpe_annual > best_eval.sharpe_annual:
                     best_eval = ev

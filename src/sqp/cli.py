@@ -14,7 +14,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqp import inherit, ledger, stats, storage
+from sqp import config, inherit, ledger, stats, storage
 from sqp.checks import run_all
 from sqp.data import binance_api, build, gen1, inventory, profile, u2_base, vision
 from sqp.data.pit import PointInTime
@@ -420,11 +420,22 @@ def _data_inventory(args: argparse.Namespace) -> int:
     return 0
 
 
+def _default_neff_draws() -> int:
+    proto_path = Path(config.PROTOCOL_PATH)
+    if proto_path.is_file():
+        proto = config.load_protocol(proto_path.read_text(encoding="utf-8"))
+        eff = proto.get("effective_trials")
+        if isinstance(eff, dict) and isinstance(eff.get("mc_draws"), int):
+            return int(eff["mc_draws"])
+    return 4000
+
+
 def _calibrate(args: argparse.Namespace) -> int:
+    neff_draws = args.neff_draws if args.neff_draws is not None else _default_neff_draws()
     thresholds = calibration.GateThresholds(
         t_stat=args.t,
         deflated_sharpe=args.dsr,
-        drop_best_trades=args.drop_best,
+        drop_best_periods=args.drop_best,
         min_positive_quarters=args.min_quarters,
     )
     results = calibration.calibrate_null_thresholds(
@@ -434,12 +445,13 @@ def _calibrate(args: argparse.Namespace) -> int:
         trials_per_rep=args.trials,
         pairwise_corr=args.corr,
         thresholds=thresholds,
+        neff_draws=neff_draws,
         seed=args.seed,
     )
     print(
         f"纯噪声误报率校准（样本 {args.days} 期 / 年化 {args.days_per_year:g}，"
         f"每轮 {args.trials} 次试验、相关系数 {args.corr:.2f}，"
-        f"重复 {args.replications} 轮，种子 {args.seed}）"
+        f"重复 {args.replications} 轮，N_eff MC 抽样 {neff_draws}，种子 {args.seed}）"
     )
     print(
         f"门槛：t ≥ {args.t:g}，DSR ≥ {args.dsr:g}，"
@@ -505,6 +517,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dsr", type=float, default=0.95, help="折损夏普（DSR）门槛")
     p.add_argument("--drop-best", type=int, default=2, help="去掉最好的期数后收益仍须为正")
     p.add_argument("--min-quarters", type=int, default=3, help="4 等分期内正收益期数下限")
+    p.add_argument(
+        "--neff-draws",
+        type=int,
+        default=None,
+        help="有效独立试验数蒙特卡洛抽样次数（默认读取 config/protocol.toml 的 mc_draws）",
+    )
     p.add_argument("--seed", type=int, default=42, help="固定随机种子")
     p.add_argument(
         "--engine-panel",

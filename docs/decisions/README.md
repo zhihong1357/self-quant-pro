@@ -40,3 +40,4 @@
 | [0034](0034-u2-etf-first-principles-design.md) | U2（美国上市跨资产 ETF）第一性原理设计：双轨非平稳架构、五项前置方案、数据源条款避坑与存储余量核查 |
 | [0035](0035-u2-base-sync-and-inventory-workflows.md) | 新增 U2 零成本基础源定时同步（财政部每日/Kenneth French 每周）与手动只读存储桶覆盖度盘点工作流 |
 | [0036](0036-g2-accepted.md) | G2 验收，STAGE 进入 G3：`T-0007` 严格沙箱盲复现判定“一致”，迁移验收 A 全部完成 |
+| [0037](0037-g3-protocol-freeze-and-calibration.md) | G3 规程阈值定稿与 C6 十项确定性门禁参数冻结（基于 5,000 轮纯噪声校准，更新 `config/protocol.toml`） |

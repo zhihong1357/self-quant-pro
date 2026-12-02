@@ -12,7 +12,7 @@ import random
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 VALID_ROLES = frozenset({"return_driver", "crisis_hedge"})
 _VALID_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -389,7 +389,7 @@ def calibrate_cusum_thresholds(
     slack_fraction: float = 0.5,
     ar1_phi: float = 0.0,
     residual_series: Sequence[float] | None = None,
-    avg_block_length: float = 10.0,
+    avg_block_length: float = 30.0,
     replications: int = 1000,
     seed: int = 42,
 ) -> CusumCalibration:
@@ -398,7 +398,7 @@ def calibrate_cusum_thresholds(
     Supports three noise models so autocorrelation (e.g. trend/carry strategies) does not
     cause 3x excess false retirements:
     1. `residual_series` provided: Politis-Romano stationary block bootstrap of empirical
-       standardized residuals (re-centered to zero mean and unit variance);
+       standardized residuals (re-centered to zero mean and unit variance, default avg block 30);
     2. `ar1_phi > 0`: stationary Gaussian AR(1) noise with autocorrelation `ar1_phi`;
     3. Default (`ar1_phi == 0`, no residuals): iid standard normal noise.
     """
@@ -531,6 +531,136 @@ def calibrate_cusum_thresholds(
         ar1_phi=ar1_phi,
         seed=seed,
     )
+
+
+def _bartlett_long_run_ratio(values: Sequence[float], lags: int) -> float:
+    """Newey-West Bartlett long-run variance ratio (exact match to `engine.long_run_ratio`)."""
+    n = len(values)
+    mean = sum(values) / n
+    centred = [v - mean for v in values]
+    plain = sum(c * c for c in centred) / n
+    if plain == 0.0:
+        return 1.0
+    max_lag = max(0, min(lags, n - 1))
+    total = plain
+    for k in range(1, max_lag + 1):
+        cov = sum(centred[i] * centred[i - k] for i in range(k, n)) / n
+        total += 2.0 * (1.0 - k / (max_lag + 1)) * cov
+    return max(1.0, total / plain)
+
+
+def calibrate_cusum_conservative(
+    *,
+    residual_series: Sequence[float],
+    baseline_sharpe_annual: float,
+    periods_per_year: float,
+    horizon_years: float = 5.0,
+    target_false_retire_rate: float = 0.05,
+    warn_ratio: float = 0.70,
+    haircut: float = 0.5,
+    slack_fraction: float = 0.5,
+    avg_block_length: float = 30.0,
+    lrr_lags: int = 250,
+    max_autocorr: float = 0.90,
+    replications: int = 1000,
+    seed: int = 42,
+) -> CusumCalibration:
+    """Protocol-frozen 3-branch conservative CUSUM calibration (decision 0037 / Model B S6).
+
+    Takes the strictest `retire_h` across three null models so neither short-range AR(1),
+    higher-order short-range clustering (AR(2)), nor slow-moving multi-year droughts
+    cause excess false retirements:
+    1. Politis-Romano stationary block bootstrap (`avg_block_length = 30.0`);
+    2. Gaussian AR(1) fitted to sample lag-1 autocorrelation `phi_lag1` (negative clamped to 0);
+    3. Gaussian AR(1) fitted to the equivalent autocorrelation inverted from the `lrr_lags`
+       (default 250) Bartlett long-run variance ratio: `phi_lrr = (LRR - 1) / (LRR + 1)`.
+
+    Fails closed if `len(residual_series) < max(20, ceil(10 * avg_block_length))` or if
+    either `phi_lag1` or `phi_lrr` exceeds `max_autocorr` (default 0.90, indicating corrupt
+    or non-stationary input data rather than silently clamping).
+    """
+    if not math.isfinite(avg_block_length) or avg_block_length < 1.0:
+        raise ValueError("avg_block_length 必须不少于 1")
+    if lrr_lags < 1:
+        raise ValueError("lrr_lags 必须为正整数")
+    if not math.isfinite(max_autocorr) or not (0.0 < max_autocorr < 0.95):
+        raise ValueError("max_autocorr 必须在 (0, 0.95) 之间")
+
+    min_periods = max(20, math.ceil(10.0 * avg_block_length))
+    if len(residual_series) < min_periods:
+        raise ValueError(
+            f"residual_series 至少需要 {min_periods} 期标准化残差（不少于 10 倍平均块长）"
+        )
+    vals = [float(v) for v in residual_series]
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError("residual_series 包含非有限数值")
+    mean_r = sum(vals) / len(vals)
+    centered = [v - mean_r for v in vals]
+    denom = sum(c * c for c in centered)
+    if denom / (len(vals) - 1) <= 1e-18:
+        raise ValueError("residual_series 方差过小，无法估计自相关")
+
+    num = sum(centered[i] * centered[i - 1] for i in range(1, len(centered)))
+    raw_phi = num / denom
+    if raw_phi > max_autocorr:
+        raise ValueError(
+            f"residual_series 滞后一阶自相关过高（{raw_phi:.3f} > {max_autocorr:g}），"
+            "疑似数据异常或非平稳，拒绝静默截断"
+        )
+    phi_lag1 = max(0.0, raw_phi)
+
+    eff_lags = min(lrr_lags, len(vals) - 1)
+    lrr = _bartlett_long_run_ratio(vals, eff_lags)
+    phi_lrr = (lrr - 1.0) / (lrr + 1.0)
+    if phi_lrr > max_autocorr:
+        raise ValueError(
+            f"residual_series {eff_lags} 期长期方差比等效自相关过高"
+            f"（LRR={lrr:.2f}, phi_lrr={phi_lrr:.3f} > {max_autocorr:g}），"
+            "疑似数据异常或非平稳，拒绝静默截断"
+        )
+
+    cal_boot = calibrate_cusum_thresholds(
+        baseline_sharpe_annual=baseline_sharpe_annual,
+        periods_per_year=periods_per_year,
+        horizon_years=horizon_years,
+        target_false_retire_rate=target_false_retire_rate,
+        warn_ratio=warn_ratio,
+        haircut=haircut,
+        slack_fraction=slack_fraction,
+        residual_series=vals,
+        avg_block_length=avg_block_length,
+        replications=replications,
+        seed=seed,
+    )
+    cal_ar1 = calibrate_cusum_thresholds(
+        baseline_sharpe_annual=baseline_sharpe_annual,
+        periods_per_year=periods_per_year,
+        horizon_years=horizon_years,
+        target_false_retire_rate=target_false_retire_rate,
+        warn_ratio=warn_ratio,
+        haircut=haircut,
+        slack_fraction=slack_fraction,
+        ar1_phi=phi_lag1,
+        replications=replications,
+        seed=seed + 1,
+    )
+    cal_lrr_raw = calibrate_cusum_thresholds(
+        baseline_sharpe_annual=baseline_sharpe_annual,
+        periods_per_year=periods_per_year,
+        horizon_years=horizon_years,
+        target_false_retire_rate=target_false_retire_rate,
+        warn_ratio=warn_ratio,
+        haircut=haircut,
+        slack_fraction=slack_fraction,
+        ar1_phi=phi_lrr,
+        replications=replications,
+        seed=seed + 2,
+    )
+    cal_lrr = replace(
+        cal_lrr_raw,
+        noise_model=f"bartlett_lrr_ar1(lags={eff_lags},lrr={lrr:.2f},phi={phi_lrr:.3f})",
+    )
+    return max((cal_boot, cal_ar1, cal_lrr), key=lambda c: c.retire_h)
 
 
 # --- 3. Modern decay floor (C6 #1) ---
