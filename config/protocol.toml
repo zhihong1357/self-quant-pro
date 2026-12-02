@@ -1,19 +1,107 @@
-# 科研规程的默认阈值（docs/protocol.md 第 5 节）。
-# 假说注册时只能设得比这里更严，`sqp check` 会检查。
-# 本文件受冻结保护：修改必须在同一个 PR 新增决策记录，正文写明 config/protocol.toml。
-# 这些是暂行值，G3 的元研究在纯噪声上量出实际误报率之后定稿。
+# 科研规程的正式定稿阈值与 C6 确定性门禁参数（G3 元研究校准定稿，决策 0037）。
+# 假说注册时阈值只能设得比这里更严，`sqp check` 会强制检查。
+# 本文件受冻结保护：任何后续修改必须在同一个 PR 新增决策记录，正文写明 config/protocol.toml。
+# 校准证据见 docs/g3-calibration.md（5,000 轮纯合成噪声 × 4 种体制 + 高相关压力 + 5,000 路径止损标定）。
 
 [thresholds]
-t_stat = 3.0                 # t 统计量下限
-t_stat_with_mechanism = 2.5  # 有明确机制、注册时写明理由，可以降到这个值
-deflated_sharpe = 0.95       # 折损夏普（概率形式）下限
-pbo = 0.10                   # 回测过拟合概率上限（只适用于从多组参数里选优）
-cost_multiplier = 2.0        # 成本乘以这个倍数后，收益仍须为正
-drop_best_trades = 2         # 去掉最好的这么多笔之后，收益仍须为正
-param_perturbation = 0.20    # 参数上下扰动这个幅度，结论的符号不变
+statistic_basis = "bartlett_hac"      # 强制使用肥尾 + Bartlett HAC 口径（禁止未修正 raw_t / dsr_raw 作准入门槛）
+t_stat = 3.0                          # 默认 t_hac 下限（5,000 轮最坏 FWER：U1 1.64%、U2 0.74%、高相关 0.80%）
+t_stat_with_mechanism = 2.5           # 有明确机制且注册写明理由时可降至此值，须同时满足 deflated_sharpe >= 0.95
+deflated_sharpe = 0.95                # 折损夏普 dsr_hac（概率形式）下限；配 t=2.5 最坏 FWER 2.82%（高自由度族建议 0.97）
+deflated_sharpe_recommended_with_mechanism = 0.97
+pbo = 0.10                            # 回测过拟合概率上限（只适用于从多组参数里选优）
+cost_multiplier = 2.0                 # 成本乘以该倍数后，净收益仍须为正
+drop_best_trades = 2                  # 去掉最好的这么多笔之后，收益仍须为正
+param_perturbation = 0.20             # 参数上下扰动该幅度，结论符号不变
+min_positive_quarters = 3             # 4 个等长子时期中至少 3 个为正（防单波行情暴利，不提至 4/4 免误杀）
+nominal_fwer_cap = 0.05               # G3 名义族误报率上限（全部体制实测均严格低于此值）
+
+[effective_trials]
+method = "mc_max_equivalent_bldp"     # 蒙特卡洛最大值等价独立试验数（sqp.research.calibration.effective_trials_from_corr）
+mc_draws = 4000                       # 确定性对偶抽样次数
+confidence_z = 2.0                    # 保守上界 E_hat + 2*se，不设 N <= M 封顶以覆盖 Slepian 负相关小族
+diagnostics_only = ["participation_ratio", "spectral_entropy", "li_ji"]
 
 [power]
-target = 0.80                # 注册前功效检验的目标把握
+target = 0.80                         # 注册前功效检验的目标把握
 
 [segments]
 names = ["exploration", "confirmation", "vault", "forward"]
+
+# --- C6 清单十项确定性门禁参数（决策 0034 移交，G3 决策 0037 正式冻结）---
+
+[decay_floor]
+# C6 #1：替代低功效差异检验的近现代衰减硬下限（与长轨道同口径：净值、年化、HAC）
+min_floor = 0.20                      # modern_net_sharpe >= max(0.20, 0.50 * long_sharpe)
+long_ratio = 0.50
+
+[role_governance]
+# C6 #2 & #3：反角色洗白与对冲边际贡献四要素冻结（缺失冻结规格默认失败即停）
+valid_roles = ["return_driver", "crisis_hedge"]
+allow_role_switch = false
+require_frozen_hedge_spec = true
+id_regex = "^[a-z0-9][a-z0-9._-]{0,63}$"
+bind_family_to_registry = true        # 模型 B 第 9 轮 C4：新族名须登记在 registry/hypotheses/ 假说卡中
+
+[ewma]
+# C6 #4：取消区间，按变量类型各冻结唯一半衰期常数（绝不混用 span）
+convention = "half_life"
+volatility_half_life_days = 20.0      # 快速波动率目标与 CUSUM 滞后一期标准化
+correlation_half_life_days = 40.0     # 股债相关性反转快速监测
+spread_half_life_days = 20.0          # 资金费率/基差/价差状态跟踪
+min_periods_volatility = 20
+min_periods_correlation = 20
+
+[parsimony]
+# C6 #5：极简自由参数硬上限与规范网格（禁止按资产分别挑参）
+max_free_params = 2
+per_asset_tuning_allowed = false
+canonical_trend_lookbacks_months = [1, 3, 12]
+canonical_rebalance_cadences = ["daily", "weekly", "monthly"]
+
+[kill_switch]
+# C6 #6：单侧向下 Page CUSUM + 三层防御（组合硬回撤熔断 + 单策略 CUSUM + 年度机制复核）
+statistic = "one_sided_downward_cusum"
+input_basis = "lagged_unscaled_shadow_returns"
+haircut = 0.50                        # 正常状态均值取回测净夏普的 50%
+slack_fraction = 0.50                 # SPRT 精确参考偏移 k = 0.5 * mu_0
+warn_ratio = 0.70                     # 警戒线 warn_h = 0.70 * retire_h
+warn_risk_scale = 0.50                # 警戒期仓位降半（监控输入仍用未降仓影子收益）
+target_false_retire_rate = 0.05       # 评估期内健康策略误退役率上限 5%
+horizon_years_u1 = 3.0                # U1（365 天/年）标定期限
+horizon_years_u2 = 5.0                # U2（252 天/年）标定期限
+threshold_selection = "max_of_ar1_and_block_bootstrap"  # 模型 B 第 9 轮 C1：AR(1) 与平稳块自助法取严
+stationary_bootstrap_block_length = 30.0
+revival_requires_reregistration = true
+portfolio_hard_drawdown_cap_sigma = 3.5  # 第一层账户保命底线（按组合目标年化波动折算）
+annual_mechanism_review_required = true  # 第三层年度经济学机制复核
+
+[breadth]
+# C6 #7：跨资产广度“方向一致”机械定义
+min_slots = 4
+min_periods_per_slot = 504            # 单槽位至少 2 个 NYSE 交易年（兼容 ~2007-02 商品 ETF 起始日）
+min_positive_fraction = 0.60
+statistic_name = "net_sharpe_hac"
+
+[provisional_benchmark]
+# C6 #8：G3 期间临时参照组合（供检验对冲边际贡献；G4 统一模型建成后以新决策替换）
+id = "u2_provisional_60_40_eq_ust"
+description = "G3 临时参照组合：60% 美股宽基 + 40% 中期美国国债，按月再平衡、扣标准成本"
+rebalance = "monthly"
+
+[provisional_benchmark.weights]
+us_equity = 0.60
+us_intermediate_treasury = 0.40
+
+[rebalance]
+# C6 #9：将“3%–5% 不交易区间”冻结为唯一绝对组合净值百分点常数
+no_trade_band_abs = 0.04              # 4.0 个百分点（按组合总净值绝对权重）
+full_exit_bypasses_band = true        # 趋势清仓或死亡开关触发时直接清零，不受区间阻拦
+turnover_basis = "sum_abs_delta_w"    # 与 engine.portfolio_returns 的 turnover 口径 1:1 对齐
+
+[regimes]
+# C6 #10：7 体制矩阵计数规则（2000–2002 缺债/金/商品 ETF 时只汇报、不计入真实 ETF 胜率门槛）
+min_periods_per_regime = 252          # 至少 1 个 NYSE 交易年
+min_slot_coverage = 0.75              # 至少 75%（9/12）槽位有效
+min_eligible_regimes = 3
+min_winning_fraction = 0.60

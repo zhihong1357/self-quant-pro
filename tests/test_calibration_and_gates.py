@@ -5,12 +5,13 @@ from __future__ import annotations
 import math
 import random
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from statistics import NormalDist
 
 import polars as pl
 import pytest
 
-from sqp import cli, stats
+from sqp import cli, config, stats
 from sqp.research import calibration, engine, gates
 
 _N = NormalDist()
@@ -588,3 +589,215 @@ def test_cli_calibrate_smoke(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert "纯噪声误报率校准" in out
     assert "fat_tail_ar1" in out
+
+
+def test_cusum_conservative_calibration_c1() -> None:
+    rng = random.Random(2026)
+    res = calibration.generate_null_returns(300, regime="ar1_pos", rng=rng)
+
+    mean_r = sum(res) / len(res)
+    centered = [v - mean_r for v in res]
+    denom = sum(c * c for c in centered)
+    num = sum(centered[i] * centered[i - 1] for i in range(1, len(centered)))
+    phi_hat = max(0.0, min(0.90, num / denom))
+
+    cal_boot = gates.calibrate_cusum_thresholds(
+        baseline_sharpe_annual=1.0,
+        periods_per_year=252.0,
+        horizon_years=3.0,
+        residual_series=res,
+        replications=80,
+        seed=99,
+    )
+    assert cal_boot.noise_model == "stationary_bootstrap(avg_block=30)"
+
+    cal_ar1 = gates.calibrate_cusum_thresholds(
+        baseline_sharpe_annual=1.0,
+        periods_per_year=252.0,
+        horizon_years=3.0,
+        ar1_phi=phi_hat,
+        replications=80,
+        seed=100,
+    )
+    cal_cons = gates.calibrate_cusum_conservative(
+        residual_series=res,
+        baseline_sharpe_annual=1.0,
+        periods_per_year=252.0,
+        horizon_years=3.0,
+        replications=80,
+        seed=99,
+    )
+    assert cal_cons.retire_h == max(cal_boot.retire_h, cal_ar1.retire_h)
+    assert 0.0 < cal_cons.warn_h < cal_cons.retire_h
+
+    # Negative lag-1 autocorrelation is safely clamped to phi_hat = 0.0 (iid Gaussian floor).
+    neg_res = [(-1.0) ** i + rng.gauss(0.0, 0.2) for i in range(60)]
+    cal_neg = gates.calibrate_cusum_conservative(
+        residual_series=neg_res,
+        baseline_sharpe_annual=1.0,
+        periods_per_year=252.0,
+        horizon_years=1.0,
+        replications=60,
+        seed=7,
+    )
+    assert cal_neg.ar1_phi == 0.0
+    assert 0.0 < cal_neg.warn_h < cal_neg.retire_h
+
+    with pytest.raises(ValueError, match="至少需要 20 期"):
+        gates.calibrate_cusum_conservative(
+            residual_series=[0.1] * 19,
+            baseline_sharpe_annual=1.0,
+            periods_per_year=252.0,
+            replications=50,
+        )
+    with pytest.raises(ValueError, match="非有限数值"):
+        gates.calibrate_cusum_conservative(
+            residual_series=[0.1] * 19 + [float("nan")],
+            baseline_sharpe_annual=1.0,
+            periods_per_year=252.0,
+            replications=50,
+        )
+    with pytest.raises(ValueError, match="方差过小"):
+        gates.calibrate_cusum_conservative(
+            residual_series=[0.05] * 30,
+            baseline_sharpe_annual=1.0,
+            periods_per_year=252.0,
+            replications=50,
+        )
+
+
+def test_protocol_toml_g3_freeze_complete_and_wired() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    proto = config.load_protocol((repo_root / config.PROTOCOL_PATH).read_text(encoding="utf-8"))
+
+    # Core G3 calibrated thresholds & effective trials method.
+    th = proto["thresholds"]
+    assert th["statistic_basis"] == "bartlett_hac"
+    assert th["t_stat"] == pytest.approx(3.0)
+    assert th["t_stat_with_mechanism"] == pytest.approx(2.5)
+    assert th["deflated_sharpe"] == pytest.approx(0.95)
+    assert th["deflated_sharpe_recommended_with_mechanism"] == pytest.approx(0.97)
+    assert th["min_positive_quarters"] == 3
+    assert th["nominal_fwer_cap"] == pytest.approx(0.05)
+
+    eff = proto["effective_trials"]
+    assert eff["method"] == "mc_max_equivalent_bldp"
+    assert eff["mc_draws"] >= 4000
+    assert eff["confidence_z"] == pytest.approx(2.0)
+    assert set(eff["diagnostics_only"]) >= {"participation_ratio", "spectral_entropy", "li_ji"}
+
+    # All 10 C6 deterministic gate sections must be frozen and valid.
+    for section in (
+        "decay_floor",
+        "role_governance",
+        "ewma",
+        "parsimony",
+        "kill_switch",
+        "breadth",
+        "provisional_benchmark",
+        "rebalance",
+        "regimes",
+    ):
+        assert section in proto, f"missing frozen C6 section: {section}"
+
+    # Wire thresholds directly into calibration.GateThresholds.
+    gate_th = calibration.GateThresholds(
+        t_stat=th["t_stat"],
+        deflated_sharpe=th["deflated_sharpe"],
+        drop_best_trades=th["drop_best_trades"],
+        min_positive_quarters=th["min_positive_quarters"],
+    )
+    assert gate_th.t_stat == 3.0 and gate_th.min_positive_quarters == 3
+
+    # Wire C6 #1 decay_floor.
+    df = proto["decay_floor"]
+    assert gates.check_modern_decay_floor(
+        long_sharpe=0.80,
+        modern_net_sharpe=0.45,
+        min_floor=df["min_floor"],
+        retention_ratio=df["long_ratio"],
+    ).passed
+
+    # Wire C6 #2 & #3 role_governance.
+    rg = proto["role_governance"]
+    assert set(rg["valid_roles"]) == set(gates.VALID_ROLES)
+    assert rg["allow_role_switch"] is False
+    assert rg["require_frozen_hedge_spec"] is True
+    assert rg["bind_family_to_registry"] is True
+
+    # Wire C6 #4 ewma (strictly half_life, never span).
+    ew = proto["ewma"]
+    assert ew["convention"] == "half_life"
+    assert 0.0 < gates.ewma_alpha(half_life=ew["volatility_half_life_days"]) < 1.0
+    assert 0.0 < gates.ewma_alpha(half_life=ew["correlation_half_life_days"]) < 1.0
+    assert 0.0 < gates.ewma_alpha(half_life=ew["spread_half_life_days"]) < 1.0
+
+    # Wire C6 #5 parsimony.
+    ps = proto["parsimony"]
+    assert ps["max_free_params"] == 2
+    assert ps["per_asset_tuning_allowed"] is False
+    assert ps["canonical_trend_lookbacks_months"] == [1, 3, 12]
+
+    # Wire C6 #6 kill_switch into calibrate_cusum_conservative.
+    ks = proto["kill_switch"]
+    assert ks["threshold_selection"] == "max_of_ar1_and_block_bootstrap"
+    assert ks["stationary_bootstrap_block_length"] == pytest.approx(30.0)
+    assert ks["portfolio_hard_drawdown_cap_sigma"] == pytest.approx(3.5)
+    assert ks["revival_requires_reregistration"] is True
+    rng = random.Random(17)
+    synth_res = calibration.generate_null_returns(100, regime="ar1_pos", rng=rng)
+    cal = gates.calibrate_cusum_conservative(
+        residual_series=synth_res,
+        baseline_sharpe_annual=1.0,
+        periods_per_year=252.0,
+        horizon_years=ks["horizon_years_u2"],
+        target_false_retire_rate=ks["target_false_retire_rate"],
+        warn_ratio=ks["warn_ratio"],
+        haircut=ks["haircut"],
+        slack_fraction=ks["slack_fraction"],
+        avg_block_length=ks["stationary_bootstrap_block_length"],
+        replications=60,
+        seed=17,
+    )
+    assert 0.0 < cal.warn_h < cal.retire_h
+
+    # Wire C6 #7 breadth.
+    br = proto["breadth"]
+    slots = [gates.SlotObservation(f"s{i}", 0.4, br["min_periods_per_slot"]) for i in range(4)]
+    assert gates.check_cross_asset_breadth(
+        slots,
+        min_slots=br["min_slots"],
+        min_periods_per_slot=br["min_periods_per_slot"],
+        min_positive_fraction=br["min_positive_fraction"],
+    ).passed
+
+    # Wire C6 #8 provisional_benchmark.
+    bm = proto["provisional_benchmark"]
+    weights = bm["weights"]
+    assert all(w > 0.0 for w in weights.values())
+    assert sum(weights.values()) == pytest.approx(1.0, abs=1e-12)
+
+    # Wire C6 #9 rebalance.
+    rb = proto["rebalance"]
+    assert rb["no_trade_band_abs"] == pytest.approx(0.04)
+    reb = gates.apply_no_trade_band(
+        {"A": 0.50, "B": 0.50},
+        {"A": 0.52, "B": 0.48},
+        band_abs=rb["no_trade_band_abs"],
+        full_exit_bypasses_band=rb["full_exit_bypasses_band"],
+    )
+    assert reb.traded_names == ()
+
+    # Wire C6 #10 regimes.
+    reg = proto["regimes"]
+    reg_obs = [
+        gates.RegimeObservation(f"r{i}", 0.3, reg["min_periods_per_regime"], 10, 12)
+        for i in range(reg["min_eligible_regimes"])
+    ]
+    assert gates.check_regime_coverage(
+        reg_obs,
+        min_periods_per_regime=reg["min_periods_per_regime"],
+        min_slot_coverage=reg["min_slot_coverage"],
+        min_winning_fraction=reg["min_winning_fraction"],
+        min_eligible_regimes=reg["min_eligible_regimes"],
+    ).passed

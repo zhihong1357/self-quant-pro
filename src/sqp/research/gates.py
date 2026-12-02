@@ -389,7 +389,7 @@ def calibrate_cusum_thresholds(
     slack_fraction: float = 0.5,
     ar1_phi: float = 0.0,
     residual_series: Sequence[float] | None = None,
-    avg_block_length: float = 10.0,
+    avg_block_length: float = 30.0,
     replications: int = 1000,
     seed: int = 42,
 ) -> CusumCalibration:
@@ -398,7 +398,7 @@ def calibrate_cusum_thresholds(
     Supports three noise models so autocorrelation (e.g. trend/carry strategies) does not
     cause 3x excess false retirements:
     1. `residual_series` provided: Politis-Romano stationary block bootstrap of empirical
-       standardized residuals (re-centered to zero mean and unit variance);
+       standardized residuals (re-centered to zero mean and unit variance, default avg block 30);
     2. `ar1_phi > 0`: stationary Gaussian AR(1) noise with autocorrelation `ar1_phi`;
     3. Default (`ar1_phi == 0`, no residuals): iid standard normal noise.
     """
@@ -531,6 +531,67 @@ def calibrate_cusum_thresholds(
         ar1_phi=ar1_phi,
         seed=seed,
     )
+
+
+def calibrate_cusum_conservative(
+    *,
+    residual_series: Sequence[float],
+    baseline_sharpe_annual: float,
+    periods_per_year: float,
+    horizon_years: float = 5.0,
+    target_false_retire_rate: float = 0.05,
+    warn_ratio: float = 0.70,
+    haircut: float = 0.5,
+    slack_fraction: float = 0.5,
+    avg_block_length: float = 30.0,
+    replications: int = 1000,
+    seed: int = 42,
+) -> CusumCalibration:
+    """Protocol-frozen conservative CUSUM calibration: `max(AR(1), stationary_bootstrap)`.
+
+    Addresses finite-sample stationary-bootstrap underestimation under strong autocorrelation
+    (decision 0037 / Model B Round-9 C1) by estimating sample lag-1 autocorrelation `phi_hat`
+    clamped to `[0, 0.90]` and returning whichever calibration produces the larger `retire_h`.
+    """
+    if len(residual_series) < 20:
+        raise ValueError("residual_series 至少需要 20 期标准化残差")
+    vals = [float(v) for v in residual_series]
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError("residual_series 包含非有限数值")
+    mean_r = sum(vals) / len(vals)
+    centered = [v - mean_r for v in vals]
+    denom = sum(c * c for c in centered)
+    if denom / (len(vals) - 1) <= 1e-18:
+        raise ValueError("residual_series 方差过小，无法估计自相关")
+    num = sum(centered[i] * centered[i - 1] for i in range(1, len(centered)))
+    phi_hat = max(0.0, min(0.90, num / denom))
+
+    cal_boot = calibrate_cusum_thresholds(
+        baseline_sharpe_annual=baseline_sharpe_annual,
+        periods_per_year=periods_per_year,
+        horizon_years=horizon_years,
+        target_false_retire_rate=target_false_retire_rate,
+        warn_ratio=warn_ratio,
+        haircut=haircut,
+        slack_fraction=slack_fraction,
+        residual_series=vals,
+        avg_block_length=avg_block_length,
+        replications=replications,
+        seed=seed,
+    )
+    cal_ar1 = calibrate_cusum_thresholds(
+        baseline_sharpe_annual=baseline_sharpe_annual,
+        periods_per_year=periods_per_year,
+        horizon_years=horizon_years,
+        target_false_retire_rate=target_false_retire_rate,
+        warn_ratio=warn_ratio,
+        haircut=haircut,
+        slack_fraction=slack_fraction,
+        ar1_phi=phi_hat,
+        replications=replications,
+        seed=seed + 1,
+    )
+    return cal_ar1 if cal_ar1.retire_h >= cal_boot.retire_h else cal_boot
 
 
 # --- 3. Modern decay floor (C6 #1) ---

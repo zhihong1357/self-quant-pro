@@ -2,6 +2,24 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-02（PR #39，决策 0037）· Antigravity · G3 规程阈值定稿、5,000 轮纯噪声校准留痕与 C6 十项确定性门禁冻结
+
+**进展**
+- **PR #38（决策 0036）已由所有者合并进 `main`（`e8b246a`）**，`STAGE` 正式进入 **G3（元研究校准）**。
+- 提交 **PR #39（`antigravity/g3-protocol-freeze-and-calibration`）** 完成 G3 全部技术交付（严格遵守“提出者不审自己”规则，**暂不改 `STAGE`**，待模型 B 独立复核签字并合并本 PR 后再开决策 0038 推进 `G3 → G4`）：
+  1. **[决策 0037](decisions/0037-g3-protocol-freeze-and-calibration.md)** 与 `docs/decisions/README.md`：按冻结规则明确列名 `config/protocol.toml`，正式定稿并冻结 G3 规程阈值与 C6 十项确定性门禁参数。
+  2. **`config/protocol.toml` 正式定稿与冻结**：
+     - `[thresholds]`：强制 Bartlett HAC 口径（`statistic_basis = "bartlett_hac"`），默认 `t_stat = 3.0`、`t_stat_with_mechanism = 2.5`、`deflated_sharpe = 0.95`（机制降档高自由度族推荐 `0.97`）、`min_positive_quarters = 3`、`nominal_fwer_cap = 0.05`（5,000 轮实测默认最坏 FWER 仅 1.64%，机制降档最坏 2.82%，全部严格低于 5% 名义红线）；
+     - `[effective_trials]`：冻结无上限封顶的蒙特卡洛最大值等价独立试验数（`mc_max_equivalent_bldp`，`mc_draws = 4000`，`E_hat + 2*se`）；
+     - 完整冻结 C6 清单全部十项参数：`[decay_floor]`、`[role_governance]`、`[ewma]`（统一半衰期：波动率 20d / 相关性 40d / 价差 20d）、`[parsimony]`（自由参数 ≤ 2）、`[kill_switch]`（三层防御 + `max(AR(1), 块长 30 平稳块自助法)` + 组合 `3.5σ` 硬熔断）、`[breadth]`、`[provisional_benchmark]`（60/40 美股/中期美债月再平衡）、`[rebalance]`（绝对组合净值 `4.0` 百分点不交易区间）、`[regimes]`。
+  3. **[`docs/g3-calibration.md`](g3-calibration.md)** 与 **[`docs/protocol.md`](protocol.md)**：将 100% 纯合成随机数 5,000 轮 FWER 矩阵（U1、U2、$\rho=0.85$ 高相关压力）与 5,000 路径止损开关样本外结果、95% Wilson 区间和 `sqp calibrate` 复现命令永久入库，并同步更新规程说明。
+  4. **`src/sqp/research/gates.py`**：落实模型 B 第 9 轮 C1——将平稳块自助法默认块长由 `10.0` 调至 `30.0`，新增 `calibrate_cusum_conservative` 直接实现 `max(AR(1), stationary_bootstrap)`。
+  5. **`tests/test_calibration_and_gates.py`**：补齐 `calibrate_cusum_conservative` 回归测试与真实 `config/protocol.toml` 加载并端到端接入全部门禁函数的校验测试。
+
+**下一步**
+- 将 PR #39 复核包（`review_package_b_pr39_g3_protocol_freeze.md`）交给 **模型 B** 独立复核并确认是否满足 G3 路线图验收标准。
+- 模型 B 签字且所有者以 `Create a merge commit` 合并 PR #39 后，立即立 **决策 0038**（G3 正式验收，`STAGE: G3 → G4`），正式开启 **G4（统一模型 + 成本/容量曲线 + U2 百年零成本基线实战）**。
+
 ## 2026-12-02（PR #38，决策 0036）· Antigravity · G2 提前 7 天验收通过，`STAGE` 正式进入 G3
 
 **进展**
