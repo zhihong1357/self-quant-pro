@@ -7,7 +7,11 @@ id = "H-0010"
 title = "G2 迁移验收 A（盲复现）：复算第二代 btc-eth-001（BTC 对 ETH/SOL 跨市场滞后传导，原结论为否定）"
 family = "crypto.cross-asset-transmission"
 universe = "U1"
-status = "registered"
+status = "retired"
+status_history = [
+  "2026-11-29 registered: 注册为 G2 迁移验收 A 盲复现对照（PR #32）",
+  "2026-12-02 retired: T-0007（run 46889718825）在 strict 隔离沙箱下一次跑通，盲复现判定为“一致”（结果 SHA-256 160fbe956fb9c06ad4c98ffcaece4ee7f2c6b474c0739aadcf2a5708f3fcf5ce），迁移验收 A 完成，按预设退役（决策 0036）",
+]
 created = 2026-11-29
 
 mechanism = "复现第二代 myquant 的 H0001：检验比特币（BTC）滞后一期收益在控制另一个大币收益后，是否对以太坊（ETH）或 Solana（SOL）次期收益存在可交易的线性传导效应。第二代在 OKX 永续合约上已否定该效应；第三代在完全隔离的盲复现沙箱中，用 Binance U 本位永续合约 1 小时 K 线按完全一致的方法重算，验证第三代数据层、统计引擎与治理隔离通道能够独立重现前代结论。"
