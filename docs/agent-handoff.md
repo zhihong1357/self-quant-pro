@@ -2,6 +2,27 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-02（PR #41，G4 第 1 个 PR）· Antigravity · 落地决策 0038 条件 A 与条件 C：唯一生产裁决函数与 1,200 轮纯噪声回归测试
+
+**进展**
+- **PR #40（决策 0038）已由所有者合并进 `main`（`b664b94`）**，`STAGE` 正式进入 **G4（统一模型、成本、容量，时间盒 3 周至 2026-12-23）**。
+- 紧扣决策 0038 约束，提交 **G4 第 1 个 PR（PR #41，`antigravity/g4-production-verdict-and-fwer-regression`）** 完成条件 A 与条件 C 的全部生产接线（零改动冻结文件、零新增依赖）：
+  1. **`src/sqp/research/verdict.py`（唯一生产裁决入口 `adjudicate_protocol`）**：
+     - `load_protocol_spec()` 严格从 `config/protocol.toml` 读取全部门槛与有效试验数设置（代码里零写死任何门槛常数），记录 `protocol_sha256` 指纹，缺字段或非 `bartlett_hac` / 非 `mc_max_equivalent_bldp` 直接失败即停；
+     - 内部直接复用已校准实现：`calibration.correlation_matrix` + `calibration.effective_trials_from_corr`（`mc_draws` 与 `confidence_z` 全部取自 `config/protocol.toml`）+ `calibration.evaluate_return_series`（`drop_best_periods` 取自 `config/protocol.toml`）；
+     - 完整落地 **S7 试验合计公式**：`N_total = inherited_trials + N_eff_MC([returns, *peer_return_series]) + missing_series_trials`；
+     - 机械强制 **决策 0038 条件 C**：样本滞后 1 阶自相关 > `mechanism_exception_max_lag1_autocorr`（`0.30`）时自动拒绝 `t ≥ 2.5` 机制降档、强制适用默认 `t ≥ 3.0` 并写明 `mechanism_exception_denied_reason`；
+     - 支持假说卡更严门槛（`card_t_stat_threshold` / `card_dsr_threshold` / `card_pbo_threshold`，宽松于规程直接报错）及 2 倍成本、PBO、参数扰动等稳健性门禁，输出对齐 `studies.VERDICTS`（`"通过"` / `"不通过"`）且可 JSON 序列化的 `ProtocolVerdict`。
+  2. **`src/sqp/research/calibration.py`**：为 `effective_trials_from_corr` / `effective_independent_trials` 暴露 `confidence_z` 参数（由 `verdict.py` 传入配置值，消除最后隐含常数），并修补一处 IEEE-754 浮点舍入边界（常量非零序列如 `[0.007] * 100` 此前因均值误差 `~1e-18` 可能算出假高夏普，现统一加入 `max == min` 与尺度不变方差下限保护）。
+  3. **`tests/test_verdict.py`（含条件 A #3 生产函数 1,200 轮纯噪声回归测试，已纳入 `ci.yml` 每次 PR 自动运行）**：
+     - 验证修改临时 `protocol.toml` 直接翻转裁决（零写死证明）、条件 C 拦截 `phi = 0.45` 及 100 轮 `phi = 0.50` 压测（拦截率 ≥ 95%）、S7 合计公式、常量 `[0.007] * 100` 失败即停；
+     - 对真实生产函数 `adjudicate_protocol`（加载冻结 `config/protocol.toml`、`mc_draws = 4000`）在最坏格 **U2 `ar1_pos` 机制档**跑 **1,200 轮**纯噪声回归：实测 **34/1,200（2.83%）**，机制档实际生效 **1,193/1,200（99.42%）**，**95% Wilson 上界 3.93% < 5.00%**（单测全套仅约 42 秒）。
+
+**下一步**
+- 将 PR #41 交模型 B 独立复核（`review_package_b_pr41_g4_verdict.md`）并由所有者以 **`Create a merge commit`** 合并，彻底闭合决策 0038 **条件 A + 条件 C**。
+- 紧接着开 **G4 第 2 个 PR（条件 B）**：在下载任何 U2 ETF 日线价格数据之前，按基准指数族/资产类别机械冻结 **U2 12 槽位归属表**（同步与 `config/protocol.toml` `[provisional_benchmark]` 槽位 ID 对齐）。
+- 随后开 **G4 第 3 个 PR**：落地统一模型（信号合成 + 风险模型）、成本/双端容量曲线（含小资金固定佣金与 30% 非美股息预扣税双栏）及 `H-0009` 准入/前向门槛（决策 0030），并用已入桶的 U2 百年零成本基线（美国财政部 + Kenneth French）与 U1 跑通首个真实信号完整准入流程。
+
 ## 2026-12-02（PR #40，决策 0038）· Antigravity · G3 验收通过，`STAGE` 正式进入 G4（附带三项硬条件）
 
 **进展**
