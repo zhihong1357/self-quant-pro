@@ -41,3 +41,4 @@
 | [0035](0035-u2-base-sync-and-inventory-workflows.md) | 新增 U2 零成本基础源定时同步（财政部每日/Kenneth French 每周）与手动只读存储桶覆盖度盘点工作流 |
 | [0036](0036-g2-accepted.md) | G2 验收，STAGE 进入 G3：`T-0007` 严格沙箱盲复现判定“一致”，迁移验收 A 全部完成 |
 | [0037](0037-g3-protocol-freeze-and-calibration.md) | G3 规程阈值定稿与 C6 十项确定性门禁参数冻结（基于 5,000 轮纯噪声校准，更新 `config/protocol.toml`） |
+| [0038](0038-g3-accepted.md) | G3 验收，STAGE 进入 G4：附带模型 B 第 10 轮签字三条件（生产裁决接线与回归、下载 U2 ETF 前冻结槽位表、强自相关禁降档） |
