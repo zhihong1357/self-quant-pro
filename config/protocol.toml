@@ -1,25 +1,28 @@
 # 科研规程的正式定稿阈值与 C6 确定性门禁参数（G3 元研究校准定稿，决策 0037）。
 # 假说注册时阈值只能设得比这里更严，`sqp check` 会强制检查。
 # 本文件受冻结保护：任何后续修改必须在同一个 PR 新增决策记录，正文写明 config/protocol.toml。
-# 校准证据见 docs/g3-calibration.md（5,000 轮纯合成噪声 × 4 种体制 + 高相关压力 + 5,000 路径止损标定）。
+# 校准证据见 docs/g3-calibration.md（5,000 轮纯合成噪声 × 4 种体制 + 高相关压力 + 5,000 路径止损标定，mc_draws = 4000）。
 
 [thresholds]
 statistic_basis = "bartlett_hac"      # 强制使用肥尾 + Bartlett HAC 口径（禁止未修正 raw_t / dsr_raw 作准入门槛）
-t_stat = 3.0                          # 默认 t_hac 下限（5,000 轮最坏 FWER：U1 1.64%、U2 0.74%、高相关 0.80%）
+t_stat = 3.0                          # 默认 t_hac 下限（冻结参数 mc_draws=4000 下全部场景最坏 FWER ≤ 1.6%）
 t_stat_with_mechanism = 2.5           # 有明确机制且注册写明理由时可降至此值，须同时满足 deflated_sharpe >= 0.95
-deflated_sharpe = 0.95                # 折损夏普 dsr_hac（概率形式）下限；配 t=2.5 最坏 FWER 2.82%（高自由度族建议 0.97）
-deflated_sharpe_recommended_with_mechanism = 0.97
+mechanism_exception_max_lag1_autocorr = 0.30  # 评估频率收益滞后 1 阶自相关 > 0.30（约长期方差比 > 2）时禁止降档，须用 t_stat >= 3.0
+deflated_sharpe = 0.95                # 折损夏普 dsr_hac（概率形式）下限；配 t=2.5 在非强自相关体制下最坏 FWER 约 3.2%–3.8% (< 5%)
 pbo = 0.10                            # 回测过拟合概率上限（只适用于从多组参数里选优）
 cost_multiplier = 2.0                 # 成本乘以该倍数后，净收益仍须为正
-drop_best_trades = 2                  # 去掉最好的这么多笔之后，收益仍须为正
+drop_best_periods = 2                 # 按评估频率去掉收益最好的 2 期后，累计收益仍须为正（若按笔评估须另立定义并补做校准）
 param_perturbation = 0.20             # 参数上下扰动该幅度，结论符号不变
 min_positive_quarters = 3             # 4 个等长子时期中至少 3 个为正（防单波行情暴利，不提至 4/4 免误杀）
 nominal_fwer_cap = 0.05               # G3 名义族误报率上限（全部体制实测均严格低于此值）
 
 [effective_trials]
 method = "mc_max_equivalent_bldp"     # 蒙特卡洛最大值等价独立试验数（sqp.research.calibration.effective_trials_from_corr）
-mc_draws = 4000                       # 确定性对偶抽样次数
+mc_draws = 4000                       # 确定性对偶抽样次数（sqp calibrate 与生产裁决统一读取此值）
 confidence_z = 2.0                    # 保守上界 E_hat + 2*se，不设 N <= M 封顶以覆盖 Slepian 负相关小族
+aggregation_scope = "same_universe_same_segment"  # 同一研究宇宙、同一分段内有收益序列的试验进入同一相关矩阵
+inherited_trials_counting = "independent_by_domain"  # 继承试验按领域计入，一律按相互独立计
+missing_series_counting = "independent"  # 缺失收益序列的本代试验（含失败运行）一律按相互独立计
 diagnostics_only = ["participation_ratio", "spectral_entropy", "li_ji"]
 
 [power]
@@ -44,11 +47,12 @@ id_regex = "^[a-z0-9][a-z0-9._-]{0,63}$"
 bind_family_to_registry = true        # 模型 B 第 9 轮 C4：新族名须登记在 registry/hypotheses/ 假说卡中
 
 [ewma]
-# C6 #4：取消区间，按变量类型各冻结唯一半衰期常数（绝不混用 span）
+# C6 #4：取消区间，按变量类型各冻结唯一半衰期常数（绝不混用 span）；单位按评估频率计期
 convention = "half_life"
-volatility_half_life_days = 20.0      # 快速波动率目标与 CUSUM 滞后一期标准化
-correlation_half_life_days = 40.0     # 股债相关性反转快速监测
-spread_half_life_days = 20.0          # 资金费率/基差/价差状态跟踪
+unit = "evaluation_periods"           # 按研究数据频率计期：U1 日频为自然日（365/年），U2 日频为 NYSE 交易日（252/年）
+volatility_half_life_periods = 20.0   # 快速波动率目标与 CUSUM 滞后一期标准化
+correlation_half_life_periods = 40.0  # 股债相关性反转快速监测
+spread_half_life_periods = 20.0       # 资金费率/基差/价差状态跟踪
 min_periods_volatility = 20
 min_periods_correlation = 20
 
@@ -60,20 +64,31 @@ canonical_trend_lookbacks_months = [1, 3, 12]
 canonical_rebalance_cadences = ["daily", "weekly", "monthly"]
 
 [kill_switch]
-# C6 #6：单侧向下 Page CUSUM + 三层防御（组合硬回撤熔断 + 单策略 CUSUM + 年度机制复核）
+# C6 #6：单侧向下 Page CUSUM + 三层防御（组合硬回撤熔断 + 单策略三分支保守 CUSUM + 年度机制复核）
 statistic = "one_sided_downward_cusum"
 input_basis = "lagged_unscaled_shadow_returns"
 haircut = 0.50                        # 正常状态均值取回测净夏普的 50%
 slack_fraction = 0.50                 # SPRT 精确参考偏移 k = 0.5 * mu_0
 warn_ratio = 0.70                     # 警戒线 warn_h = 0.70 * retire_h
 warn_risk_scale = 0.50                # 警戒期仓位降半（监控输入仍用未降仓影子收益）
-target_false_retire_rate = 0.05       # 评估期内健康策略误退役率上限 5%
-horizon_years_u1 = 3.0                # U1（365 天/年）标定期限
-horizon_years_u2 = 5.0                # U2（252 天/年）标定期限
-threshold_selection = "max_of_ar1_and_block_bootstrap"  # 模型 B 第 9 轮 C1：AR(1) 与平稳块自助法取严
+target_false_retire_rate = 0.05       # 单标定期限内健康策略误退役率上限 5%
+horizon_years_u1 = 3.0                # U1（365 期/年）单轮标定期限
+horizon_years_u2 = 5.0                # U2（252 期/年）单轮标定期限
+post_horizon_policy = "recalibrate_and_reset_cusum"  # 满一轮期限且未退役时，重标定并将 S_t 清零重新起算（防跨期累积突破 5%）
+threshold_selection = "max_of_ar1_block_bootstrap_and_bartlett_lrr"  # 三分支取严：lag-1 AR(1)、块长 30 平稳块自助法、250 期 Bartlett LRR 等效 AR(1)
 stationary_bootstrap_block_length = 30.0
+bartlett_lrr_lags = 250               # 第三分支长程方差比窗口（应对低滞后一阶相关+慢变干旱期）
+min_calibration_periods = 300         # 标定残差最短长度（不少于 10 倍平均块长）
+max_lag1_autocorr_for_calibration = 0.90  # 残差滞后一阶自相关 > 0.90 直接报错拒绝标定（不静默截断）
 revival_requires_reregistration = true
-portfolio_hard_drawdown_cap_sigma = 3.5  # 第一层账户保命底线（按组合目标年化波动折算）
+# 第一层组合硬回撤熔断（多策略低相关组合保命底线，不用于高自相关单策略；推导见 docs/g3-calibration.md §2）
+portfolio_hard_drawdown_cap_sigma = 3.5
+portfolio_drawdown_sigma_basis = "target_annual_vol_else_ewma_vol"  # 优先取冻结目标年化波动，无目标波动时退回因果 EWMA 波动（半衰期 20 期）
+portfolio_drawdown_window = "since_inception_peak"  # 自实盘/前向启动以来的累计历史最高净值回撤
+portfolio_drawdown_horizon_years_u1 = 3.0
+portfolio_drawdown_horizon_years_u2 = 5.0
+portfolio_drawdown_scope = "diversified_multi_strategy_portfolio"   # 夏普约 1.0、低自相关组合（phi≈0）5 年误触发 ≈ 5%（§2 基准 3.39σ）
+portfolio_drawdown_action = "halve_gross_risk_and_mandatory_review" # 触发后组合总风险减半并强制启动机制复核
 annual_mechanism_review_required = true  # 第三层年度经济学机制复核
 
 [breadth]
@@ -86,12 +101,14 @@ statistic_name = "net_sharpe_hac"
 [provisional_benchmark]
 # C6 #8：G3 期间临时参照组合（供检验对冲边际贡献；G4 统一模型建成后以新决策替换）
 id = "u2_provisional_60_40_eq_ust"
-description = "G3 临时参照组合：60% 美股宽基 + 40% 中期美国国债，按月再平衡、扣标准成本"
+description = "G3 临时参照组合：60% 美股大盘槽位 + 40% 中久期美债槽位，按月再平衡、扣标准成本"
 rebalance = "monthly"
+slot_membership_binding = "u2_12_slot_table_frozen_before_etf_download"  # 引用决策 0034 12 槽位归属表（下载任何 U2 ETF 日线前冻结）
+pre_etf_availability_policy = "ineligible_before_252d_live_etf_proxy_reported_separately"  # 中久期美债 ETF（如 IEF 2002-07 上市）满 252 交易日（~2003-07）前，真实 ETF 参照组合不计入真实 ETF 门禁；早期压测可单独列报美国财政部收益率曲线合成债券代理，严禁混算
 
 [provisional_benchmark.weights]
-us_equity = 0.60
-us_intermediate_treasury = 0.40
+us_large_cap_equity = 0.60            # 对应 U2 12 槽位中的“美股大盘”槽位 id
+us_intermediate_treasury = 0.40       # 对应 U2 12 槽位中的“中久期美债”槽位 id
 
 [rebalance]
 # C6 #9：将“3%–5% 不交易区间”冻结为唯一绝对组合净值百分点常数

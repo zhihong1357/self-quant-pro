@@ -2,23 +2,22 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
-## 2026-12-02（PR #39，决策 0037）· Antigravity · G3 规程阈值定稿、5,000 轮纯噪声校准留痕与 C6 十项确定性门禁冻结
+## 2026-12-02（PR #39，决策 0037，含模型 B 第 10 轮 S1–S7 全量修订）· Antigravity · G3 规程阈值定稿、5,000 轮纯噪声校准留痕与 C6 十项确定性门禁冻结
 
 **进展**
 - **PR #38（决策 0036）已由所有者合并进 `main`（`e8b246a`）**，`STAGE` 正式进入 **G3（元研究校准）**。
-- 提交 **PR #39（`antigravity/g3-protocol-freeze-and-calibration`）** 完成 G3 全部技术交付（严格遵守“提出者不审自己”规则，**暂不改 `STAGE`**，待模型 B 独立复核签字并合并本 PR 后再开决策 0038 推进 `G3 → G4`）：
-  1. **[决策 0037](decisions/0037-g3-protocol-freeze-and-calibration.md)** 与 `docs/decisions/README.md`：按冻结规则明确列名 `config/protocol.toml`，正式定稿并冻结 G3 规程阈值与 C6 十项确定性门禁参数。
-  2. **`config/protocol.toml` 正式定稿与冻结**：
-     - `[thresholds]`：强制 Bartlett HAC 口径（`statistic_basis = "bartlett_hac"`），默认 `t_stat = 3.0`、`t_stat_with_mechanism = 2.5`、`deflated_sharpe = 0.95`（机制降档高自由度族推荐 `0.97`）、`min_positive_quarters = 3`、`nominal_fwer_cap = 0.05`（5,000 轮实测默认最坏 FWER 仅 1.64%，机制降档最坏 2.82%，全部严格低于 5% 名义红线）；
-     - `[effective_trials]`：冻结无上限封顶的蒙特卡洛最大值等价独立试验数（`mc_max_equivalent_bldp`，`mc_draws = 4000`，`E_hat + 2*se`）；
-     - 完整冻结 C6 清单全部十项参数：`[decay_floor]`、`[role_governance]`、`[ewma]`（统一半衰期：波动率 20d / 相关性 40d / 价差 20d）、`[parsimony]`（自由参数 ≤ 2）、`[kill_switch]`（三层防御 + `max(AR(1), 块长 30 平稳块自助法)` + 组合 `3.5σ` 硬熔断）、`[breadth]`、`[provisional_benchmark]`（60/40 美股/中期美债月再平衡）、`[rebalance]`（绝对组合净值 `4.0` 百分点不交易区间）、`[regimes]`。
-  3. **[`docs/g3-calibration.md`](g3-calibration.md)** 与 **[`docs/protocol.md`](protocol.md)**：将 100% 纯合成随机数 5,000 轮 FWER 矩阵（U1、U2、$\rho=0.85$ 高相关压力）与 5,000 路径止损开关样本外结果、95% Wilson 区间和 `sqp calibrate` 复现命令永久入库，并同步更新规程说明。
-  4. **`src/sqp/research/gates.py`**：落实模型 B 第 9 轮 C1——将平稳块自助法默认块长由 `10.0` 调至 `30.0`，新增 `calibrate_cusum_conservative` 直接实现 `max(AR(1), stationary_bootstrap)`。
-  5. **`tests/test_calibration_and_gates.py`**：补齐 `calibrate_cusum_conservative` 回归测试与真实 `config/protocol.toml` 加载并端到端接入全部门禁函数的校验测试。
+- **模型 B 第 10 轮独立复核签字**（`review_result_b10_pr39_g3_acceptance.md`）：零阻塞项，独立 numpy 复测确认规则层满足 G3 验收（默认最坏 ≤ 1.6%、机制最坏 3.2%–3.8%，全低于 5%），并提出 S1–S7 及决策 0038 的 3 项附带条件。已在 PR #39 合并前**一次性把全部 S1–S7 与条件 C 硬参数全部落地并重跑校准**（**暂不改 `STAGE`**）：
+  1. **S1（`mc_draws = 4000` 全链统一与重跑）**：`calibration.calibrate_null_thresholds` 默认 `neff_draws = 4000`、`sqp calibrate` 新增 `--neff-draws`（默认读取 `config/protocol.toml`），并按 `mc_draws = 4000` 重跑全部 12 格 5,000/2,000 轮严格 FWER（默认最坏 **1.52%**、机制最坏 **3.26%** `[2.80%, 3.79%]`，与模型 B 独立 numpy 复测 3.2%–3.8% 精准吻合）。
+  2. **S2 & 条件 C（删虚线、立硬边界）**：从 `config/protocol.toml` 删除无约束力的 `deflated_sharpe_recommended_with_mechanism = 0.97`，直接冻结硬规则 `mechanism_exception_max_lag1_autocorr = 0.30`（滞后 1 阶自相关 > 0.30 禁降档，必须用 `t_hac ≥ 3.0`）。
+  3. **S3（统一按评估频率计期）**：`config/protocol.toml`、`calibration.py`、`cli.py` 与 `docs/protocol.md`（§5/§9）统一改为 `drop_best_periods = 2`（去掉收益最好的 2 期）。
+  4. **S4（补齐 4 处冻结口径）**：`[ewma]` 单位由 `*_days` 改为 `*_periods`（`evaluation_periods`）；`[kill_switch]` 明确 `post_horizon_policy = "recalibrate_and_reset_cusum"` 与组合 `3.5σ` 硬回撤熔断的 $\sigma$ 定义、窗口、期限、低自相关组合适用范围与触发动作；`[provisional_benchmark]` 绑定 12 槽位 ID（`us_large_cap_equity` / `us_intermediate_treasury`）与 2003-07 真实中债 ETF 满 252 日前不混算政策。
+  5. **S5（100% 一键可复现脚本入库）**：提交 `scripts/g3_calibration.py`，读取冻结 `config/protocol.toml` 逐字复现 `docs/g3-calibration.md` 全部四张表（§1 + §2）。
+  6. **S6（三分支保守止损标定 + 失败即停）**：`gates.calibrate_cusum_conservative` 升级为三分支取严（块长 30 平稳块自助法 + lag-1 AR(1) + 250 期 Bartlett LRR 等效 AR(1)），最短样本抬至 `>= 10 * avg_block_length`（300 期），`phi > 0.90` 直接报错拒绝静默截断。
+  7. **S7（试验合计公式写死）**：`config/protocol.toml` 与 `docs/protocol.md` §6 明确写死 `N = 继承（按领域独立）+ 同宇宙同分段有收益序列本代试验 MC 等价数 + 缺收益序列本代试验数（独立）`。
 
 **下一步**
-- 将 PR #39 复核包（`review_package_b_pr39_g3_protocol_freeze.md`）交给 **模型 B** 独立复核并确认是否满足 G3 路线图验收标准。
-- 模型 B 签字且所有者以 `Create a merge commit` 合并 PR #39 后，立即立 **决策 0038**（G3 正式验收，`STAGE: G3 → G4`），正式开启 **G4（统一模型 + 成本/容量曲线 + U2 百年零成本基线实战）**。
+- 所有者以 **`Create a merge commit`** 合并 PR #39。
+- PR #39 合并后，立即立 **决策 0038**，原样写入模型 B 报告第 5 节的 **3 个条件**（A：G4 首 PR 生产裁决唯一函数接线 + ≥1,000 轮最坏格纯噪声回归测试；B：结转并在下载任何 U2 ETF 日线前冻结 12 槽位归属表；C：滞后 1 阶自相关 > 0.30 策略禁用 `t ≥ 2.5` 降档），正式验收 G3 并将 `STAGE` 推进至 **G4**。
 
 ## 2026-12-02（PR #38，决策 0036）· Antigravity · G2 提前 7 天验收通过，`STAGE` 正式进入 G3
 

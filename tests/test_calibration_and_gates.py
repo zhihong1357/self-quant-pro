@@ -569,7 +569,10 @@ def test_b2_b3_s5_s6_s7_c3_c4_all_gates_hardened() -> None:
     assert not too_few.passed
 
 
-def test_cli_calibrate_smoke(capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_calibrate_smoke_and_protocol_neff_default(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli._default_neff_draws() == 4000
     rc = cli.main(
         [
             "calibrate",
@@ -581,6 +584,8 @@ def test_cli_calibrate_smoke(capsys: pytest.CaptureFixture[str]) -> None:
             "20",
             "--trials",
             "3",
+            "--neff-draws",
+            "400",
             "--seed",
             "7",
         ]
@@ -588,18 +593,26 @@ def test_cli_calibrate_smoke(capsys: pytest.CaptureFixture[str]) -> None:
     assert rc == 0
     out = capsys.readouterr().out
     assert "纯噪声误报率校准" in out
+    assert "N_eff MC 抽样 400" in out
     assert "fat_tail_ar1" in out
 
 
-def test_cusum_conservative_calibration_c1() -> None:
+def test_cusum_conservative_calibration_s6_three_branches_and_fail_closed() -> None:
     rng = random.Random(2026)
-    res = calibration.generate_null_returns(300, regime="ar1_pos", rng=rng)
+    res = calibration.generate_null_returns(400, regime="ar1_pos", rng=rng)
+
+    # Bartlett LRR helper in gates.py must match engine.long_run_ratio identically.
+    assert gates._bartlett_long_run_ratio(res, 250) == pytest.approx(
+        engine.long_run_ratio(res, 250), abs=1e-14
+    )
 
     mean_r = sum(res) / len(res)
     centered = [v - mean_r for v in res]
     denom = sum(c * c for c in centered)
     num = sum(centered[i] * centered[i - 1] for i in range(1, len(centered)))
-    phi_hat = max(0.0, min(0.90, num / denom))
+    phi_lag1 = max(0.0, num / denom)
+    lrr = engine.long_run_ratio(res, 250)
+    phi_lrr = (lrr - 1.0) / (lrr + 1.0)
 
     cal_boot = gates.calibrate_cusum_thresholds(
         baseline_sharpe_annual=1.0,
@@ -615,9 +628,17 @@ def test_cusum_conservative_calibration_c1() -> None:
         baseline_sharpe_annual=1.0,
         periods_per_year=252.0,
         horizon_years=3.0,
-        ar1_phi=phi_hat,
+        ar1_phi=phi_lag1,
         replications=80,
         seed=100,
+    )
+    cal_lrr = gates.calibrate_cusum_thresholds(
+        baseline_sharpe_annual=1.0,
+        periods_per_year=252.0,
+        horizon_years=3.0,
+        ar1_phi=phi_lrr,
+        replications=80,
+        seed=101,
     )
     cal_cons = gates.calibrate_cusum_conservative(
         residual_series=res,
@@ -627,11 +648,29 @@ def test_cusum_conservative_calibration_c1() -> None:
         replications=80,
         seed=99,
     )
-    assert cal_cons.retire_h == max(cal_boot.retire_h, cal_ar1.retire_h)
+    assert cal_cons.retire_h == max(cal_boot.retire_h, cal_ar1.retire_h, cal_lrr.retire_h)
     assert 0.0 < cal_cons.warn_h < cal_cons.retire_h
 
-    # Negative lag-1 autocorrelation is safely clamped to phi_hat = 0.0 (iid Gaussian floor).
-    neg_res = [(-1.0) ** i + rng.gauss(0.0, 0.2) for i in range(60)]
+    # S6 adversarial test: iid + slow AR(1) phi=0.98 mixture (small lag-1 corr, high 250-lag LRR).
+    # The 3rd Bartlett LRR branch must dominate lag-1 AR(1) and widen retire_h significantly.
+    rng_slow = random.Random(2027)
+    slow_s = 0.0
+    slow_mix: list[float] = []
+    for _ in range(1200):
+        slow_s = 0.98 * slow_s + math.sqrt(1.0 - 0.98 * 0.98) * rng_slow.gauss(0.0, 1.0)
+        slow_mix.append(math.sqrt(0.92) * rng_slow.gauss(0.0, 1.0) + math.sqrt(0.08) * slow_s)
+    cal_slow = gates.calibrate_cusum_conservative(
+        residual_series=slow_mix,
+        baseline_sharpe_annual=1.0,
+        periods_per_year=252.0,
+        horizon_years=3.0,
+        replications=80,
+        seed=55,
+    )
+    assert cal_slow.noise_model.startswith("bartlett_lrr_ar1(")
+
+    # Negative lag-1 autocorrelation is safely clamped to phi_lag1 = 0.0 (iid Gaussian floor).
+    neg_res = [(-1.0) ** i + rng.gauss(0.0, 0.2) for i in range(320)]
     cal_neg = gates.calibrate_cusum_conservative(
         residual_series=neg_res,
         baseline_sharpe_annual=1.0,
@@ -643,23 +682,38 @@ def test_cusum_conservative_calibration_c1() -> None:
     assert cal_neg.ar1_phi == 0.0
     assert 0.0 < cal_neg.warn_h < cal_neg.retire_h
 
-    with pytest.raises(ValueError, match="至少需要 20 期"):
+    # S6 fail-closed: too short (< 10 * avg_block_length = 300), non-finite, zero-var, phi > 0.90.
+    with pytest.raises(ValueError, match="至少需要 300 期"):
         gates.calibrate_cusum_conservative(
-            residual_series=[0.1] * 19,
+            residual_series=[0.1] * 299,
             baseline_sharpe_annual=1.0,
             periods_per_year=252.0,
             replications=50,
         )
     with pytest.raises(ValueError, match="非有限数值"):
         gates.calibrate_cusum_conservative(
-            residual_series=[0.1] * 19 + [float("nan")],
+            residual_series=[0.1] * 299 + [float("nan")],
             baseline_sharpe_annual=1.0,
             periods_per_year=252.0,
             replications=50,
         )
     with pytest.raises(ValueError, match="方差过小"):
         gates.calibrate_cusum_conservative(
-            residual_series=[0.05] * 30,
+            residual_series=[0.05] * 300,
+            baseline_sharpe_annual=1.0,
+            periods_per_year=252.0,
+            replications=50,
+        )
+    # Near-unit-root series (raw_phi > 0.90) MUST raise rather than silently clamp.
+    rng_ur = random.Random(88)
+    x = 0.0
+    unit_root = []
+    for _ in range(350):
+        x = 0.98 * x + rng_ur.gauss(0.0, 1.0)
+        unit_root.append(x)
+    with pytest.raises(ValueError, match="滞后一阶自相关过高"):
+        gates.calibrate_cusum_conservative(
+            residual_series=unit_root,
             baseline_sharpe_annual=1.0,
             periods_per_year=252.0,
             replications=50,
@@ -670,20 +724,26 @@ def test_protocol_toml_g3_freeze_complete_and_wired() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     proto = config.load_protocol((repo_root / config.PROTOCOL_PATH).read_text(encoding="utf-8"))
 
-    # Core G3 calibrated thresholds & effective trials method.
+    # Core G3 calibrated thresholds & effective trials method (S1, S2, S3, S7, Condition C).
     th = proto["thresholds"]
     assert th["statistic_basis"] == "bartlett_hac"
     assert th["t_stat"] == pytest.approx(3.0)
     assert th["t_stat_with_mechanism"] == pytest.approx(2.5)
+    assert th["mechanism_exception_max_lag1_autocorr"] == pytest.approx(0.30)
     assert th["deflated_sharpe"] == pytest.approx(0.95)
-    assert th["deflated_sharpe_recommended_with_mechanism"] == pytest.approx(0.97)
+    assert "deflated_sharpe_recommended_with_mechanism" not in th
+    assert th["drop_best_periods"] == 2
+    assert "drop_best_trades" not in th
     assert th["min_positive_quarters"] == 3
     assert th["nominal_fwer_cap"] == pytest.approx(0.05)
 
     eff = proto["effective_trials"]
     assert eff["method"] == "mc_max_equivalent_bldp"
-    assert eff["mc_draws"] >= 4000
+    assert eff["mc_draws"] == 4000
     assert eff["confidence_z"] == pytest.approx(2.0)
+    assert eff["aggregation_scope"] == "same_universe_same_segment"
+    assert eff["inherited_trials_counting"] == "independent_by_domain"
+    assert eff["missing_series_counting"] == "independent"
     assert set(eff["diagnostics_only"]) >= {"participation_ratio", "spectral_entropy", "li_ji"}
 
     # All 10 C6 deterministic gate sections must be frozen and valid.
@@ -704,10 +764,10 @@ def test_protocol_toml_g3_freeze_complete_and_wired() -> None:
     gate_th = calibration.GateThresholds(
         t_stat=th["t_stat"],
         deflated_sharpe=th["deflated_sharpe"],
-        drop_best_trades=th["drop_best_trades"],
+        drop_best_periods=th["drop_best_periods"],
         min_positive_quarters=th["min_positive_quarters"],
     )
-    assert gate_th.t_stat == 3.0 and gate_th.min_positive_quarters == 3
+    assert gate_th.t_stat == 3.0 and gate_th.drop_best_periods == 2
 
     # Wire C6 #1 decay_floor.
     df = proto["decay_floor"]
@@ -725,12 +785,13 @@ def test_protocol_toml_g3_freeze_complete_and_wired() -> None:
     assert rg["require_frozen_hedge_spec"] is True
     assert rg["bind_family_to_registry"] is True
 
-    # Wire C6 #4 ewma (strictly half_life, never span).
+    # Wire C6 #4 ewma (strictly half_life in evaluation_periods, never span or ambiguous days).
     ew = proto["ewma"]
     assert ew["convention"] == "half_life"
-    assert 0.0 < gates.ewma_alpha(half_life=ew["volatility_half_life_days"]) < 1.0
-    assert 0.0 < gates.ewma_alpha(half_life=ew["correlation_half_life_days"]) < 1.0
-    assert 0.0 < gates.ewma_alpha(half_life=ew["spread_half_life_days"]) < 1.0
+    assert ew["unit"] == "evaluation_periods"
+    assert 0.0 < gates.ewma_alpha(half_life=ew["volatility_half_life_periods"]) < 1.0
+    assert 0.0 < gates.ewma_alpha(half_life=ew["correlation_half_life_periods"]) < 1.0
+    assert 0.0 < gates.ewma_alpha(half_life=ew["spread_half_life_periods"]) < 1.0
 
     # Wire C6 #5 parsimony.
     ps = proto["parsimony"]
@@ -738,14 +799,23 @@ def test_protocol_toml_g3_freeze_complete_and_wired() -> None:
     assert ps["per_asset_tuning_allowed"] is False
     assert ps["canonical_trend_lookbacks_months"] == [1, 3, 12]
 
-    # Wire C6 #6 kill_switch into calibrate_cusum_conservative.
+    # Wire C6 #6 kill_switch (S4 & S6 complete spec) into calibrate_cusum_conservative.
     ks = proto["kill_switch"]
-    assert ks["threshold_selection"] == "max_of_ar1_and_block_bootstrap"
+    assert ks["threshold_selection"] == "max_of_ar1_block_bootstrap_and_bartlett_lrr"
+    assert ks["post_horizon_policy"] == "recalibrate_and_reset_cusum"
     assert ks["stationary_bootstrap_block_length"] == pytest.approx(30.0)
+    assert ks["bartlett_lrr_lags"] == 250
+    assert ks["min_calibration_periods"] == 300
+    assert ks["max_lag1_autocorr_for_calibration"] == pytest.approx(0.90)
     assert ks["portfolio_hard_drawdown_cap_sigma"] == pytest.approx(3.5)
+    assert ks["portfolio_drawdown_sigma_basis"] == "target_annual_vol_else_ewma_vol"
+    assert ks["portfolio_drawdown_window"] == "since_inception_peak"
+    assert ks["portfolio_drawdown_scope"] == "diversified_multi_strategy_portfolio"
     assert ks["revival_requires_reregistration"] is True
     rng = random.Random(17)
-    synth_res = calibration.generate_null_returns(100, regime="ar1_pos", rng=rng)
+    synth_res = calibration.generate_null_returns(
+        ks["min_calibration_periods"], regime="ar1_pos", rng=rng
+    )
     cal = gates.calibrate_cusum_conservative(
         residual_series=synth_res,
         baseline_sharpe_annual=1.0,
@@ -756,6 +826,8 @@ def test_protocol_toml_g3_freeze_complete_and_wired() -> None:
         haircut=ks["haircut"],
         slack_fraction=ks["slack_fraction"],
         avg_block_length=ks["stationary_bootstrap_block_length"],
+        lrr_lags=ks["bartlett_lrr_lags"],
+        max_autocorr=ks["max_lag1_autocorr_for_calibration"],
         replications=60,
         seed=17,
     )
@@ -771,9 +843,14 @@ def test_protocol_toml_g3_freeze_complete_and_wired() -> None:
         min_positive_fraction=br["min_positive_fraction"],
     ).passed
 
-    # Wire C6 #8 provisional_benchmark.
+    # Wire C6 #8 provisional_benchmark (slot IDs + pre-ETF availability policy).
     bm = proto["provisional_benchmark"]
+    assert bm["slot_membership_binding"] == "u2_12_slot_table_frozen_before_etf_download"
+    assert bm["pre_etf_availability_policy"] == (
+        "ineligible_before_252d_live_etf_proxy_reported_separately"
+    )
     weights = bm["weights"]
+    assert set(weights) == {"us_large_cap_equity", "us_intermediate_treasury"}
     assert all(w > 0.0 for w in weights.values())
     assert sum(weights.values()) == pytest.approx(1.0, abs=1e-12)
 
