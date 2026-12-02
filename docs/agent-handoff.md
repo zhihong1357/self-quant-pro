@@ -2,6 +2,115 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-11-30（PR #37，决策 0035）· Antigravity · 上线 U2 零成本基础源定时同步与私有存储桶一键盘点工作流
+
+**进展**
+- **PR #34（`cca1899`）、PR #35（`2730d94`）、PR #36（`08bdd77`）已由所有者全部合并进 `main`**，`main` 云端 CI（run `46429424290`）全绿。
+- 核实草稿 **PR #32**（`H-0010` / `T-0007`）对最新 `main@08bdd77` 仍保持 `MERGEABLE`（零冲突），`uv run sqp trial code-hashes btc_eth_001 --from-main` 9 个锁定核心文件指纹仍与批准 `#1` 逐字节一致。
+- 紧扣 2026-12-01 U2 前向时钟启动与模型 B 第 9 轮 C2 建议，开出零冲突小 PR（**PR #37**，`antigravity/u2-base-sync-and-inventory-workflows`，**零改动任何 Python 代码、零触碰 9 个锁定文件、零触碰 `STAGE`/`config/`/`registry/`**）：
+  1. **[决策 0035](decisions/0035-u2-base-sync-and-inventory-workflows.md)** 与 `docs/decisions/README.md`：按冻结规则明确列名授权新增两份工作流。
+  2. **`.github/workflows/u2-base-sync.yml`**：每日 `01:23 UTC` 同步并建表美国财政部利率曲线（`us-treasury`），每周三 `02:37 UTC` 同步并建表 Kenneth French（`kenneth-french`），支持 `workflow_dispatch` 手动触发与 `--dry-run`；无密钥谷歌云联合身份认证，动作全钉提交哈希，参数全经环境变量与正则校验。
+  3. **`.github/workflows/bucket-inventory.yml`**：仅手动触发的只读元数据盘点入口，默认检查 `2026-11` 月度表就绪状态与 `--inspect-gen1-dates`（Deribit/GEX 提交日期覆盖），将零行情数值摘要同步输出到 Actions 运行摘要卡（`GITHUB_STEP_SUMMARY`）。
+
+**下一步**
+- 所有者合并 PR #37（`Create a merge commit`）后，建议立刻在 GitHub Actions 页面手动点一次：
+  1. `u2-base-sync`（`source=all`，把 1926/1990 零成本历史基线一次性入桶建表，从此明天 12-01 起自动按日更新）；
+  2. `bucket-inventory`（一键查看 4.5 GB 余量、`2026-11` 就绪状态、东京 30 分钟缺口/停摆小时数与第一代 Deribit/GEX 日期覆盖）。
+- **PR #32 继续保持草稿**，待 12 月初通过 `bucket-inventory` 看到 `2026-11：已就绪` 且复核 9 文件指纹无误后，解除草稿并合并开跑 `T-0007` 验收进 G3。
+
+## 2026-11-29/30（PR #36，叠在 PR #35 上，模型 B 第 9 轮全部签字可合并）· Antigravity · 工具 B：只读私有存储桶覆盖度盘点（`sqp data inventory`，零交易数值）
+
+**进展**
+- 模型 B 第 9 轮复核（`review_result_b9_pr34_pr35_pr36_round2.md`）已对 **PR #34、PR #35、PR #36 全部签字“可合并”**（PR #36 零新问题；PR #34 3 条 S 项与 PR #35 2 条 S 项已顺手修完并入本栈，已合并最新 PR #35 `1a724af` 与 PR #34 `a51779f`），保持**零触碰 9 个锁定核心文件与任何冻结文件、零新增依赖、与草稿 PR #32 零冲突**：
+  1. **`src/sqp/data/inventory.py` + `sqp data inventory` 命令**：
+     - 严格遵守决策 0011，**不读取、不打印任何价格/收益/持仓量/资金费率/GEX 等市场数值**，仅统计元数据（空间余量、Vision 月表与 `--check-month`、东京 30 分钟窗口覆盖与精确缺口、第一代归档 Deribit/GEX 日期覆盖、U2 基础源覆盖）。
+     - **C1（防 git 选项注入已修）**：`_inspect_bundle_commit_dates` 强制校验清单 `tip` 匹配 `^[0-9a-f]{40}$`（不匹配即拒绝），并在传入 `tip` 时使用 `--end-of-options`。
+     - **C2（异常窗口显式上报已修）**：`TokyoDatasetCoverage` 新增 `anomalous_windows` 字段统计反向或零长度窗口（`t1 <= t0`），文本/JSON 报告均清晰标注。
+     - **C3（录制器停摆提示已修）**：`TokyoDatasetCoverage` 新增 `stale_hours`（`now - latest_utc`，单位小时），一眼可发现东京录制器停摆。
+  2. **`tests/test_inventory.py`**：补齐 C1（恶意 `--output=...` `tip` 拦截）、C2（反向/零长度窗口计数）与 C3（`stale_hours` 精确校验）回归测试。
+
+**下一步**
+- 按模型 B 签字建议，确认三条 PR 云端 CI 双绿后，所有者直接按顺序以 **Create a merge commit** 合并：**PR #34 → PR #35 → PR #36**（无需再走一轮完整复审）。
+- 合并完成后立刻另开一个小 PR（附新增工作流决策记录）添加 **U2 零成本基础源定时同步工作流**（财政部每日、Kenneth French 每周），避免 `2026-12-01` 起前向观测的首见时间白白延迟。
+- **PR #32 继续保持草稿**，待 12 月初币安 `2026-11` 月度归档入桶并复核一次 9 文件指纹后，解除草稿并 merge commit 合并开跑 `T-0007` 验收进 G3。
+
+## 2026-11-29/30（PR #35，叠在 PR #34 上，含模型 B 第 8/9 轮复审修订）· Antigravity · 工具 A：U2 零成本基础源（美国财政部 + Kenneth French）只增同步与建表
+
+**进展**
+- 已合并最新 PR #34（`a51779f`），并按模型 B 第 8 轮独立审查与第 9 轮复核（`review_result_b9_pr34_pr35_pr36_round2.md`）完成 PR #35 全部阻塞与建议修订，保持**零触碰 9 个锁定核心文件与任何冻结文件、零新增依赖、与草稿 PR #32 零冲突**：
+  1. **`src/sqp/data/u2_base.py`**：
+     - **B1（跨年终版排序已修）**：新增 `_treasury_order` 将全年终版 `{year}.csv` 严格排在所有 `{year}_asof_{YYYYMMDD}.csv` 快照之后，杜绝 `.`（0x2E）小于 `_`（0x5F）导致跨年后终版永不建表。
+     - **B2（落盘前校验 + 建表逐项隔离已修）**：`sync_us_treasury` 与 `sync_kenneth_french` 在写入只增存储前先完成完整解析校验（财政部要求 `Date` 表头且 ≥ 1 行，French 要求有效 ZIP 且 ≥ 1 行），彻底阻断 HTTP 200 错误网页变成永久毒丸；`BuildReport` 增加 `failed` 列表，建表循环逐项 `try/except` 隔离坏对象不连累其他年份/快照。
+     - **S1 + 第 9 轮 S1/S2（冬令时缓冲 + 防修订前视首见时间 + 缺失清单失败即停已修）**：`_treasury_knowable` 统一改保守次日 `00:00Z`（19:00 EST / 20:00 EDT）；对 `2026-12-01` 起的 U2 前向观测，`_treasury_first_seen` 按 `(date, series, value)` 连续一致段追溯**当前值首次出现**的 `fetched_at`（若次日修订了前一日数值，新值自动采用修订后首次抓到的时间，彻底阻断修订前视）；`_manifest_fetched_at` 遇到坏行/缺字段不再静默跳过而是上报 `report.failed`，且任何前向日期（≥ 2026-12-01）拿不到清单 `fetched_at` 时**失败即停（拒绝退回规则时间）**。注（C1）：Kenneth French 历史回测（< 2026-12-01）使用的是所选快照的重构后历史版本，研究时须按快照 ID 固定版本并记入账本。
+     - **C2（冲突重复行报错已修）**：新增 `_dedup_or_raise`，同日同序列同值去重，同日同序列不同值直接抛 `ValueError`，不再静默 `keep="last"`。
+  2. **`src/sqp/cli.py`**：`sqp data sync-u2-base` 与 `sqp data build-u2-base` 在存在失败项或触顶时均打印明细并返回非零退出码 `1`。
+  3. **`tests/test_u2_base.py`**：补齐跨年 3 步复现、修订值首见时间推进、前向缺失清单与坏清单行失败即停、HTTP 200 HTML 毒丸与坏对象隔离、冲突值报错全部回归测试。
+
+**下一步**
+- PR #34 → PR #35 → PR #36 合并后，立刻另开一个小 PR（伴随一份新增工作流决策记录）新增 U2 定时抓取工作流（财政部每日、Kenneth French 每周），避免 `2026-12-01` 起前向观测的 `fetched_at` 白白延迟。
+
+## 2026-11-29/30（PR #34，含模型 B 第 8/9 轮复审修订）· Antigravity · G3 零冲突抢跑：纯噪声误报率校准引擎、有效独立试验数与 C6 确定性门禁构件
+
+**进展**
+- **PR #33（决策 0034 + 冻结 `U2.toml`）已合并进 `main`（`853e386`）**，`main` 云端 CI（run `46282904912`）全绿，U2 `2026-12-01` 前向时钟已在 12 月 1 日前干净锁盘。
+- 核实待命草稿 **PR #32**（`H-0010` / `T-0007`）对最新 `main@853e386` 保持 `MERGEABLE`（零冲突），`uv run sqp trial code-hashes btc_eth_001 --from-main` 算出的 9 文件指纹仍与批准 `#1` 逐字节一致。
+- 按模型 B 第 8 轮独立审查（`review_result_b8_pr34_pr35_pr36.md`）及第 9 轮复审（`review_result_b9_pr34_pr35_pr36_round2.md`）意见完成全部阻塞与建议修订（保持**零触碰 9 个锁定核心文件、零触碰任何冻结文件（含 `config/protocol.toml` 与 `STAGE`）、零新增外部依赖**）：
+  1. **`src/sqp/research/calibration.py` + `sqp calibrate` 命令（G3 核心验收工具，纯合成数据，不计试验次数）**：
+     - **B1 + S3 + 第 9 轮 S1 已修**：Jacobi 升级为特征值+特征向量完整分解（`symmetric_eigendecomposition`）且不收敛显式抛 `RuntimeError`；`conservative_trials` 改为**无上限封顶的蒙特卡洛最大值等价独立试验数**（独立分支改用精确数值积分 `_expected_max_z_iid`，取消 `N <= M` 封顶以覆盖 Slepian 负相关小族如“信号+反向”及 `M=2` 独立情形），已通过模型 B 35 例等相关、3 种区块簇与 `M=2` 负相关/独立全部校验；PR / 谱熵有效秩 / Li-Ji 仅作诊断字段。
+     - **纯噪声误报率/族错误率校准器（`calibrate_null_thresholds`）**：覆盖 4 种零优势体制（`gaussian`、`fat_tail_t4`、`ar1_pos`、`fat_tail_ar1`+GARCH），复用 `engine.summarize` 同口径肥尾标准误与 Bartlett HAC，并采用精确连续 Lo(2002) HAC 修正的 `dsr_hac`（提示：G3 冻结 `config/protocol.toml` 前须跑 ≥ 2,000–5,000 轮）。
+     - **S2 已修**：为 `engine.py` 端到端核验补齐前视金丝雀与收益错位金丝雀。
+  2. **`src/sqp/research/gates.py`（模型 B C6 清单确定性门禁构件，已修第 8/9 轮全部 B/S 项）**：
+     - **S4**：`ewma_correlation` 遇到退化/常数方差返回 `None`；显式权重对照误差 `≤ 1e-14`。
+     - **S1 + C2**：`calibrate_cusum_thresholds` 新增 `ar1_phi` 与平稳块自助法（G3 冻结前可接入 Politis–White 自动块长并与 AR(1) 交叉取严）；`standardize_for_cusum` 返回 `(offset, z_series)` 且去除 `assert`。
+     - **B2 + S6 + 第 9 轮 S2/S3**：`_canon_id` 增补严格 ASCII 白名单 `^[a-z0-9][a-z0-9._-]{0,63}$`（同时阻断零宽空格/ZWJ/BOM/软连字符/西里尔同形字）；严禁 `bool` 混入危机符号；`prior_role == "crisis_hedge"` 时若未传冻结规格或缺失该族一律**失败即停（fail closed）**。
+     - **B3 + S7 + 第 9 轮 C3**：`apply_no_trade_band` 校验 `Σcurrent ≤ 1`，超 1 时仅从买入交易腿按比例扣减（区间内持仓分毫不动），削减后落到区间以下的碎额买入直接取消回到原仓位；换手字段统一为 `traded_abs = Σ|Δw|`。
+     - **S5 + C3 + C4**：`check_modern_decay_floor` 禁负 `min_floor`；`check_cross_asset_breadth` 与 `check_regime_coverage` 校验 ID 唯一、非有限统计量记失败、`0 ≤ active ≤ total`，默认 `min_eligible_regimes = 3`。
+  3. **`tests/test_calibration_and_gates.py`**：补齐全部第 8/9 轮回归与对抗测试。
+
+**下一步**
+- 交付复审包供模型 B 快速复核 PR #34（B1–B3、S1–S7）、PR #35（B1–B2、S1、C2）与 PR #36（C1–C3）；签字后依次以 `Create a merge commit` 合并 PR #34 → PR #35 → PR #36。
+- **PR #32 仍保持草稿**，待 2026-12 月初币安 `2026-11` 月度归档入桶并复核一次 9 文件指纹后，解除草稿并合并跑 `T-0007` 验收进 G3。
+
+**踩到的坑**
+- 模型 B 第 8 轮复审抓出 3 个极有价值的真虫：① 谱熵有效秩（erank）在高相关族（ρ=0.85–0.95）会少算试验数导致 DSR 误报率翻倍，必须直接用蒙特卡洛最大值等价 N；② `apply_no_trade_band` 整体 `1/total` 缩放会破坏不交易区间约定，应只扣减买入交易腿；③ `ewma_correlation` 常数序列会产生浮点噪声相关系数，以及 CUSUM 在正自相关下高斯标定误杀率翻 3 倍。本轮已一次性根治。
+
+## 2026-11-29（PR #32 草稿 + PR #33 含模型 B 复审修订）· Antigravity · G2 收尾待命、U2 第一性原理设计（决策 0034）与小团队降维边界
+
+**进展**
+- PR #31（`caabd8e`）已由所有者合并进 `main`，`main` 上的全量测试与治理检查（run `46176088397`，531/531 全绿）确认通过。
+- 模型 B 完成对 PR #33（`772f1a9`）与 PR #32（`5fc7fda`）的独立审查（`review_result_b7_pr33_u2_pr32_h0010.md`）：确认 20 格 IBKR 费率逐格吻合、2016–2023 实际交易日数、PR #32 全部 9 文件指纹逐字节吻合、U2 四段边界保留为最优方案；同时对 PR #33 提出 1 条阻塞项（**B1**）、3 条冻结文件建议项（**S1–S3**）与 6 条文档/G3 待办项（**C1–C6**），对 PR #32 提出 2 条措辞完善项（**R1–R2**）。所有者同步拍板采纳**选项 1（三块小团队金矿 + 三大伪装坑）+ 主动提案（G3 第一步盘点桶内 Deribit GEX 与东京 30 分钟 OI/资金费率覆盖度）**，本轮已全部落地至两份零冲突、零触碰 9 个锁定核心文件的 PR：
+  1. **PR #33（已全部按模型 B 审查与所有者拍板修完，可合并，`antigravity/u2-first-principles-design`）**：
+     - **B1（阻塞已修）**：`registry/universes/U2.toml`、[决策 0034](decisions/0034-u2-etf-first-principles-design.md) §3.1 与 `docs/research-map.md` §7.3 删除有歧义的“物理复制/实物”字眼，改为可机械判定的定义——**非杠杆、非反向、无内嵌杠杆的美国上市 ETF；商品类允许直接持有期货；严禁 ETN、以总收益掉期为主要敞口的产品、杠杆/反向、单股票与加密 ETF**。
+     - **S1–S3（冻结文件已修）**：确认段修正为实际 **2,012 个 NYSE 交易日（7.98 年）**（`sqp power` 重算 `t≥3.0` 仍 1.36、`t≥2.5` 仍 1.18）；股债相关性截止改为 `2022-08 至 2026-08` 并补齐 DataScience+（2026-10-09）与美国财政部/Bloomberg Law/InsiderFinance 出处；在 `U2.toml`、决策 0034 与研究地图均写入**金库知识污染声明**（U2 金库仅为数据访问封存、非知识封存，对 Track A 不算盲检，对 Track S 仅作“不出大事”体检，一切终检以 `2026-12-01` 前向为准）。
+     - **C1（合规表已修）**：`docs/compliance.md`、`registry/sources/kenneth-french.toml` 与决策 0034 正式按 2024 条款**禁用 FRED**、增列**美联储理事会 DDP H.15** 公有领域长历史利率源、把 Kenneth French 标明为“**推定允许**研究（仅有版权声明无书面条款，仅限股票类压测）”并删去 `2026` 年份、补全 Tiingo 2026-11-05 第 **1.6(a)/1.6(b)/1.6(c)/1.7** 全部红线条款，并注明 IBKR Lite 仅限美国居民。
+     - **C2–C5（成本/税/选品/起止日/第一关已修）**：`docs/research-map.md` §7.3 标明五列隐含双边年换手（100%/150%/200%/300%/1,000%）、“无交易缓冲带”改名为“**3%–5% 不交易区间**（绝对百分点，G3 固定唯一值）”、补入**非美无协定 30% 股息预扣税（~0.42%/年，本金超 3,000 美元即大于佣金 1–8 倍）与 6 万美元美国遗产税门槛**（并排入 G6/G7 前对比美股 ETF vs 爱尔兰 UCITS ETF）；补齐 6 项防前视选品口径（**未复权收盘价 × 未复权全美合并成交量**、退市/停牌强制切换、含退市主清单、G3 冻结槽位分类表、t 日收盘判定/t+1 日生效，并诚实承认选 12 槽位含一般市场常识）；补入 **12 槽位最早合格日估算表**（全部 12 槽位至 ~`2007-02` 齐备，`2000–2002` 无真实债/金/商品 ETF）；§7.5 严格分清 1926 Kenneth French（仅股票）与 1990 财政部/1960s H.15（债券代理），规定代理结果与真实 ETF 严格分表不混算。
+     - **所有者选项 1 + 主动提案落地**：`docs/research-map.md` 新增 §7.6、`docs/architecture.md` §8 增补 3 行反面警示——写明 3 块真金矿（① U1 强平流/资金费率挤兑 + Deribit GEX，G3 第一步先零成本盘点私有桶覆盖度；② U2 待接含退市源后的行业/主题广度动量 + 机械趋势离场；③ 拥挤度仅作减仓阀与强平出清后触发器、禁盲目摸顶做空）与 3 个伪装坑（近 3–5 年 70/30 挑参、禁爬/无历史 AI 另类数据爬虫、毫秒/分钟二阶剥头皮与一级市场直投）。
+  2. **PR #32（草稿待命，已修 R1/R2，暂不合并，`antigravity/h0010-blind-replication-staged`）**：
+     - `registry/hypotheses/H-0010.toml` 按模型 B **R1/R2** 修订：把预设解读规则第 2 款从“由所有者拍板”改为**事前写死的机械判定**（`failure_reasons` 非空且所有项均属于两条近零准则的 `FAIL_CRITERION_MISMATCH` 时直接视为通过并在 G2 验收决策附注边界性不一致；同步记录 `panel_quality.daily_dropped_lag_pairs`，若 `> 0` 标注为“跨交易所或缺口处理导致的边界性不一致”）；同步放宽 `falsification` 字段使其与第 3 款逐项完全一致（含成本闸自助法与另外两条主准则）。
+     - 保持不改 `docs/agent-handoff.md`、不碰 9 个锁定核心文件，确保先合 PR #33 后 PR #32 仍保持零冲突。
+
+**G3 落码前必须逐项写死的 10 个确定性规程待办（模型 B C6 清单）**
+进入 G3 修订 `config/protocol.toml` 与研究框架前，下列 10 处模糊点必须逐一冻结为确定性参数/规则（一项不漏）：
+1. **替代“显著衰减”的确定性下限**：8 年确认段与长轨道夏普之差的标准误约 0.45，显著性检验几乎永远检不出；改为硬下限（如 `modern_net_sharpe >= max(0.2, 0.5 * long_sharpe)`）。
+2. **反角色洗白**：同一假说族禁止在收益型与对冲型之间切换角色；对冲型必须事前写死可证伪的危机期收益符号预测（如 2020-03 与 2022）；重新注册计入该族试验次数。
+3. **对冲边际贡献四要素冻结**：注册对冲组件时必须冻结参照组合、对冲腿权重、评价指标与通过阈值，禁止事后挑参照组合。
+4. **EWMA 唯一值与定义**：取消“20–60 交易日”区间，按变量类型（波动率、相关性、价差）各写死**唯一常数**，并写明是半衰期（half-life）还是跨度（span）。
+5. **极简参数硬上限**：写死自由参数个数上限（如 `<= 2`）、仅允许取事先公布的规范网格（如趋势回看 1/3/12 个月），严禁按资产分别挑参。
+6. **自动死亡开关唯一统计量**：二选一收口为唯一统计量（CUSUM），冻结 `k`、`h`、经折价的正常状态均值、目标平均误报年数，以及“清仓后只能通过重新注册复活”规则。
+7. **跨资产广度“方向一致”机械定义**：写死最少同向槽位/地区数、具体统计量名称与单槽位最短样本长度（注意商品槽 ~2007-02 才有合格 ETF）。
+8. **G3 期间临时参照组合**：因 G4 统一模型尚未建成，在 G3 冻结一个临时参照组合用于检验对冲/边际贡献。
+9. **不交易区间固定唯一值**：把“3%–5% 不交易区间”收口为唯一常数，并明确按组合总市值绝对百分点还是相对目标权重计算。
+10. **7 个体制矩阵的计数规则**：各体制长度差异大（21 个月 vs 72 个月）且 2000–2002 缺债/金/商品 ETF；仅汇报没问题，但若任何门槛按“赢了几个体制”计数，必须写死单体制最短长度与最低槽位覆盖数。
+
+**下一步**
+- 所有者审阅并合并 PR #33（用 **Create a merge commit**，建议 12 月 1 日前合并，干净锁住 U2 `2026-12-01` 前向时钟）；**PR #32 保持草稿暂不合并**。
+- 2026-12 月初（12 月 1 日或 12 月 8 日周二 `data-sync` 自动跑，也可在币安放出 `2026-11` 后手动触发）确认 `2026-11` 入桶整理完成，并在合并当天复核一次 `uv run sqp trial code-hashes btc_eth_001 --from-main` 后，解除 PR #32 草稿状态并以 merge commit 合并，触发 `trial` 工作流在 `strict` 沙箱下执行 `T-0007`，验收 G2 并进入 G3。
+- G3 启动后并行推进四件事：① 逐项落盘上述 **C6 十条确定性规程待办**并更新 `config/protocol.toml` + 纯噪声误报率校准；② **零成本第一步盘点私有桶内已积累的 Deribit 期权链/IV（算 GEX）与东京 30 分钟 OI/资金费率覆盖度**；③ 接入零成本 US Treasury、Kenneth French（及按需接入联储 DDP H.15）建立代理压测基线；④ 为 G4 实盘前做好 U2 可交易 ETF 源及 G6/G7 美股 ETF vs 爱尔兰 UCITS ETF 税务评估准备。
+
+**踩到的坑**
+- 模型 B 独立审查抓出 3 个高价值盲区：① `U2.toml` 原写“物理复制/实物 ETF”会让商品期货型综合大宗商品槽位定义自相矛盾；② 忽略了非美无税收协定居民的 **30% 股息预扣税（~0.42%/年）** 在本金超 3,000 美元后实际大于 IBKR 佣金 1–8 倍，且 6 万美元触发美国遗产税门槛；③ FRED 2024 条款其实禁止用于任何软件开发（改用联储理事会 DDP H.15 公有领域），Tiingo 2026-11-05 第 1.6(a)-(c)/1.7 亦比初读更严，且 U2 金库受设计期知识污染不能算 Track A 盲检。本轮已一次性全部修正。
+- `U2.toml` 的 `confirmation.start = 2016-01-01` 覆盖了第二代 `myquant` 用过的 4 个 `tradfi`/`mixed` 假说族（含 `tradfi.vol-repricing` 末日 `2020-05-15`），必须全部列入 `exposure.families_burned` 且 `burned_through ≥ 2026-11-19` 才能通过 `sqp check` 的 `universe-exposure` 核对。
+
 ## 2026-11-28（PR #31）· Antigravity · G2：落地研究代码子进程隔离沙箱（方案 B）、9 文件全链路 L4 锁与 PR #30 遗留项 P1–P6（决策 0033）
 
 **进展**

@@ -1,0 +1,126 @@
+# 研究宇宙 U2：美国上市跨资产 ETF（决策 0028、0034）。
+# 边界与宏观体制切分在下载任何 U2 价格数据之前冻结；本文件受冻结保护，合并后边界永远不移动。
+# 跨代记账：第二代在传统市场（tradfi + mixed）已计入 10 次试验（registry/inherited/trials.json），
+# U2 的试验次数从 10 次接着算（规则 8）。
+
+id = "U2"
+name = "美国上市跨资产 ETF（长历史、低换手、多体制复利底盘）"
+domain = "tradfi"
+scope = "美国主流交易所上市的非杠杆、非反向、无内嵌杠杆的 ETF（商品类允许直接持有期货；严禁 ETN、以总收益掉期为主要敞口的产品、杠杆/反向 ETF、单股票 ETF 与加密 ETF），分为 12 个正交经济槽位的核心跨资产结构池（Track S 主战场）与含已退市品种的广度横截面池；所有选品均按当时可知的上市时长与未复权全美合并成交额机械生成，不事后挑幸存龙头"
+created = 2026-11-29
+decision = "docs/decisions/0034-u2-etf-first-principles-design.md"
+
+# 永久冻结的四段边界（第一性原理双轨切分，见决策 0034）：
+# - exploration（1993-01-29 起，SPY 上市日，共约 22.9 年）：远古压测期（1993–2004，注：12 槽位至约 2007-02 才全部齐备）
+#   + 跨资产形成与 2008 危机期（2005–2015）；辅以 1926 起 Kenneth French（股票类）与 1990 起美国财政部曲线（及联储 H.15）
+#   作代理压力测试与机制证伪（代理结果单列标注，不与真实 ETF 混算）。
+# - confirmation（2016-01-01 至 2023-12-31，7.98 年 / 实际 2,012 个 NYSE 交易日）：100% 落在现代被动 ETF 与算法套利结构段内，
+#   且完整包含低利率顺风（2016–2019）、流动性闪崩（2020）与高通胀加息/股债正相关翻转（2022–2023）；
+#   未发表新假说走标准盲确认（Track A），已发表经典结构溢价走近现代衰减与体制体检（Track S，不宣称盲 E2）。
+# - vault（2024-01-01 至 2026-11-30，约 2.92 年）：高利率、AI 集中与极高拥挤现代体制。
+#   【金库知识污染声明（S3）】U2 金库仅为“数据访问封存”，不是“知识封存”（设计时已引用 2024–2026 体制特征，且模型与所有者
+#   均知晓该段大致行情）。因此对 Track A 金库不能算“盲检”；对 Track S 仅作“不出大事”的一次性体检；最终样本外证据一律以
+#   2026-12-01 起的前向追踪为准。
+# - forward（2026-12-01 起）：纯未知未来，与 U1 的 H-0009 前向时钟（2026-12-01）对齐。
+
+[segments.exploration]
+start = 1993-01-29
+end = 2015-12-31
+
+[segments.confirmation]
+start = 2016-01-01
+end = 2023-12-31
+
+[segments.vault]
+start = 2024-01-01
+end = 2026-11-30
+
+[segments.forward]
+start = 2026-12-01
+
+# 跨代暴露（由 sqp check 对照 registry/inherited/trials.json 机械核对，不许漏报）：
+# 第二代 myquant 在 2003-01-02 至 2026-11-19 的传统市场/混合数据上跑过以下 4 个假说族（共 10 次试验）。
+# 对这 4 个族，确认集和金库不再算“没见过的数据”，只有 burned_through 之后产生的前向数据才算。
+[exposure]
+families_burned = [
+  "macro.fomc-event",
+  "macro.publication-lag",
+  "tradfi.credit-spread-lead",
+  "tradfi.vol-repricing",
+]
+burned_through = 2026-11-19
+
+# 文献与预训练语言模型暴露声明（决策 0014、0016、0034）：
+# 下列经典结构性风险溢价与风格因子族截至 2026-11 已被学术界广泛发表，在历史段上均不算“盲检验”。
+# 它们一律归入 Track S（结构性风险溢价与组合工程）：历史段仅用于机制复现、百年/多体制压测、
+# 2016–2023 近现代防衰减体检与小资金成本精算，真实样本外证据来自 2026-12-01 起的前向追踪与自动死亡开关。
+literature_exposed_families = [
+  "tradfi.core-allocation",
+  "tradfi.ts-trend",
+  "tradfi.vol-target",
+  "tradfi.xs-momentum",
+  "tradfi.carry-rates",
+  "tradfi.equity-factors",
+]
+
+# 预先写死的客观体制分栏矩阵（决策 0034 铁律 3，看数据前冻结，禁止事后挑起止日）。
+# 每条体制严格落在单个分段内部（不跨越 exploration/confirmation/vault 边界），与时点接口单段访问规则零冲突：
+[regimes]
+track_long_stress = { start = 1993-01-29, end = 2015-12-31, segment = "exploration", note = "远古与早期跨资产压力测试轨道（12 槽位 ~2007-02 齐备；辅以 1926 起 Kenneth French 股票代理与 1990 起财政部/联储 H.15 债券代理压测，代理单列不与真实 ETF 混算）" }
+track_modern_decay = { start = 2016-01-01, end = 2023-12-31, segment = "confirmation", note = "近现代被动 ETF/算法拥挤轨道（防衰减与 2022 股债双杀体检）" }
+
+[[regimes.matrix]]
+id = "dotcom_bust"
+label = "互联网泡沫破裂与早期单资产期"
+segment = "exploration"
+start = 2000-01-01
+end = 2002-12-31
+track = "stress"
+
+[[regimes.matrix]]
+id = "gfc_liquidity_crisis"
+label = "全球金融危机与通缩流动性冻结"
+segment = "exploration"
+start = 2007-10-01
+end = 2009-06-30
+track = "stress"
+
+[[regimes.matrix]]
+id = "qe_recovery_neg_corr"
+label = "零利率 QE 复苏与股债负相关顺风期（探索段）"
+segment = "exploration"
+start = 2010-01-01
+end = 2015-12-31
+track = "stress"
+
+[[regimes.matrix]]
+id = "low_rate_modern_calm"
+label = "现代被动 ETF 低波顺风与 2018 波动冲击期（确认段）"
+segment = "confirmation"
+start = 2016-01-01
+end = 2019-12-31
+track = "modern"
+
+[[regimes.matrix]]
+id = "covid_shock_stimulus"
+label = "疫情流动性闪崩与财政货币极端刺激（确认段）"
+segment = "confirmation"
+start = 2020-01-01
+end = 2021-12-31
+track = "modern"
+
+[[regimes.matrix]]
+id = "inflation_hike_corr_flip"
+label = "高通胀加息周期与股债正相关双杀期（确认段）"
+segment = "confirmation"
+start = 2022-01-01
+end = 2023-12-31
+track = "modern"
+
+[[regimes.matrix]]
+id = "high_rate_crowded_vault"
+label = "高利率延续与高拥挤现代体制（金库段，未经批准不可读）"
+segment = "vault"
+start = 2024-01-01
+end = 2026-11-30
+track = "vault"
