@@ -17,8 +17,13 @@ read directly from the repository and cross-checked:
 - `mc_seed` is deterministically derived solely from `protocol_sha256` (no caller seed shopping);
 - `segment == "forward"` fails closed until Decision 0030 planned length & once-only lock land.
 
+Gate D (Decision 0041, owner-approved Option A): the HAC t-statistic and HAC DSR use the
+effective long-run variance ratio `max(LRR_Bartlett, LRR_EWC(nu))` with the Lazarus-Lewis-
+Stock-Watson (2018) equal-weighted cosine estimator (`nu` from config), and the mechanism
+tier is additionally denied whenever `LRR_EWC(nu) > mechanism_exception_max_ewc_lrr`.
+
 Internal calculations directly reuse the G3-calibrated primitives:
-- `sqp.research.engine.long_run_ratio`
+- `sqp.research.engine.long_run_ratio` and `sqp.research.engine.ewc_long_run_ratio`
 - `sqp.research.calibration.correlation_matrix`
 - `sqp.research.calibration.effective_trials_from_corr` (`mc_draws` & `confidence_z` from config)
 - `sqp.research.calibration.evaluate_return_series` (`drop_best_periods` from config)
@@ -65,6 +70,8 @@ class ProtocolSpec:
     mechanism_exception_max_lag1_autocorr: float
     mechanism_exception_max_long_run_ratio: float
     mechanism_exception_lrr_bartlett_lags: int
+    ewc_long_run_variance_nu: int
+    mechanism_exception_max_ewc_lrr: float
     deflated_sharpe: float
     pbo_max: float
     cost_multiplier: float
@@ -201,9 +208,10 @@ def load_protocol_spec(path: Path | None = None) -> ProtocolSpec:
         raise ValueError("config/protocol.toml 缺少 [thresholds]、[effective_trials] 或 [segments]")
 
     statistic_basis = _require_str(th, "statistic_basis", "thresholds")
-    if statistic_basis != "bartlett_hac":
+    if statistic_basis != "bartlett_ewc_floor_hac":
         raise ValueError(
-            f"规程要求 statistic_basis 必须为 'bartlett_hac'，实际为 {statistic_basis!r}"
+            f"规程要求 statistic_basis 必须为 'bartlett_ewc_floor_hac'（决策 0041 门禁 D），"
+            f"实际为 {statistic_basis!r}"
         )
 
     t_stat = _require_number(th, "t_stat", "thresholds")
@@ -211,6 +219,8 @@ def load_protocol_spec(path: Path | None = None) -> ProtocolSpec:
     max_lag1 = _require_number(th, "mechanism_exception_max_lag1_autocorr", "thresholds")
     max_lrr = _require_number(th, "mechanism_exception_max_long_run_ratio", "thresholds")
     lrr_lags = _require_int(th, "mechanism_exception_lrr_bartlett_lags", "thresholds")
+    ewc_nu = _require_int(th, "ewc_long_run_variance_nu", "thresholds")
+    max_ewc_lrr = _require_number(th, "mechanism_exception_max_ewc_lrr", "thresholds")
     deflated_sharpe = _require_number(th, "deflated_sharpe", "thresholds")
     pbo_max = _require_number(th, "pbo", "thresholds")
     cost_multiplier = _require_number(th, "cost_multiplier", "thresholds")
@@ -236,6 +246,10 @@ def load_protocol_spec(path: Path | None = None) -> ProtocolSpec:
         raise ValueError("mechanism_exception_max_long_run_ratio 必须严格大于 1.0")
     if lrr_lags < 2:
         raise ValueError("mechanism_exception_lrr_bartlett_lags 至少为 2")
+    if ewc_nu < 4:
+        raise ValueError("ewc_long_run_variance_nu 至少为 4")
+    if max_ewc_lrr <= 1.0:
+        raise ValueError("mechanism_exception_max_ewc_lrr 必须严格大于 1.0")
     if not (0.5 <= deflated_sharpe < 1.0):
         raise ValueError("deflated_sharpe 必须在 [0.5, 1) 之间")
     if not (0.0 < pbo_max <= 1.0):
@@ -280,6 +294,8 @@ def load_protocol_spec(path: Path | None = None) -> ProtocolSpec:
         mechanism_exception_max_lag1_autocorr=max_lag1,
         mechanism_exception_max_long_run_ratio=max_lrr,
         mechanism_exception_lrr_bartlett_lags=lrr_lags,
+        ewc_long_run_variance_nu=ewc_nu,
+        mechanism_exception_max_ewc_lrr=max_ewc_lrr,
         deflated_sharpe=deflated_sharpe,
         pbo_max=pbo_max,
         cost_multiplier=cost_multiplier,
@@ -608,6 +624,8 @@ class ProtocolVerdict:
     lag1_autocorr: float
     long_run_ratio_check: float
     long_run_ratio_check_lags: int
+    ewc_long_run_ratio: float
+    ewc_long_run_variance_nu: int
     effective_trials_total: int
     effective_trials_mc: int
     inherited_trials: int
@@ -646,6 +664,9 @@ class ProtocolVerdict:
             "t_stat": round(self.evaluation.t_stat, 6),
             "t_stat_hac": round(self.evaluation.t_stat_hac, 6),
             "autocorrelation_factor": round(self.evaluation.autocorrelation_factor, 6),
+            "bartlett_long_run_ratio": round(self.evaluation.bartlett_long_run_ratio, 6),
+            "ewc_long_run_ratio": round(self.ewc_long_run_ratio, 6),
+            "ewc_long_run_variance_nu": self.ewc_long_run_variance_nu,
             "lag1_autocorr": round(self.lag1_autocorr, 6),
             "long_run_ratio_check": round(self.long_run_ratio_check, 6),
             "long_run_ratio_check_lags": self.long_run_ratio_check_lags,
@@ -694,7 +715,7 @@ def adjudicate_protocol(
 ) -> ProtocolVerdict:
     """Single production adjudication function governed strictly by `config/protocol.toml`.
 
-    Enforces Decisions 0038 (Conditions A & C) and 0039:
+    Enforces Decisions 0038 (Conditions A & C), 0039 and 0041 (Gate D):
     - Always reads and hashes `config/protocol.toml` directly from disk (no `ProtocolSpec`
       injection); blocks custom `protocol_path` / `repo_root` in production Actions events;
     - Loads `mechanism_exception` and card thresholds strictly from the registered hypothesis
@@ -703,8 +724,9 @@ def adjudicate_protocol(
       `registry/ledger/trials.jsonl`;
     - Enforces sample window length, monotonic dates, segment boundary coverage, max gap,
       and allowed excess/self-financing return basis;
+    - HAC t and HAC DSR use `max(LRR_Bartlett, LRR_EWC(nu))` (Gate D low-frequency floor);
     - Denies `t_stat_with_mechanism` whenever lag-1 autocorrelation > 0.30 OR Bartlett
-      `LRR(20) > 2.0`;
+      `LRR(20) > 2.0` OR `LRR_EWC(nu) > mechanism_exception_max_ewc_lrr`;
     - Deterministically derives MC seed solely from `protocol_sha256`, sorts valid
       peers by hash, and counts degenerate zero-variance peers as independent missing trials;
     - Rejects `segment == "forward"` until Decision 0030 forward rules land (M2);
@@ -904,11 +926,17 @@ def adjudicate_protocol(
     valid_peers_with_hash.sort(key=lambda pair: pair[0])
     valid_peers = [p for _, p in valid_peers_with_hash]
 
-    # Condition C (Decisions 0038 & 0039): lag-1 > 0.30 OR Bartlett LRR(20) > 2.0 blocks 2.5 tier.
+    # Condition C (Decisions 0038 & 0039) + Gate D (Decision 0041): lag-1 > 0.30 OR Bartlett
+    # LRR(20) > 2.0 OR LRR_EWC(nu) > 2.0 blocks the mechanism tier.
     candidate_has_variance = _has_positive_variance(vals)
     lag1 = sample_lag1_autocorr(vals)
     lrr_check = (
         engine.long_run_ratio(vals, spec.mechanism_exception_lrr_bartlett_lags)
+        if candidate_has_variance
+        else 1.0
+    )
+    ewc_lrr = (
+        engine.ewc_long_run_ratio(vals, spec.ewc_long_run_variance_nu)
         if candidate_has_variance
         else 1.0
     )
@@ -926,10 +954,15 @@ def adjudicate_protocol(
                 f"长期方差比 LRR({spec.mechanism_exception_lrr_bartlett_lags}) = "
                 f"{lrr_check:.3f} > {spec.mechanism_exception_max_long_run_ratio:g}"
             )
+        if ewc_lrr > spec.mechanism_exception_max_ewc_lrr:
+            denial_parts.append(
+                f"低频长期方差比 LRR_EWC({spec.ewc_long_run_variance_nu}) = "
+                f"{ewc_lrr:.3f} > {spec.mechanism_exception_max_ewc_lrr:g}"
+            )
         if denial_parts:
             mech_denied_reason = (
-                " 且 ".join(denial_parts)
-                + f"（条件 C / 决策 0039），禁止使用 t ≥ {spec.t_stat_with_mechanism:g} 机制降档，"
+                " 且 ".join(denial_parts) + "（条件 C / 决策 0039 / 决策 0041 门禁 D），"
+                f"禁止使用 t ≥ {spec.t_stat_with_mechanism:g} 机制降档，"
                 f"强制适用默认 t ≥ {spec.t_stat:g}"
             )
             base_t = spec.t_stat
@@ -967,6 +1000,7 @@ def adjudicate_protocol(
         periods_per_year=ppy,
         trials=max(1, total_trials),
         drop_best_periods=spec.drop_best_periods,
+        ewc_nu=spec.ewc_long_run_variance_nu,
     )
 
     failed_gates: list[str] = []
@@ -1014,6 +1048,8 @@ def adjudicate_protocol(
         lag1_autocorr=lag1,
         long_run_ratio_check=lrr_check,
         long_run_ratio_check_lags=spec.mechanism_exception_lrr_bartlett_lags,
+        ewc_long_run_ratio=ewc_lrr,
+        ewc_long_run_variance_nu=spec.ewc_long_run_variance_nu,
         effective_trials_total=total_trials,
         effective_trials_mc=n_eff_mc,
         inherited_trials=inherited_trials,

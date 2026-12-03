@@ -4,13 +4,15 @@
 # 校准证据见 docs/g3-calibration.md（5,000 轮纯合成噪声 × 4 种体制 + 高相关压力 + 5,000 路径止损标定，mc_draws = 4000）。
 
 [thresholds]
-statistic_basis = "bartlett_hac"      # 强制使用肥尾 + Bartlett HAC 口径（禁止未修正 raw_t / dsr_raw 作准入门槛）
-t_stat = 3.0                          # 默认 t_hac 下限（冻结参数 mc_draws=4000 下全部场景最坏 FWER ≤ 1.6%）
-t_stat_with_mechanism = 2.5           # 有明确机制且注册写明理由时可降至此值，须同时满足 deflated_sharpe >= 0.95
+statistic_basis = "bartlett_ewc_floor_hac"  # 强制肥尾 + max(Bartlett, EWC ν=12) 长期方差下限 HAC 口径（门禁 D，所有者选定方案 A）
+t_stat = 3.0                          # 默认 t_hac 下限（冻结参数 mc_draws=4000 + EWC ν=12 下限，慢变 0.50% / 21 阶 AR 误报均 < 3%）
+t_stat_with_mechanism = 2.85          # 有明确机制且注册写明理由时可降至此值（所有者拍板方案 A：慢变 0.50% 与 21 阶 AR 95% 上界全 < 5%，真实 U2 零额外功效损失）
 mechanism_exception_max_lag1_autocorr = 0.30  # 评估频率收益滞后 1 阶自相关 > 0.30（约长期方差比 > 2）时禁止降档，须用 t_stat >= 3.0
 mechanism_exception_max_long_run_ratio = 2.0  # Bartlett LRR(20) > 2.0 时同样禁止降档（拦截滞后 1 阶小但高阶正自相关强的序列，决策 0039）
 mechanism_exception_lrr_bartlett_lags = 20    # 条件 C 长期方差比 Bartlett 滞后阶数（决策 0039）
-deflated_sharpe = 0.95                # 折损夏普 dsr_hac（概率形式）下限；配 t=2.5 在非强自相关体制下最坏 FWER 约 3.2%–3.8% (< 5%)
+ewc_long_run_variance_nu = 12         # 门禁 D：Lazarus-Lewis-Stock-Watson (2018) 低频等权余弦方差下限自由度 ν = 12（封堵 20 阶以外慢变体制漂移）
+mechanism_exception_max_ewc_lrr = 2.0 # 门禁 D：LRR_EWC(12) > 2.0 时同样禁止机制降档，强制适用默认 t_stat >= 3.0
+deflated_sharpe = 0.95                # 折损夏普 dsr_hac（概率形式，采用有效方差下限 max(Bartlett, EWC)）下限
 pbo = 0.10                            # 回测过拟合概率上限（只适用于从多组参数里选优）
 cost_multiplier = 2.0                 # 成本乘以该倍数后，净收益仍须为正
 drop_best_periods = 2                 # 按评估频率去掉收益最好的 2 期后，累计收益仍须为正（若按笔评估须另立定义并补做校准）

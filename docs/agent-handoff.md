@@ -18,6 +18,21 @@
 - 与同轮 **PR #44（门禁 D：所有者已拍板的选项 A `EWC ν = 12` + `t_mech = 2.85`）** 及 **PR #45（门禁 E：E1–E5 + E5 进程外重放裁决）** 合并打包交模型 B 第 15 轮独立复核。
 - 本 PR 合并前继续严格遵守红线：**不下载任何 U2 ETF 日线价格数据**。
 
+## 2026-12-03（PR #44，决策 0041，G4 门禁 D）· Antigravity · 落地所有者选定方案 A：`EWC ν=12` 低频长期方差下限 + `t_stat_with_mechanism = 2.85` + 慢变 0.50% 2,000 轮 CI 回归
+
+**进展**
+- **前置已闭**：PR #41（决策 0039）与 PR #42（决策 0040）已合入 `main@664346f`，关闭决策 0038 条件 A、B、C；已先向所有者提交完整门禁 D 全网格校准对比表（2,000 轮全网格 + 4,000 轮双独立种子复核），所有者明确拍板选定 **方案 A**（`EWC ν=12` + `t_stat_with_mechanism = 2.85` + `mechanism_exception_max_ewc_lrr = 2.0`，不引入 8 分块 IM）。
+- **核心改动（零新增第三方依赖）**：
+  1. `config/protocol.toml`（由 [决策 0041](decisions/0041-gate-d-ewc-variance-floor.md) 显式解锁，**新 SHA-256：`16396eb750ec3a0486831f9f5b84db8e899f250d108038359bd3408f9ab9aa03`**）：`statistic_basis = "bartlett_ewc_floor_hac"`、`t_stat_with_mechanism = 2.85`、`ewc_long_run_variance_nu = 12`、`mechanism_exception_max_ewc_lrr = 2.0`。
+  2. `src/sqp/research/engine.py`：新增 `ewc_long_run_ratio(values, nu)`（LLSW 2018 等权余弦长期方差比，缓存余弦基，强制下限 1.0）。
+  3. `src/sqp/research/calibration.py`：`evaluate_return_series(..., ewc_nu=...)` 用 `max(lrr_bartlett, lrr_ewc)` **同时**折算 `t_stat_hac` 与 `dsr_hac`，并在 `SeriesEvaluation` 中分别保留 `bartlett_long_run_ratio` 与 `ewc_long_run_ratio`。
+  4. `src/sqp/research/verdict.py`：`load_protocol_spec` 强制校验 4 项新配置并拒绝旧 `"bartlett_hac"`；`adjudicate_protocol` 透传 `ewc_nu` 并在机制降档中追加 `LRR_EWC(12) > 2.0` 拦截条件，`ProtocolVerdict` / `to_dict()` 完整留痕。
+  5. 测试与文档：`tests/test_engine.py`、`tests/test_calibration_and_gates.py`、`tests/test_registry.py`、`tests/test_verdict.py` 补齐 EWC 公式核对、慢变正弦波对抗拦截与 `test_production_verdict_slow_drift_fwer_regression_2000_reps`（2,000 轮实跑生产函数，断言 95% Wilson 上界 `< 5%`）；同步更新 `docs/protocol.md` 与 `docs/decisions/README.md`。
+
+**下一步**
+- 本 PR 与 **PR #43（门禁 B′）**、叠在本分支之上的 **PR #45（门禁 E，E1–E5 + E5 进程外重放裁决）** 打包送 **模型 B 第 15 轮统一独立复核**。
+- 待模型 B 签字放行后，若 PR #43 先合入占用 `0041`，则按合并提交规则把 `origin/main` 合入本分支与门禁 E 分支并将决策编号顺延（`0041 → 0042`、`0042 → 0043`）后再合并；在门禁 B′、D、E 全部合并前，继续严守**零下载 U2 ETF 日线价格**与**不出真实受保护分段裁决**两条红线。
+
 ## 2026-12-03（PR #42 终稿，决策 0040，G4 第 2 个 PR）· Antigravity · 修复模型 B 第 12 轮 B1–B2/S1–S5，按第 14 轮 §3.3 合并主分支并顺延改号为 0040（关闭条件 B，立新门禁 B′）
 
 **进展**

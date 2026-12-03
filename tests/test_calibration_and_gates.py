@@ -152,6 +152,45 @@ def test_evaluate_return_series_matches_engine_summarize() -> None:
     assert ev.autocorrelation_factor == pytest.approx(eng["autocorrelation_factor"], rel=1e-7)
     assert ev.positive_quarters == eng["positive_quarters"]
     assert ev.dsr_hac == pytest.approx(_N.cdf(ev.t_stat_hac), abs=1e-12)
+    assert ev.bartlett_long_run_ratio == pytest.approx(eng["autocorrelation_factor"], rel=1e-7)
+    assert ev.ewc_long_run_ratio is None
+
+
+def test_evaluate_return_series_ewc_floor_deflates_both_t_and_dsr() -> None:
+    """Gate D (Decision 0041): `ewc_nu` enforces `max(LRR_Bartlett, LRR_EWC)` on t & DSR."""
+    rng = random.Random(2026)
+    n = 1000
+    drift = [
+        0.0008 + 0.01 * (rng.gauss(0.0, 1.0) + 0.25 * math.sin(2.0 * math.pi * 1.3 * t / n))
+        for t in range(n)
+    ]
+    base = calibration.evaluate_return_series(drift, periods_per_year=252.0, trials=10)
+    floored = calibration.evaluate_return_series(
+        drift, periods_per_year=252.0, trials=10, ewc_nu=12
+    )
+    ewc_lrr = engine.ewc_long_run_ratio(drift, 12)
+    assert ewc_lrr > base.bartlett_long_run_ratio
+    assert floored.ewc_long_run_ratio == pytest.approx(ewc_lrr)
+    assert floored.bartlett_long_run_ratio == pytest.approx(base.bartlett_long_run_ratio)
+    assert floored.autocorrelation_factor == pytest.approx(ewc_lrr)
+    assert floored.t_stat_hac == pytest.approx(floored.t_stat / math.sqrt(ewc_lrr))
+    assert floored.t_stat_hac < base.t_stat_hac
+    assert floored.dsr_hac < base.dsr_hac
+
+    # Flat series with ewc_nu returns 1.0 without error; invalid ewc_nu fails closed.
+    flat = calibration.evaluate_return_series(
+        [0.0] * 20, periods_per_year=252.0, trials=5, ewc_nu=12
+    )
+    assert flat.ewc_long_run_ratio == 1.0
+    assert flat.bartlett_long_run_ratio == 1.0
+    for bad in (0, -2, True, 12.0):
+        with pytest.raises(ValueError, match="ewc_nu"):
+            calibration.evaluate_return_series(
+                drift,
+                periods_per_year=252.0,
+                trials=5,
+                ewc_nu=bad,  # type: ignore[arg-type]
+            )
 
 
 def test_pure_noise_calibration_deterministic_and_controlled_fpr() -> None:
@@ -726,9 +765,11 @@ def test_protocol_toml_g3_freeze_complete_and_wired() -> None:
 
     # Core G3 calibrated thresholds & effective trials method (S1, S2, S3, S7, Condition C).
     th = proto["thresholds"]
-    assert th["statistic_basis"] == "bartlett_hac"
+    assert th["statistic_basis"] == "bartlett_ewc_floor_hac"
     assert th["t_stat"] == pytest.approx(3.0)
-    assert th["t_stat_with_mechanism"] == pytest.approx(2.5)
+    assert th["t_stat_with_mechanism"] == pytest.approx(2.85)
+    assert th["ewc_long_run_variance_nu"] == 12
+    assert th["mechanism_exception_max_ewc_lrr"] == pytest.approx(2.0)
     assert th["mechanism_exception_max_lag1_autocorr"] == pytest.approx(0.30)
     assert th["deflated_sharpe"] == pytest.approx(0.95)
     assert "deflated_sharpe_recommended_with_mechanism" not in th

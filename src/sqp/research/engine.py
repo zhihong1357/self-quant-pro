@@ -34,8 +34,10 @@ out as 1e-17) must not change a result's fingerprint.
 
 from __future__ import annotations
 
+import functools
 import itertools
 import math
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 
 import polars as pl
@@ -329,6 +331,44 @@ def long_run_ratio(values: list[float], lags: int) -> float:
         cov = sum(centred[i] * centred[i - k] for i in range(k, n)) / n
         total += 2 * (1 - k / (lags + 1)) * cov
     return max(1.0, total / plain)
+
+
+@functools.lru_cache(maxsize=32)
+def _ewc_cosine_basis(n: int, nu: int) -> tuple[tuple[float, ...], ...]:
+    """Orthonormal low-frequency cosine basis rows for Lazarus-Lewis-Stock-Watson (2018) EWC."""
+    pi_over_n = math.pi / n
+    return tuple(
+        tuple(math.cos(pi_over_n * j * (t + 0.5)) for t in range(n)) for j in range(1, nu + 1)
+    )
+
+
+def ewc_long_run_ratio(values: Sequence[float], nu: int) -> float:
+    """Low-frequency Equal-Weighted Cosine (EWC) long-run variance ratio (LLSW 2018, Gate D).
+
+    Projects demeaned returns onto the first `nu` orthogonal low-frequency cosine waves
+    (capturing slow drift / regime persistence beyond Bartlett's finite lag window) and
+    returns `max(1.0, omega2_ewc / plain_var)`. Never below 1.0 so negative dependence
+    cannot inflate Sharpe ratios or t-statistics.
+    """
+    if isinstance(nu, bool) or not isinstance(nu, int) or nu < 1:
+        raise ValueError("EWC 自由度 nu 必须是正整数")
+    n = len(values)
+    if n < 4:
+        raise ValueError(f"只有 {n} 期，至少要 4 期才能计算 EWC 长期方差比")
+    vals = [float(v) for v in values]
+    mean = sum(vals) / n
+    centred = [v - mean for v in vals]
+    ss = math.sumprod(centred, centred)
+    if max(vals) == min(vals) or ss <= 1e-24 * n * max(1.0, mean * mean):
+        return 1.0
+    nu_eff = min(nu, n - 1)
+    basis = _ewc_cosine_basis(n, nu_eff)
+    proj_sq_sum = 0.0
+    for row in basis:
+        proj = math.sumprod(centred, row)
+        proj_sq_sum += proj * proj
+    ratio = (2.0 * proj_sq_sum) / (nu_eff * ss)
+    return max(1.0, ratio)
 
 
 def summarize(periods: pl.DataFrame, *, column: str = "net", periods_per_year: float) -> dict:
