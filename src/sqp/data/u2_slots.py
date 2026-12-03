@@ -43,7 +43,9 @@ _CANON_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.-]{0,15}$")
 _WHITESPACE_RE = re.compile(r"\s+")
 _DASH_RE = re.compile(r"[\u2010-\u2015\u2212]")
+_TRADEMARK_RE = re.compile(r"[\u00ae\u2122\u2120]")  # ®, ™, ℠ (strip BEFORE NFKC!)
 _EXPECTED_MATURITY_BASIS = "target_index_range_midpoint_or_25_for_20plus"
+_EXPECTED_INCEPTION_DATE_BASIS = "first_us_exchange_trading_day"
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -69,18 +71,20 @@ def _canon_exchange(text: str) -> str:
 
 
 def normalize_benchmark_index_name(text: str) -> str:
-    """Strictly normalize an official benchmark index full name for exact matching (S5).
+    """Strictly normalize an official benchmark index full name for exact matching (S5 + B'-2).
 
-    Rejects invisible Unicode control/format characters (e.g. zero-width spaces), collapses
-    whitespace, normalizes typographic dashes to ASCII '-', and casefolds. Never strips
-    style/factor modifiers (e.g. 'Growth', 'Momentum', 'Value').
+    Rejects invisible Unicode control/format characters (e.g. zero-width spaces), strips
+    registered/trademark/service-mark symbols (®, ™, ℠) BEFORE NFKC so ™/℠ never expand into
+    literal 'tm'/'sm', normalizes typographic dashes to ASCII '-', collapses whitespace, and
+    casefolds. Never strips style/factor modifiers (e.g. 'Growth', 'Momentum', 'Value').
     """
     if not isinstance(text, str):
         raise ValueError("基准指数全名必须是字符串")
     for ch in text:
         if unicodedata.category(ch) in ("Cf", "Cc", "Cs"):
             raise ValueError(f"基准指数全名包含非法不可见或控制字符：{text!r}")
-    norm = unicodedata.normalize("NFKC", text)
+    stripped = _TRADEMARK_RE.sub("", text)
+    norm = unicodedata.normalize("NFKC", stripped)
     norm = _DASH_RE.sub("-", norm)
     norm = _WHITESPACE_RE.sub(" ", norm).strip().casefold()
     if not norm:
@@ -113,6 +117,7 @@ class EligibilityRules:
     allow_single_stock: bool
     allow_crypto: bool
     maturity_basis: str
+    inception_date_basis: str
 
 
 @dataclass(frozen=True)
@@ -162,10 +167,15 @@ class U2SlotTable:
 class EtfMetadata:
     """Point-in-time product metadata interval from an ETF master list (including delisted ETFs).
 
-    Supports time-varying metadata (S1): multiple non-overlapping records may exist for the
-    same `symbol` with distinct `[valid_from, valid_to]` windows (e.g. exchange migration from
-    AMEX to NYSE_ARCA, benchmark index change, or conversion to a leveraged/disqualified fund).
-    Provide `benchmark_family` and/or exact `benchmark_index_name` (validated strictly via S5).
+    - `inception_date` (B'-4): MUST be the first trading day on a US exchange (e.g. 1993-01-29
+      for SPY, NOT trust formation date 1993-01-22).
+    - `benchmark_index_name` (B'-3): REQUIRED in production metadata so benchmark family is always
+      derived through the frozen canonical full-name registry; direct `benchmark_family`-only
+      classification is rejected by default (`allow_direct_family_id=False`).
+    - Time-varying intervals (S1 + B'-5): multiple non-overlapping records may exist for the same
+      `symbol` with `[valid_from, valid_to]` windows (e.g. AMEX -> NYSE_ARCA migration or index
+      change), and MUST cover every trading day continuously from `inception_date` through
+      `delist_date` (or end of run) without gaps.
     """
 
     symbol: str
@@ -283,6 +293,12 @@ def load_u2_slot_table(
             f"eligibility.maturity_basis 必须为 {_EXPECTED_MATURITY_BASIS!r}，"
             f"实际为 {maturity_basis!r}"
         )
+    inception_date_basis = str(el.get("inception_date_basis", "")).strip()
+    if inception_date_basis != _EXPECTED_INCEPTION_DATE_BASIS:
+        raise ValueError(
+            f"eligibility.inception_date_basis 必须为 {_EXPECTED_INCEPTION_DATE_BASIS!r}，"
+            f"实际为 {inception_date_basis!r}"
+        )
 
     allowed_structures = frozenset(
         _canon_id(x, field_name="structure") for x in el["allowed_structures"]
@@ -307,6 +323,7 @@ def load_u2_slot_table(
         allow_single_stock=bool(el["allow_single_stock"]),
         allow_crypto=bool(el["allow_crypto"]),
         maturity_basis=maturity_basis,
+        inception_date_basis=inception_date_basis,
     )
     if not math.isclose(eligibility.required_leverage_factor, 1.0, abs_tol=1e-9):
         raise ValueError("U2 仅允许 1.0 倍非杠杆产品")
@@ -536,25 +553,30 @@ def _resolve_meta_benchmark_family(
     tbl: U2SlotTable,
     *,
     unmatched_log: list[str] | None = None,
+    allow_direct_family_id: bool = False,
 ) -> str | None:
-    if meta.benchmark_family is None and meta.benchmark_index_name is None:
-        raise ValueError(f"{meta.symbol} 必须提供 benchmark_family 或 benchmark_index_name")
-    from_name: str | None = None
-    if meta.benchmark_index_name is not None:
-        from_name = resolve_benchmark_family(
-            meta.benchmark_index_name, tbl, unmatched_log=unmatched_log
-        )
+    if meta.benchmark_index_name is None:
+        if not allow_direct_family_id:
+            raise ValueError(
+                f"产品 {meta.symbol!r} 生产元数据必须提供 benchmark_index_name"
+                "（禁止绕过冻结名称表仅填 benchmark_family；直接填族 ID 仅限测试显式开启）"
+            )
+        if meta.benchmark_family is None:
+            raise ValueError(f"{meta.symbol} 必须提供 benchmark_family 或 benchmark_index_name")
+        return _canon_id(meta.benchmark_family, field_name="benchmark_family")
+
+    from_name = resolve_benchmark_family(
+        meta.benchmark_index_name, tbl, unmatched_log=unmatched_log
+    )
     if meta.benchmark_family is not None:
         fam_direct = _canon_id(meta.benchmark_family, field_name="benchmark_family")
-        if meta.benchmark_index_name is not None:
-            if from_name is None:
-                return None
-            if from_name != fam_direct:
-                raise ValueError(
-                    f"{meta.symbol} 的 benchmark_family ({fam_direct!r}) "
-                    f"与 benchmark_index_name ({meta.benchmark_index_name!r} -> {from_name!r}) 冲突"
-                )
-        return fam_direct
+        if from_name is None:
+            return None
+        if from_name != fam_direct:
+            raise ValueError(
+                f"{meta.symbol} 的 benchmark_family ({fam_direct!r}) "
+                f"与 benchmark_index_name ({meta.benchmark_index_name!r} -> {from_name!r}) 冲突"
+            )
     return from_name
 
 
@@ -662,16 +684,25 @@ def classify_etf_slot(
     table: U2SlotTable | None = None,
     *,
     unmatched_log: list[str] | None = None,
+    allow_direct_family_id: bool = False,
 ) -> str | None:
     """Mechanically classify an ETF into its unique U2 slot, or None if ineligible/outside pool.
 
-    Fails closed (`ValueError`) if a product matches more than one slot or if a Treasury
-    product matching a maturity-banded slot family is missing `maturity_years` (B2a).
+    Fails closed (`ValueError`) if:
+    - Production metadata omits `benchmark_index_name` (`allow_direct_family_id=False`, B'-3);
+    - A product matches more than one slot;
+    - A Treasury product matching a maturity-banded slot family is missing/conflicts on
+      `maturity_years` (B2a).
     """
     tbl = table if table is not None else load_u2_slot_table()
     if not _passes_global_eligibility(meta, tbl.eligibility):
         return None
-    resolved_family = _resolve_meta_benchmark_family(meta, tbl, unmatched_log=unmatched_log)
+    resolved_family = _resolve_meta_benchmark_family(
+        meta,
+        tbl,
+        unmatched_log=unmatched_log,
+        allow_direct_family_id=allow_direct_family_id,
+    )
     if resolved_family is None:
         return None
     matches = [
@@ -714,6 +745,7 @@ def _build_symbol_intervals(
     tbl: U2SlotTable,
     *,
     unmatched_log: list[str] | None = None,
+    allow_direct_family_id: bool = False,
 ) -> tuple[dict[str, tuple[_MetaInterval, ...]], dict[str, date], dict[str, date | None]]:
     grouped: dict[str, list[_MetaInterval]] = {}
     inception_by_sym: dict[str, date] = {}
@@ -721,7 +753,12 @@ def _build_symbol_intervals(
 
     for m in metadata:
         sym = _canon_symbol(m.symbol)
-        slot = classify_etf_slot(m, tbl, unmatched_log=unmatched_log)
+        slot = classify_etf_slot(
+            m,
+            tbl,
+            unmatched_log=unmatched_log,
+            allow_direct_family_id=allow_direct_family_id,
+        )
         eff_from = m.valid_from if m.valid_from is not None else m.inception_date
         eff_to = m.valid_to
         if eff_from < m.inception_date:
@@ -751,6 +788,59 @@ def _build_symbol_intervals(
     return ordered, inception_by_sym, delist_by_sym
 
 
+def _validate_interval_continuity(
+    intervals_by_sym: Mapping[str, tuple[_MetaInterval, ...]],
+    inception_by_sym: Mapping[str, date],
+    delist_by_sym: Mapping[str, date | None],
+    ever_slot_syms: set[str],
+    dates: list[date],
+) -> None:
+    """Enforce contiguous metadata coverage without trading-day gaps (B'-5).
+
+    Every slot member must start at `inception_date`, and every symbol's intervals must cover
+    every trading day `t` in `[max(dates[0], inception_date), delist_date)` (or through
+    `dates[-1]` if not delisted). Any missing trading day raises `ValueError` instead of
+    silently disqualifying an incumbent.
+    """
+    for sym in sorted(ever_slot_syms):
+        ivs = intervals_by_sym[sym]
+        inc_d = inception_by_sym[sym]
+        if ivs[0].valid_from > inc_d:
+            raise ValueError(
+                f"产品 {sym!r} 的元数据区间起点 ({ivs[0].valid_from}) 晚于上市日 ({inc_d})，"
+                "存在起点缺口"
+            )
+
+    for sym in sorted(intervals_by_sym):
+        ivs = intervals_by_sym[sym]
+        inc_d = inception_by_sym[sym]
+        del_d = delist_by_sym[sym]
+        start_i = bisect.bisect_left(dates, max(dates[0], inc_d))
+        end_i = bisect.bisect_left(dates, del_d) if del_d is not None else len(dates)
+        if start_i >= end_i:
+            continue
+        pos = start_i
+        for iv in ivs:
+            if iv.valid_to is not None and iv.valid_to < dates[pos]:
+                continue
+            if iv.valid_from > dates[pos]:
+                raise ValueError(
+                    f"产品 {sym!r} 的元数据区间在交易日 {dates[pos]} 存在缺口"
+                    f"（直到 {iv.valid_from} 才恢复覆盖；若真实丧失资格须显式记录不匹配分类段）"
+                )
+            if iv.valid_to is None:
+                pos = end_i
+                break
+            pos = min(end_i, bisect.bisect_right(dates, iv.valid_to))
+            if pos >= end_i:
+                break
+        if pos < end_i:
+            raise ValueError(
+                f"产品 {sym!r} 的元数据区间在交易日 {dates[pos]} 提前终止"
+                "（未连续覆盖至退市日或运行终点）"
+            )
+
+
 def _active_interval(intervals: Sequence[_MetaInterval], t: date) -> _MetaInterval | None:
     for iv in intervals:
         if iv.valid_from <= t and (iv.valid_to is None or t <= iv.valid_to):
@@ -767,12 +857,16 @@ def select_slot_leaders(
     output_from: date | None = None,
     table: U2SlotTable | None = None,
     unmatched_log: list[str] | None = None,
+    allow_direct_family_id: bool = False,
 ) -> tuple[SlotLeadershipDecision, ...]:
     """Deterministically select point-in-time slot leaders across `trading_dates`.
 
-    Path-independent & strictly causal (B1 + S1 + S2):
+    Path-independent & strictly causal (B1 + S1 + S2 + B'-3..B'-5):
     - State machine MUST start at or before `table.universe_start_date` (1993-01-29) and at or
-      before every member's `inception_date`; use `output_from` to slice output windows cleanly;
+      before every slot member's `inception_date` (first US exchange trading day, B'-4;
+      ineligible/out-of-slot products with earlier inception dates do not abort selection);
+    - Production metadata MUST provide `benchmark_index_name` (`allow_direct_family_id=False`,
+      B'-3) and cover every active trading day contiguously without gaps (B'-5);
     - Seasoning counts trading-calendar days from `inception_date` through `t` (`>= 252`);
     - Evaluates dynamic point-in-time metadata intervals (`valid_from`/`valid_to`) on every day `t`,
       forcing immediate switch (`forced_disqualification`) if an incumbent loses slot eligibility;
@@ -802,13 +896,11 @@ def select_slot_leaders(
         )
 
     intervals_by_sym, inception_by_sym, delist_by_sym = _build_symbol_intervals(
-        metadata, tbl, unmatched_log=unmatched_log
+        metadata,
+        tbl,
+        unmatched_log=unmatched_log,
+        allow_direct_family_id=allow_direct_family_id,
     )
-
-    # B1: Refuse runs starting after any member's inception_date.
-    for sym, inc_d in inception_by_sym.items():
-        if dates[0] > inc_d:
-            raise ValueError(f"产品 {sym!r} 上市日 ({inc_d}) 早于 trading_dates 起点 ({dates[0]})")
 
     # Track every symbol that enters `canon_slot` in at least one metadata interval.
     ever_slot_syms = {
@@ -816,6 +908,19 @@ def select_slot_leaders(
         for sym, ivs in intervals_by_sym.items()
         if any(iv.classified_slot == canon_slot for iv in ivs)
     }
+
+    # B1 + B'-4: Refuse runs starting after any slot member's inception_date (first US exchange
+    # trading day). Ineligible or out-of-slot products (e.g. a 1990 CEF) do not abort selection.
+    for sym in sorted(ever_slot_syms):
+        inc_d = inception_by_sym[sym]
+        if dates[0] > inc_d:
+            raise ValueError(f"产品 {sym!r} 上市日 ({inc_d}) 早于 trading_dates 起点 ({dates[0]})")
+
+    # B'-5: Reject any trading-day coverage gap across metadata intervals.
+    _validate_interval_continuity(
+        intervals_by_sym, inception_by_sym, delist_by_sym, ever_slot_syms, dates
+    )
+
     inception_idx_by_sym = {
         sym: bisect.bisect_left(dates, inception_by_sym[sym]) for sym in ever_slot_syms
     }
@@ -862,11 +967,17 @@ def select_slot_leaders(
         win_start = max(0, idx - win + 1)
         win_dates = dates[win_start : idx + 1]
 
-        # Point-in-time active slot members on date `t` (S1).
+        # Point-in-time active slot members on date `t` (S1 + B'-5 defense-in-depth).
         active_slot_syms: set[str] = set()
         for sym in ever_slot_syms:
             iv = _active_interval(intervals_by_sym[sym], t)
-            if iv is not None and iv.classified_slot == canon_slot:
+            if iv is None:
+                inc_d = inception_by_sym[sym]
+                del_d = delist_by_sym[sym]
+                if inc_d <= t and (del_d is None or t < del_d):
+                    raise ValueError(f"产品 {sym!r} 在交易日 {t} 缺少元数据覆盖")
+                continue
+            if iv.classified_slot == canon_slot:
                 active_slot_syms.add(sym)
 
         # Evaluate all candidates eligible to be elected at close `t` (for `t + 1`).

@@ -28,8 +28,8 @@ def _meta(
     *,
     asset_class: str = "equity",
     region: str = "us",
-    benchmark_family: str | None = "sp_500",
-    benchmark_index_name: str | None = None,
+    benchmark_family: str | None = None,
+    benchmark_index_name: str | None = "S&P 500 Index",
     structure: str = "etf",
     underlying_mechanism: str = "equity_basket",
     exchange: str = "NYSE_ARCA",
@@ -73,10 +73,11 @@ def _meta(
 def test_load_frozen_u2_slot_table_and_fail_closed_protocol_binding(tmp_path: Path) -> None:
     tbl = u2_slots.load_u2_slot_table()
     assert tbl.universe == "U2"
-    assert tbl.version == 1
+    assert tbl.version == 2
     assert tbl.frozen_before_etf_download is True
     assert tbl.universe_start_date == _U2_START
     assert tbl.eligibility.maturity_basis == "target_index_range_midpoint_or_25_for_20plus"
+    assert tbl.eligibility.inception_date_basis == "first_us_exchange_trading_day"
     assert "NYSE_AMERICAN" in tbl.eligibility.allowed_exchanges
     assert tbl.eligibility.exchange_aliases["AMEX"] == "NYSE_AMERICAN"
     assert tbl.eligibility.exchange_aliases["NYSE_ALTERNEXT"] == "NYSE_AMERICAN"
@@ -112,7 +113,7 @@ def test_load_frozen_u2_slot_table_and_fail_closed_protocol_binding(tmp_path: Pa
         not in tbl.slots_by_id["us_investment_grade_credit"].benchmark_families
     )
 
-    # S5: Every slot family has >= 1 exact canonical index full name.
+    # S5 + B'-1: Exact same 64 families (zero new families, zero slot moves).
     all_slot_families = {f for s in tbl.slots for f in s.benchmark_families}
     assert set(tbl.benchmark_index_names) == all_slot_families
     assert len(all_slot_families) == 64
@@ -316,7 +317,7 @@ def test_mechanical_classification_all_12_slots_b2_s4_s5() -> None:
                 "IEI",
                 asset_class="sovereign_bond",
                 underlying_mechanism="sovereign_bond_basket",
-                benchmark_family="ice_us_treasury_3_7y",
+                benchmark_index_name="ICE U.S. Treasury 3-7 Year Index",
                 maturity_years=None,
             ),
             tbl,
@@ -327,7 +328,7 @@ def test_mechanical_classification_all_12_slots_b2_s4_s5() -> None:
                 "IEI",
                 asset_class="sovereign_bond",
                 underlying_mechanism="sovereign_bond_basket",
-                benchmark_family="ice_us_treasury_3_7y",
+                benchmark_index_name="ICE U.S. Treasury 3-7 Year Index",
                 maturity_years=3.0,  # lower-bound mistake -> loud error!
             ),
             tbl,
@@ -371,7 +372,7 @@ def test_mechanical_classification_all_12_slots_b2_s4_s5() -> None:
             region="global",
             structure="etn",
             underlying_mechanism="exchange_traded_futures",
-            benchmark_family="bloomberg_commodity_index",
+            benchmark_index_name="Bloomberg Commodity Index",
             commodity_sectors_count=4,
         ),
         _meta(
@@ -380,7 +381,7 @@ def test_mechanical_classification_all_12_slots_b2_s4_s5() -> None:
             region="global",
             structure="commodity_futures_pool",
             underlying_mechanism="exchange_traded_futures",
-            benchmark_family="bloomberg_commodity_index",
+            benchmark_index_name="Bloomberg Commodity Index",
             commodity_sectors_count=1,
         ),
         _meta(
@@ -389,7 +390,7 @@ def test_mechanical_classification_all_12_slots_b2_s4_s5() -> None:
             region="global",
             structure="etf",
             underlying_mechanism="equity_basket",
-            benchmark_family="lbma_gold_price",
+            benchmark_index_name="LBMA Gold Price PM",
         ),
     ]:
         assert u2_slots.classify_etf_slot(m, tbl) is None
@@ -675,3 +676,532 @@ def test_s2_incumbent_short_halt_does_not_lower_switch_hurdle_and_hysteresis() -
             bars=bars_spike,
         )[:270]
     )
+
+
+def test_b_prime_1_historical_index_names_and_b_prime_2_trademarks() -> None:
+    """B'-1 + B'-2: 1993+ SEC/provider historical names & ®/™/℠ stripping (before NFKC)."""
+    tbl = u2_slots.load_u2_slot_table()
+
+    # B'-2: ®, ™, ℠ stripped BEFORE NFKC (so ™/℠ never expand to 'tm'/'sm').
+    assert u2_slots.normalize_benchmark_index_name("S&P 500® Index") == "s&p 500 index"
+    assert u2_slots.normalize_benchmark_index_name("Russell 2000® Index") == "russell 2000 index"
+    assert (
+        u2_slots.normalize_benchmark_index_name(
+            "DBIQ Optimum Yield Diversified Commodity Index Excess Return™"
+        )
+        == "dbiq optimum yield diversified commodity index excess return"
+    )
+    assert (
+        u2_slots.normalize_benchmark_index_name(
+            "The BofA Merrill Lynch 1-3 Year U.S. Treasury Index℠"
+        )
+        == "the bofa merrill lynch 1-3 year u.s. treasury index"
+    )
+    with pytest.raises(ValueError, match="不能为空"):
+        u2_slots.normalize_benchmark_index_name("®™℠")
+
+    # B'-1: Every Round-14 §3.2 historical rename resolves cleanly into its exact frozen slot!
+    historical_cases = [
+        # Pre-2016 iShares Treasury & TIPS (Lehman -> Barclays Capital -> Barclays -> Bloomberg)
+        (
+            "us_short_treasury_cash",
+            _meta(
+                "SHY",
+                asset_class="sovereign_bond",
+                underlying_mechanism="sovereign_bond_basket",
+                benchmark_index_name="Barclays U.S. 1-3 Year Treasury Bond Index",
+                maturity_years=2.0,
+            ),
+        ),
+        (
+            "us_short_treasury_cash",
+            _meta(
+                "SHY",
+                asset_class="sovereign_bond",
+                underlying_mechanism="sovereign_bond_basket",
+                benchmark_index_name="Lehman Brothers 1-3 Year U.S. Treasury Index",
+                maturity_years=2.0,
+            ),
+        ),
+        (
+            "us_short_treasury_cash",
+            _meta(
+                "TUZ",
+                asset_class="sovereign_bond",
+                underlying_mechanism="sovereign_bond_basket",
+                benchmark_index_name="The BofA Merrill Lynch 1-3 Year U.S. Treasury Index℠",
+                maturity_years=2.0,
+            ),
+        ),
+        (
+            "us_intermediate_treasury",
+            _meta(
+                "IEI",
+                asset_class="sovereign_bond",
+                underlying_mechanism="sovereign_bond_basket",
+                benchmark_index_name="Barclays U.S. 3-7 Year Treasury Bond Index",
+                maturity_years=5.0,
+            ),
+        ),
+        (
+            "us_intermediate_treasury",
+            _meta(
+                "IEF",
+                asset_class="sovereign_bond",
+                underlying_mechanism="sovereign_bond_basket",
+                benchmark_index_name="Barclays U.S. 7-10 Year Treasury Bond Index",
+                maturity_years=8.5,
+            ),
+        ),
+        (
+            "us_intermediate_treasury",
+            _meta(
+                "IEF",
+                asset_class="sovereign_bond",
+                underlying_mechanism="sovereign_bond_basket",
+                benchmark_index_name="Lehman Brothers 7-10 Year U.S. Treasury Index",
+                maturity_years=8.5,
+            ),
+        ),
+        (
+            "us_long_treasury",
+            _meta(
+                "TLH",
+                asset_class="sovereign_bond",
+                underlying_mechanism="sovereign_bond_basket",
+                benchmark_index_name="Barclays U.S. 10-20 Year Treasury Bond Index",
+                maturity_years=15.0,
+            ),
+        ),
+        (
+            "us_long_treasury",
+            _meta(
+                "TLT",
+                asset_class="sovereign_bond",
+                underlying_mechanism="sovereign_bond_basket",
+                benchmark_index_name="Barclays U.S. 20+ Year Treasury Bond Index",
+                maturity_years=25.0,
+            ),
+        ),
+        (
+            "us_long_treasury",
+            _meta(
+                "TLT",
+                asset_class="sovereign_bond",
+                underlying_mechanism="sovereign_bond_basket",
+                benchmark_index_name="Barclays Capital U.S. 20+ Year Treasury Bond Index",
+                maturity_years=25.0,
+            ),
+        ),
+        (
+            "us_long_treasury",
+            _meta(
+                "TLT",
+                asset_class="sovereign_bond",
+                underlying_mechanism="sovereign_bond_basket",
+                benchmark_index_name="Lehman Brothers 20+ Year U.S. Treasury Index",
+                maturity_years=25.0,
+            ),
+        ),
+        (
+            "us_tips",
+            _meta(
+                "TIP",
+                asset_class="inflation_linked_bond",
+                underlying_mechanism="inflation_linked_bond_basket",
+                benchmark_index_name=(
+                    "Barclays U.S. Treasury Inflation Protected Securities (TIPS) Index (Series-L)"
+                ),
+            ),
+        ),
+        (
+            "us_tips",
+            _meta(
+                "TIP",
+                asset_class="inflation_linked_bond",
+                underlying_mechanism="inflation_linked_bond_basket",
+                benchmark_index_name="Lehman Brothers U.S. Treasury Inflation Notes Index",
+            ),
+        ),
+        (
+            "us_tips",
+            _meta(
+                "TIPSX",
+                asset_class="inflation_linked_bond",
+                underlying_mechanism="inflation_linked_bond_basket",
+                benchmark_index_name="Citigroup US Inflation-Linked Securities Index",
+            ),
+        ),
+        # LQD & IG Corporate historical names
+        (
+            "us_investment_grade_credit",
+            _meta(
+                "LQD",
+                asset_class="corporate_bond",
+                underlying_mechanism="corporate_bond_basket",
+                benchmark_index_name="iBoxx $ Liquid Investment Grade Index",
+            ),
+        ),
+        (
+            "us_investment_grade_credit",
+            _meta(
+                "LQD",
+                asset_class="corporate_bond",
+                underlying_mechanism="corporate_bond_basket",
+                benchmark_index_name="GS $ InvesTop Index",
+            ),
+        ),
+        (
+            "us_investment_grade_credit",
+            _meta(
+                "IGCB",
+                asset_class="corporate_bond",
+                underlying_mechanism="corporate_bond_basket",
+                benchmark_index_name="ICE BofAML US Corporate Index",
+            ),
+        ),
+        # Gold pre-2015 London Gold Fix
+        (
+            "gold",
+            _meta(
+                "GLD",
+                asset_class="precious_metal",
+                region="global",
+                structure="physical_bullion_trust",
+                underlying_mechanism="physical_bullion",
+                benchmark_index_name="London P.M. Fix",
+            ),
+        ),
+        # Commodities historical rebrands
+        (
+            "broad_commodities",
+            _meta(
+                "BCIH",
+                asset_class="commodities",
+                region="global",
+                structure="commodity_futures_pool",
+                underlying_mechanism="exchange_traded_futures",
+                benchmark_index_name="Dow Jones-AIG Commodity Index",
+                commodity_sectors_count=4,
+            ),
+        ),
+        (
+            "broad_commodities",
+            _meta(
+                "GSG",
+                asset_class="commodities",
+                region="global",
+                structure="commodity_futures_pool",
+                underlying_mechanism="exchange_traded_futures",
+                benchmark_index_name="Goldman Sachs Commodity Index",
+                commodity_sectors_count=4,
+            ),
+        ),
+        (
+            "broad_commodities",
+            _meta(
+                "DBC",
+                asset_class="commodities",
+                region="global",
+                structure="commodity_futures_pool",
+                underlying_mechanism="exchange_traded_futures",
+                benchmark_index_name=(
+                    "Deutsche Bank Liquid Commodity Index - "
+                    "Optimum Yield Diversified Excess Return™"
+                ),
+                commodity_sectors_count=3,
+            ),
+        ),
+        (
+            "broad_commodities",
+            _meta(
+                "CRBF",
+                asset_class="commodities",
+                region="global",
+                structure="commodity_futures_pool",
+                underlying_mechanism="exchange_traded_futures",
+                benchmark_index_name="Thomson Reuters/Jefferies CRB Index",
+                commodity_sectors_count=4,
+            ),
+        ),
+        (
+            "broad_commodities",
+            _meta(
+                "CRBN",
+                asset_class="commodities",
+                region="global",
+                structure="commodity_futures_pool",
+                underlying_mechanism="exchange_traded_futures",
+                benchmark_index_name="FTSE/CoreCommodity CRB Index",
+                commodity_sectors_count=4,
+            ),
+        ),
+        # Equities & REITs historical rebrands + trademarks
+        (
+            "us_large_cap_equity",
+            _meta("SPY", benchmark_index_name="S&P 500® Index"),
+        ),
+        (
+            "us_small_value_equity",
+            _meta("IWM", benchmark_index_name="Russell 2000® Index"),
+        ),
+        (
+            "us_small_value_equity",
+            _meta("IJS", benchmark_index_name="S&P SmallCap 600/BARRA Value Index"),
+        ),
+        (
+            "developed_ex_us_equity",
+            _meta(
+                "GWL",
+                region="developed_ex_us",
+                benchmark_index_name="S&P/Citigroup World ex-U.S. BMI",
+            ),
+        ),
+        (
+            "us_reits",
+            _meta(
+                "RWR",
+                asset_class="real_estate",
+                underlying_mechanism="equity_reit_basket",
+                benchmark_index_name="Dow Jones Wilshire REIT Index",
+            ),
+        ),
+        (
+            "us_reits",
+            _meta(
+                "VNQ",
+                asset_class="real_estate",
+                underlying_mechanism="equity_reit_basket",
+                benchmark_index_name="MSCI US Investable Market Real Estate 25/50 Transition Index",
+            ),
+        ),
+        (
+            "us_reits",
+            _meta(
+                "NREIT",
+                asset_class="real_estate",
+                underlying_mechanism="equity_reit_basket",
+                benchmark_index_name="NAREIT Equity REIT Index",
+            ),
+        ),
+    ]
+    for expected_slot, m in historical_cases:
+        assert u2_slots.classify_etf_slot(m, tbl) == expected_slot
+
+    # Historical transition across Barclays -> ICE inside select_slot_leaders works seamlessly!
+    dates = _make_trading_dates(300, start=_U2_START)
+    ief_barclays = _meta(
+        "IEF",
+        asset_class="sovereign_bond",
+        underlying_mechanism="sovereign_bond_basket",
+        benchmark_index_name="Barclays U.S. 7-10 Year Treasury Bond Index",
+        maturity_years=8.5,
+        inception_date=dates[0],
+        valid_from=dates[0],
+        valid_to=dates[269],
+    )
+    ief_ice = _meta(
+        "IEF",
+        asset_class="sovereign_bond",
+        underlying_mechanism="sovereign_bond_basket",
+        benchmark_index_name="ICE U.S. Treasury 7-10 Year Bond Index",
+        maturity_years=8.5,
+        inception_date=dates[0],
+        valid_from=dates[270],
+        valid_to=None,
+    )
+    ief_bars = [u2_slots.UnadjustedBar(d, "IEF", 100.0, 1_000_000.0) for d in dates]
+    dec = u2_slots.select_slot_leaders(
+        slot_id="us_intermediate_treasury",
+        trading_dates=dates,
+        metadata=[ief_barclays, ief_ice],
+        bars=ief_bars,
+    )
+    assert dec[251].leader_symbol == "IEF"
+    assert dec[270].leader_symbol == "IEF"
+    assert dec[270].switch_reason == "none"
+
+
+def test_b_prime_3_forbids_direct_benchmark_family_bypass_in_production() -> None:
+    """B'-3: Production metadata MUST supply benchmark_index_name; direct family ID is blocked."""
+    tbl = u2_slots.load_u2_slot_table()
+    # Attack from Round 14 §3.2 B'-3: tag an S&P 500 Growth ETF with benchmark_family='sp_500'
+    # and omit benchmark_index_name -> MUST raise ValueError in production mode!
+    bypass_meta = _meta(
+        "SPYG",
+        benchmark_family="sp_500",
+        benchmark_index_name=None,
+    )
+    with pytest.raises(ValueError, match="生产元数据必须提供 benchmark_index_name"):
+        u2_slots.classify_etf_slot(bypass_meta, tbl)
+
+    dates = _make_trading_dates(260, start=_U2_START)
+    with pytest.raises(ValueError, match="生产元数据必须提供 benchmark_index_name"):
+        u2_slots.select_slot_leaders(
+            slot_id="us_large_cap_equity",
+            trading_dates=dates,
+            metadata=[bypass_meta],
+            bars=[],
+        )
+
+    # Supplying benchmark_family='sp_500' WITH unmatched index name still excludes cleanly.
+    sneaky_growth = _meta(
+        "SPYG",
+        benchmark_family="sp_500",
+        benchmark_index_name="S&P 500 Growth Index",
+    )
+    assert u2_slots.classify_etf_slot(sneaky_growth, tbl) is None
+
+    # Explicit test-only opt-in works only when allow_direct_family_id=True.
+    assert (
+        u2_slots.classify_etf_slot(bypass_meta, tbl, allow_direct_family_id=True)
+        == "us_large_cap_equity"
+    )
+
+
+def test_b_prime_4_inception_date_check_scoped_to_slot_members_only() -> None:
+    """B'-4: Pre-1993 ineligible/out-of-slot funds must not abort; slot members still checked."""
+    dates = _make_trading_dates(270, start=_U2_START)
+    spy = _meta("SPY", inception_date=dates[0])
+    # Ineligible 1990 closed-end fund (Round 14 §3.2 B'-4b exact scenario) with no index name.
+    cef_1990 = _meta(
+        "OLDCEF",
+        structure="closed_end_fund",
+        inception_date=date(1990, 1, 2),
+        benchmark_index_name=None,
+    )
+    # Valid ETF belonging to a DIFFERENT slot (small cap) with hypothetical pre-1993 inception.
+    other_slot_1992 = _meta(
+        "OLDSML",
+        inception_date=date(1992, 6, 1),
+        benchmark_index_name="Russell 2000 Index",
+    )
+    bars = [u2_slots.UnadjustedBar(d, "SPY", 100.0, 1_000_000.0) for d in dates]
+
+    dec = u2_slots.select_slot_leaders(
+        slot_id="us_large_cap_equity",
+        trading_dates=dates,
+        metadata=[spy, cef_1990, other_slot_1992],
+        bars=bars,
+    )
+    assert dec[251].leader_symbol == "SPY"
+
+    # A member of THIS slot whose inception_date was wrongly recorded as trust formation 1993-01-22
+    # (< first US exchange trading day 1993-01-29) MUST still fail closed!
+    spy_trust_date = _meta("SPY", inception_date=date(1993, 1, 22))
+    with pytest.raises(ValueError, match="早于 trading_dates 起点"):
+        u2_slots.select_slot_leaders(
+            slot_id="us_large_cap_equity",
+            trading_dates=dates,
+            metadata=[spy_trust_date],
+            bars=bars,
+        )
+
+
+def test_b_prime_5_contiguous_metadata_coverage_rejects_gaps() -> None:
+    """B'-5: Any trading-day gap in metadata coverage raises ValueError (no silent switch)."""
+    dates = _make_trading_dates(300, start=_U2_START)
+    bars = [
+        bar
+        for d in dates
+        for bar in (
+            u2_slots.UnadjustedBar(d, "SPY", 100.0, 2_000_000.0),
+            u2_slots.UnadjustedBar(d, "IVV", 100.0, 1_000_000.0),
+        )
+    ]
+    ivv = _meta("IVV", inception_date=dates[0])
+
+    # 1. Exact Round-14 §3.2 B'-5 attack: 1-trading-day gap between AMEX and NYSE Arca intervals!
+    spy_amex_gap = _meta(
+        "SPY",
+        exchange="AMEX",
+        inception_date=dates[0],
+        valid_from=dates[0],
+        valid_to=dates[260],
+    )
+    spy_arca_gap = _meta(
+        "SPY",
+        exchange="NYSE_ARCA",
+        inception_date=dates[0],
+        valid_from=dates[262],  # dates[261] missing!
+        valid_to=None,
+    )
+    with pytest.raises(ValueError, match=f"交易日 {dates[261]} 存在缺口"):
+        u2_slots.select_slot_leaders(
+            slot_id="us_large_cap_equity",
+            trading_dates=dates,
+            metadata=[spy_amex_gap, spy_arca_gap, ivv],
+            bars=bars,
+        )
+
+    # 2. Weekend/holiday boundary between consecutive trading days (Fri -> Mon) MUST pass!
+    fri_idx = next(i for i in range(255, 270) if dates[i].weekday() == 4)
+    assert (dates[fri_idx + 1] - dates[fri_idx]).days == 3  # Fri -> Mon
+    spy_fri = _meta(
+        "SPY",
+        exchange="AMEX",
+        inception_date=dates[0],
+        valid_from=dates[0],
+        valid_to=dates[fri_idx],
+    )
+    spy_mon = _meta(
+        "SPY",
+        exchange="NYSE_ARCA",
+        inception_date=dates[0],
+        valid_from=dates[fri_idx + 1],
+        valid_to=None,
+    )
+    dec_ok = u2_slots.select_slot_leaders(
+        slot_id="us_large_cap_equity",
+        trading_dates=dates,
+        metadata=[spy_fri, spy_mon, ivv],
+        bars=bars,
+    )
+    assert dec_ok[fri_idx].leader_symbol == "SPY"
+    assert dec_ok[fri_idx + 1].leader_symbol == "SPY"
+
+    # 3. Start gap (valid_from > inception_date) MUST fail closed!
+    spy_late_start = _meta(
+        "SPY",
+        inception_date=dates[0],
+        valid_from=dates[1],
+        valid_to=None,
+    )
+    with pytest.raises(ValueError, match="存在起点缺口"):
+        u2_slots.select_slot_leaders(
+            slot_id="us_large_cap_equity",
+            trading_dates=dates,
+            metadata=[spy_late_start],
+            bars=bars,
+        )
+
+    # 4. Premature end before delist_date (or before run end when delist_date is None) MUST fail!
+    spy_early_end = _meta(
+        "SPY",
+        inception_date=dates[0],
+        valid_from=dates[0],
+        valid_to=dates[270],
+        delist_date=None,
+    )
+    with pytest.raises(ValueError, match=f"交易日 {dates[271]} 提前终止"):
+        u2_slots.select_slot_leaders(
+            slot_id="us_large_cap_equity",
+            trading_dates=dates,
+            metadata=[spy_early_end],
+            bars=bars,
+        )
+
+    spy_delist_gap = _meta(
+        "SPY",
+        inception_date=dates[0],
+        delist_date=dates[280],
+        valid_from=dates[0],
+        valid_to=dates[278],  # dates[279] uncovered before delisting!
+    )
+    with pytest.raises(ValueError, match=f"交易日 {dates[279]} 提前终止"):
+        u2_slots.select_slot_leaders(
+            slot_id="us_large_cap_equity",
+            trading_dates=dates,
+            metadata=[spy_delist_gap, ivv],
+            bars=bars,
+        )
