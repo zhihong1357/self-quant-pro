@@ -7,7 +7,7 @@
 universe = "U2"
 version = 1
 frozen_before_etf_download = true
-decision = "docs/decisions/0039-u2-12-slot-membership-freeze.md"
+decision = "docs/decisions/0040-u2-12-slot-membership-freeze.md"
 
 [eligibility]
 # 决策 0034 第 3.1 节 & 模型 B 第 12 轮 B2(a)/(b)：可机械判定的合格产品边界

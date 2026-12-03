@@ -43,4 +43,4 @@
 | [0037](0037-g3-protocol-freeze-and-calibration.md) | G3 规程阈值定稿与 C6 十项确定性门禁参数冻结（基于 5,000 轮纯噪声校准，更新 `config/protocol.toml`） |
 | [0038](0038-g3-accepted.md) | G3 验收，STAGE 进入 G4：附带模型 B 第 10 轮签字三条件（生产裁决接线与回归、下载 U2 ETF 前冻结槽位表、强自相关禁降档） |
 | [0039](0039-verdict-hardening-and-lrr-guard.md) | 加固生产裁决函数并更新 `config/protocol.toml`：补齐高阶自相关 LRR(20) 拦截、注册表与账本硬绑定、零手工注入、确定性种子、暂闭前向裁决，并立真实受保护裁决新硬门禁 D、E |
-| [0039](0039-u2-12-slot-membership-freeze.md) | 冻结 U2 12 槽位机械归属表与无幸存者偏差选品规则（履行决策 0038 条件 B，新增 `config/u2_slots.toml`） |
+| [0040](0040-u2-12-slot-membership-freeze.md) | 冻结 U2 12 槽位机械归属表与无幸存者偏差选品规则（履行决策 0038 条件 B，新增 `config/u2_slots.toml`，并立下载日线前新硬门禁 B′） |
