@@ -45,3 +45,4 @@
 | [0039](0039-verdict-hardening-and-lrr-guard.md) | 加固生产裁决函数并更新 `config/protocol.toml`：补齐高阶自相关 LRR(20) 拦截、注册表与账本硬绑定、零手工注入、确定性种子、暂闭前向裁决，并立真实受保护裁决新硬门禁 D、E |
 | [0040](0040-u2-12-slot-membership-freeze.md) | 冻结 U2 12 槽位机械归属表与无幸存者偏差选品规则（履行决策 0038 条件 B，新增 `config/u2_slots.toml`，并立下载日线前新硬门禁 B′） |
 | [0041](0041-gate-d-ewc-variance-floor.md) | 门禁 D：强制 EWC(ν=12) 低频长期方差下限、`LRR_EWC(12) > 2.0` 禁降档与机制降档线微调至 2.85（所有者选定方案 A，更新 `config/protocol.toml`） |
+| [0042](0042-gate-e-runner-binding-and-replay.md) | 门禁 E：运行器边界输入绑定（E1 冻结交易日历、E2 存储账本序列哈希核对、E3 实算超额收益与 ≤1% 净敞口、E4 `run.py` 唯一裁决入口与 `sqp check` 指纹、E5 全输入内容哈希 + 进程外提交重放替代 E6，明示 §4.3 信任边界） |

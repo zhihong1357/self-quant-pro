@@ -1,0 +1,777 @@
+"""End-to-end & adversarial tests for Gate E (E1-E5 + out-of-process replay, Decision 0042)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import shutil
+import subprocess
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from sqp import cli, config, ledger
+from sqp.data.build import checksum_key
+from sqp.data.pit import IntegrityError
+from sqp.research import calendar, replay, run, trials
+from sqp.research import verdict as verdict_mod
+from sqp.storage import LocalStore
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _git(root: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(root), *args], check=True, capture_output=True, text=True
+    )
+    return proc.stdout.strip()
+
+
+def _merge(root: Path, msg: str = "merge") -> str:
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", msg, "--allow-empty")
+    _git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+    return _git(root, "rev-parse", "HEAD")
+
+
+def _write_treasury_rf_store(
+    store: LocalStore,
+    *,
+    start_year: int,
+    end_year: int,
+    annual_rate: float = 0.04,
+) -> None:
+    """Populate checksum-verified `datasets/us-treasury/ust-par-yield-curve/v1/` Parquet parts."""
+    for year in range(start_year, end_year + 1):
+        dates: list[date] = []
+        series: list[str] = []
+        values: list[float] = []
+        knowables: list[datetime] = []
+        cur = date(year, 1, 1)
+        end = date(year, 12, 31)
+        while cur <= end:
+            if cur.weekday() < 5:
+                dates.append(cur)
+                series.append("3 Mo")
+                values.append(annual_rate)
+                knowables.append(
+                    datetime(cur.year, cur.month, cur.day, tzinfo=UTC) + timedelta(days=1)
+                )
+            cur += timedelta(days=1)
+        df = pl.DataFrame(
+            {
+                "date": dates,
+                "series": series,
+                "value": values,
+                "knowable_time": pl.Series(knowables).cast(pl.Datetime("us", "UTC")),
+            }
+        )
+        buf = io.BytesIO()
+        df.write_parquet(buf)
+        raw = buf.getvalue()
+        pq_key = f"datasets/us-treasury/ust-par-yield-curve/v1/{year}.r01.parquet"
+        store.put(pq_key, raw)
+        store.put(
+            checksum_key(pq_key),
+            ledger.canonical(
+                {"key": pq_key, "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+            ),
+        )
+        store.put(
+            pq_key.removesuffix(".parquet") + ".inputs.json",
+            ledger.canonical({"part": pq_key, "inputs": [f"raw/us-treasury/{year}.csv"]}),
+        )
+
+
+_GATE_E_STUDY_CODE = """
+from __future__ import annotations
+
+import math
+import random
+from datetime import date, timedelta
+
+from sqp.research.studies import SECTIONS, Outcome
+
+
+def _daily_dates(
+    start_iso: str, end_iso: str, nyse_holidays: list[str], weekdays_only: bool
+) -> list[str]:
+    hols = set(nyse_holidays)
+    out = []
+    cur = date.fromisoformat(start_iso)
+    end = date.fromisoformat(end_iso)
+    while cur <= end:
+        if (not weekdays_only) or (cur.weekday() < 5 and cur.isoformat() not in hols):
+            out.append(cur.isoformat())
+        cur += timedelta(days=1)
+    return out
+
+
+def run(pit, params):
+    full = {s: "Gate E test section" for s in SECTIONS}
+    mode = params["mode"]
+    dates = params["dates"]
+    n = len(dates)
+    rng = random.Random(params["seed"])
+    drift = float(params["drift"])
+    vol = float(params["vol"])
+    rets = [drift + vol * rng.gauss(0.0, 1.0) for _ in range(n)]
+
+    if mode == "self_reported_verdict":
+        return Outcome(metrics={"n": n}, sections=full, verdict="通过")
+
+    if mode == "missing_adjudication":
+        return Outcome(metrics={"n": n}, sections=full, verdict=None, adjudication=None)
+
+    if mode == "sf_ok":
+        adj = {
+            "return_basis": "self_financing_long_short",
+            "evaluation_frequency": params.get("freq", "daily"),
+            "return_dates": dates,
+            "returns": rets,
+            "stressed_cost_returns": [r - 0.0001 for r in rets],
+            "stressed_cost_multiplier": 2.0,
+            "param_perturbation_sign_preserved": True,
+            "net_exposures": [params.get("net_exp", 0.002)] * n,
+        }
+        if "pbo" in params:
+            adj["pbo"] = params["pbo"]
+        return Outcome(metrics={"n": n}, sections=full, verdict=None, adjudication=adj)
+
+    if mode == "excess_ok":
+        adj = {
+            "return_basis": "excess_over_risk_free",
+            "evaluation_frequency": params.get("freq", "daily"),
+            "return_dates": dates,
+            "total_returns": rets,
+            "stressed_cost_total_returns": [r - 0.0001 for r in rets],
+            "stressed_cost_multiplier": 2.0,
+            "param_perturbation_sign_preserved": True,
+        }
+        if "pbo" in params:
+            adj["pbo"] = params["pbo"]
+        return Outcome(metrics={"n": n}, sections=full, verdict=None, adjudication=adj)
+
+    if mode == "excess_presubtracted_cheat":
+        adj = {
+            "return_basis": "excess_over_risk_free",
+            "evaluation_frequency": "daily",
+            "return_dates": dates,
+            "returns": rets,
+            "stressed_cost_returns": rets,
+            "stressed_cost_multiplier": 2.0,
+            "param_perturbation_sign_preserved": True,
+        }
+        return Outcome(metrics={"n": n}, sections=full, verdict=None, adjudication=adj)
+
+    raise ValueError(f"unknown mode {mode}")
+"""
+
+
+def _build_full_git_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str]:
+    """Create a self-contained git repo (src/, config/, registry/) for E4/E5 replay tests."""
+    repo = tmp_path / "fullrepo"
+    repo.mkdir()
+    shutil.copytree(ROOT / "src", repo / "src")
+    shutil.copytree(ROOT / "config", repo / "config")
+    for sub in (
+        "registry/universes",
+        "registry/hypotheses",
+        "registry/inherited",
+        "registry/ledger",
+    ):
+        (repo / sub).mkdir(parents=True)
+    shutil.copy(ROOT / "registry/universes/U1.toml", repo / "registry/universes/U1.toml")
+    shutil.copy(ROOT / "registry/universes/U2.toml", repo / "registry/universes/U2.toml")
+    (repo / "registry/inherited/trials.json").write_text(
+        json.dumps(
+            {
+                "summary": {"counted_by_domain": {"tradfi": 0, "crypto": 0}, "families": {}},
+                "records": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    for hid in ("H-9001", "H-9002", "H-9003"):
+        (repo / f"registry/hypotheses/{hid}.toml").write_text(
+            f'id = "{hid}"\n'
+            f'title = "Gate E test {hid}"\n'
+            f'family = "tradfi.gate-e-test"\n'
+            f'universe = "U2"\n'
+            f'status = "registered"\n'
+            f"created = 2026-12-01\n"
+            f'mechanism = "test"\n'
+            f'predictions = ["p"]\n'
+            f'falsification = "f"\n'
+            f"[registration]\n"
+            f"registered_at = 2026-12-01\n"
+            f'segments = ["confirmation"]\n'
+            f"min_effect_sharpe = 1.0\n"
+            f'test_plan = "plan"\n'
+            f'literature_exposure = "none"\n'
+            f"[thresholds]\n"
+            f"t_stat = 3.0\n"
+            f"deflated_sharpe = 0.95\n"
+            f"pbo = 0.10\n"
+            f"cost_multiplier = 2.0\n",
+            encoding="utf-8",
+        )
+    for name in ("approvals.jsonl", "refusals.jsonl", "trials.jsonl"):
+        (repo / "registry/ledger" / name).write_text("", encoding="utf-8")
+
+    # Add study module directly inside repo AND into an importable test package.
+    (repo / "src/sqp/research/studies/gate_e_study.py").write_text(
+        _GATE_E_STUDY_CODE, encoding="utf-8"
+    )
+    pkg_dir = tmp_path / "extpkg" / "gateepkg"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "gate_e_study.py").write_text(_GATE_E_STUDY_CODE, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path / "extpkg"))
+
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "test")
+    _git(repo, "config", "commit.gpgsign", "false")
+    _merge(repo, "initial full repo")
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setattr(verdict_mod, "_REPO_ROOT", repo)
+    monkeypatch.setattr(verdict_mod, "_DEFAULT_PROTOCOL_FILE", repo / config.PROTOCOL_PATH)
+    return repo, "gateepkg"
+
+
+# --- E1: Frozen trading calendars ---------------------------------------------
+
+
+def test_e1_frozen_calendars_exact_counts_and_holidays() -> None:
+    u2_conf = calendar.expected_segment_dates(
+        "nyse_trading_days", date(2016, 1, 1), date(2023, 12, 31), "daily"
+    )
+    assert len(u2_conf) == 2012
+    assert u2_conf[0] == date(2016, 1, 4)
+    assert u2_conf[-1] == date(2023, 12, 29)
+    # Key historical NYSE closures MUST be absent; Dec 31 preceding Sat Jan 1 MUST be present.
+    assert date(2018, 12, 5) not in u2_conf  # Bush mourning day
+    assert date(2022, 6, 20) not in u2_conf  # Juneteenth observed (started 2022)
+    assert date(2021, 6, 18) in u2_conf  # Juneteenth NOT yet a NYSE holiday in 2021
+    assert date(2021, 12, 31) in u2_conf  # 2022-01-01 Saturday NOT observed on Friday Dec 31
+
+    u2_vault = calendar.expected_segment_dates(
+        "nyse_trading_days", date(2024, 1, 1), date(2026, 11, 30), "daily"
+    )
+    assert date(2025, 1, 9) not in u2_vault  # Carter mourning day
+
+    # Historical extraordinary closures in U2 exploration (1993-2015).
+    u2_exp = calendar.expected_segment_dates(
+        "nyse_trading_days", date(1993, 1, 29), date(2015, 12, 31), "daily"
+    )
+    for closed in (
+        date(1994, 4, 27),
+        date(2001, 9, 11),
+        date(2001, 9, 14),
+        date(2004, 6, 11),
+        date(2007, 1, 2),
+        date(2012, 10, 29),
+        date(2012, 10, 30),
+    ):
+        assert closed not in u2_exp
+    assert date(1997, 1, 20) in u2_exp  # MLK Day began on NYSE in 1998
+    assert date(1998, 1, 19) not in u2_exp
+
+    # U1 crypto UTC daily confirmation (2024-02-01..2025-10-31, includes 2024-02-29 leap day).
+    u1_conf = calendar.expected_segment_dates(
+        "crypto_utc_daily", date(2024, 2, 1), date(2025, 10, 31), "daily"
+    )
+    assert len(u1_conf) == 639
+    assert date(2024, 2, 29) in u1_conf
+
+    # Weekly & monthly period ends and frequency validation.
+    u2_monthly = calendar.expected_segment_dates(
+        "nyse_trading_days", date(2016, 1, 1), date(2023, 12, 31), "monthly"
+    )
+    assert len(u2_monthly) == 96
+    assert u2_monthly[0] == date(2016, 1, 29)
+    assert u2_monthly[-1] == date(2023, 12, 29)
+
+    assert calendar.infer_frequency("nyse_trading_days", 252.0) == "daily"
+    assert calendar.infer_frequency("crypto_utc_daily", 365.0) == "daily"
+    assert calendar.infer_frequency("nyse_trading_days", 52.0) == "weekly"
+    assert calendar.infer_frequency("nyse_trading_days", 12.0) == "monthly"
+    with pytest.raises(ValueError, match="标准频率"):
+        calendar.infer_frequency("nyse_trading_days", 365.0)
+
+
+# --- E3: Checksum-verified RF loader & excess return calculation --------------
+
+
+def test_e3_risk_free_loader_pit_accrual_and_checksum_integrity(tmp_path: Path) -> None:
+    store = LocalStore(tmp_path / "rf_store")
+    _write_treasury_rf_store(store, start_year=2015, end_year=2023, annual_rate=0.05)
+
+    u2_dates = list(
+        calendar.expected_segment_dates("nyse_trading_days", date(2016, 1, 1), date(2023, 12, 31))
+    )
+    rf_cfg = calendar.RiskFreeConfig(
+        series_id="us_treasury_3m_cmt",
+        dataset="datasets/us-treasury/ust-par-yield-curve/v1",
+        column="3 Mo",
+        day_count=365.0,
+        max_staleness_days=10,
+    )
+    res = calendar.compute_risk_free_returns(
+        store,
+        rf_cfg,
+        calendar_id="nyse_trading_days",
+        frequency="daily",
+        segment_start=date(2016, 1, 1),
+        return_dates=u2_dates,
+    )
+    assert len(res.returns) == 2012
+    assert len(res.rf_inputs_sha256) == 64
+    # First day 2016-01-04 accrues 4 days from prior trading day 2015-12-31!
+    assert res.returns[0] == pytest.approx(0.05 * (4.0 / 365.0), rel=1e-12)
+    # Second day 2016-01-05 accrues 1 day from 2016-01-04!
+    assert res.returns[1] == pytest.approx(0.05 * (1.0 / 365.0), rel=1e-12)
+    # Sum of accruals over exact 8 years (2015-12-31 to 2023-12-29 = 2920 days) == 0.05 * 2920/365.
+    assert sum(res.returns) == pytest.approx(
+        0.05 * ((date(2023, 12, 29) - date(2015, 12, 31)).days / 365.0), rel=1e-12
+    )
+
+    # Tampering a Parquet file without updating checksum MUST fail closed with IntegrityError!
+    pq_file = store.root / "datasets/us-treasury/ust-par-yield-curve/v1/2018.r01.parquet"
+    pq_file.write_bytes(pq_file.read_bytes() + b"corrupt")
+    with pytest.raises(IntegrityError, match="校验失败"):
+        calendar.compute_risk_free_returns(
+            store,
+            rf_cfg,
+            calendar_id="nyse_trading_days",
+            frequency="daily",
+            segment_start=date(2016, 1, 1),
+            return_dates=u2_dates,
+        )
+
+
+# --- E2 + E3 + E4 + E5: Full runner -> store -> out-of-process commit replay --
+
+
+def test_e2_e3_e4_e5_runner_adjudication_and_out_of_process_commit_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Full end-to-end Gate E test:
+    1. T-0001 (self_financing_long_short) passes through `run.run_trial`;
+    2. T-0002 (excess_over_risk_free, T-bill-like 4.5% total return vs 5.0% Treasury RF) is
+       adjudicated with T-0001 as store-verified peer and FAILS ("不通过") once RF is subtracted;
+    3. Out-of-process `replay_trial` AND CLI `sqp trial replay` verify BOTH T-0001 and T-0002
+       bit-for-bit at their exact recorded `code_commit`, even after working-tree edits;
+    4. Tampering verdict.json (+ forged completed hash), returns.json, peer returns.json, or RF
+       Parquet are ALL caught loud by out-of-process replay!
+    """
+    repo, pkg = _build_full_git_repo(tmp_path, monkeypatch)
+    store = LocalStore(tmp_path / "lake")
+    _write_treasury_rf_store(store, start_year=2015, end_year=2023, annual_rate=0.05)
+
+    u2_dates_iso = [
+        d.isoformat()
+        for d in calendar.expected_segment_dates(
+            "nyse_trading_days", date(2016, 1, 1), date(2023, 12, 31)
+        )
+    ]
+
+    # Register BOTH T-0001 and T-0002 in the SAME commit (tests same-commit timestamp guard!).
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9001",
+            "study": "gate_e_study",
+            "segment": "confirmation",
+            "params": {
+                "mode": "sf_ok",
+                "dates": u2_dates_iso,
+                "seed": 11,
+                "drift": 0.0018,  # strong positive signal (~2.8 annualized Sharpe)
+                "vol": 0.01,
+                "net_exp": 0.004,
+                "pbo": 0.02,
+            },
+            "note": "T-0001 self-financing passing candidate",
+        },
+    )
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9002",
+            "study": "gate_e_study",
+            "segment": "confirmation",
+            "params": {
+                "mode": "excess_ok",
+                "dates": u2_dates_iso,
+                "seed": 22,
+                # T-bill-like 4.5% annualized total return (~0.000178/day) with tiny vol ->
+                # raw t would be huge, but runner subtracts 5.0% Treasury RF -> NEGATIVE excess!
+                "drift": 0.045 / 252.0,
+                "vol": 0.0002,
+                "pbo": 0.02,
+            },
+            "note": "T-0002 T-bill-like total return defeated by E3 runner RF subtraction",
+        },
+    )
+    commit1 = _merge(repo, "register T-0001 and T-0002")
+
+    # 1) Run T-0001 (at this moment T-0002 has not run yet -> missing=1).
+    done1 = run.run_trial(repo, store, "T-0001", package=pkg, isolation="subprocess")
+    assert "判定：通过" in done1.lines
+    comp1 = json.loads(store.get(run.completed_key("T-0001")))
+    assert comp1["verdict"] == "通过"
+    assert comp1["code_commit"] == commit1
+    assert comp1["peer_trials_included"] == []
+    assert len(comp1["verdict_sha256"]) == 64
+
+    # 2) Run T-0002 (automatically loads T-0001 from store, verifies SHA-256, subtracts 5% RF!).
+    done2 = run.run_trial(repo, store, "T-0002", package=pkg, isolation="subprocess")
+    assert "判定：不通过" in done2.lines
+    comp2 = json.loads(store.get(run.completed_key("T-0002")))
+    assert comp2["verdict"] == "不通过"
+    assert comp2["peer_trials_included"] == ["T-0001"]
+    assert comp2["peer_returns_sha256"] == [comp1["returns_sha256"]]
+    assert len(comp2["rf_inputs_sha256"]) == 64
+    vdoc2 = json.loads(store.get(verdict_mod.verdict_key("T-0002")))
+    assert vdoc2["t_stat_hac"] < 0.0  # 4.5% total - 5.0% RF < 0!
+    assert "t_stat_hac" in vdoc2["failed_gates"]
+
+    # 3) Mutate working-tree `config/protocol.toml` (uncommitted!) to prove replay strictly uses
+    #    `git archive <code_commit>` and NEVER reads the working tree!
+    proto_path = repo / config.PROTOCOL_PATH
+    orig_proto = proto_path.read_text(encoding="utf-8")
+    proto_path.write_text(orig_proto.replace("t_stat = 3.0", "t_stat = 9.9"), encoding="utf-8")
+
+    # Out-of-process replay of BOTH T-0001 (even though T-0002 finished after it!) AND T-0002!
+    r1 = replay.replay_trial(repo, store, "T-0001")
+    assert r1.verdict == "通过"
+    assert r1.verdict_sha256 == comp1["verdict_sha256"]
+    assert r1.adjudication_inputs_sha256 == comp1["adjudication_inputs_sha256"]
+
+    r2 = replay.replay_trial(repo, store, "T-0002")
+    assert r2.verdict == "不通过"
+    assert r2.verdict_sha256 == comp2["verdict_sha256"]
+    assert r2.adjudication_inputs_sha256 == comp2["adjudication_inputs_sha256"]
+
+    # CLI `sqp trial replay T-0002` exits 0 and prints fingerprints without any raw metrics!
+    rc = cli.main(["trial", "replay", "T-0002", "--repo", str(repo), "--local", str(store.root)])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "进程外重放一致：T-0002" in out
+    assert comp2["verdict_sha256"] in out
+
+    # Restore clean working tree.
+    proto_path.write_text(orig_proto, encoding="utf-8")
+
+    # 4) Adversarial out-of-process replay tamper matrix!
+    # (a) Simulate in-memory threshold hack during original run (Model B Round-14 §4.2):
+    #     forged verdict.json says "通过" AND completed.json verdict_sha256 matches the forgery!
+    v2_path = store.root / verdict_mod.verdict_key("T-0002")
+    c2_path = store.root / run.completed_key("T-0002")
+    orig_v2 = v2_path.read_bytes()
+    orig_c2 = c2_path.read_bytes()
+    forged_vdoc = dict(vdoc2, passed=True, verdict="通过", failed_gates=[], reasons=[])
+    forged_vbytes = ledger.canonical(forged_vdoc)
+    v2_path.write_bytes(forged_vbytes)
+    forged_comp2 = dict(
+        comp2,
+        verdict="通过",
+        verdict_sha256=hashlib.sha256(forged_vbytes).hexdigest(),
+    )
+    c2_path.write_bytes(ledger.canonical(forged_comp2))
+    with pytest.raises(replay.ReplayMismatchError, match="逐字节不一致"):
+        replay.replay_trial(repo, store, "T-0002")
+    v2_path.write_bytes(orig_v2)
+    c2_path.write_bytes(orig_c2)
+
+    # (b) Tamper 1 float in T-0002 returns.json -> caught!
+    r2_path = store.root / verdict_mod.returns_key("T-0002")
+    orig_r2 = r2_path.read_bytes()
+    tampered_r2 = json.loads(orig_r2)
+    tampered_r2["returns"][0] += 0.001
+    r2_path.write_bytes(ledger.canonical(tampered_r2))
+    with pytest.raises(replay.ReplayMismatchError, match="收益哈希"):
+        replay.replay_trial(repo, store, "T-0002")
+    r2_path.write_bytes(orig_r2)
+
+    # (c) Tamper 1 float in peer T-0001 returns.json -> caught when replaying T-0002!
+    r1_path = store.root / verdict_mod.returns_key("T-0001")
+    orig_r1 = r1_path.read_bytes()
+    tampered_r1 = json.loads(orig_r1)
+    tampered_r1["returns"][0] += 0.001
+    r1_path.write_bytes(ledger.canonical(tampered_r1))
+    with pytest.raises(replay.ReplayMismatchError, match="T-0001"):
+        replay.replay_trial(repo, store, "T-0002")
+    r1_path.write_bytes(orig_r1)
+
+    # (d) Swap Treasury RF Parquet (even with re-signed checksum!) -> caught via part_hashes
+    #     AND even if returns.json rf_part_hashes is forged too, caught via rf_inputs_sha256!
+    rf_key_18 = "datasets/us-treasury/ust-par-yield-curve/v1/2018.r01.parquet"
+    rf_pq = store.root / rf_key_18
+    rf_chk = store.root / checksum_key(rf_key_18)
+    orig_rf_pq = rf_pq.read_bytes()
+    orig_rf_chk = rf_chk.read_bytes()
+    df_2018 = pl.read_parquet(io.BytesIO(orig_rf_pq)).with_columns(pl.lit(0.0).alias("value"))
+    buf = io.BytesIO()
+    df_2018.write_parquet(buf)
+    fake_pq = buf.getvalue()
+    fake_sha = hashlib.sha256(fake_pq).hexdigest()
+    rf_pq.write_bytes(fake_pq)
+    rf_chk.write_bytes(
+        ledger.canonical({"key": rf_key_18, "sha256": fake_sha, "bytes": len(fake_pq)})
+    )
+    with pytest.raises(replay.ReplayMismatchError, match="分块哈希映射"):
+        replay.replay_trial(repo, store, "T-0002")
+    tampered_r2_rf = json.loads(orig_r2)
+    tampered_r2_rf["rf_part_hashes"][rf_key_18] = fake_sha
+    r2_path.write_bytes(ledger.canonical(tampered_r2_rf))
+    with pytest.raises(replay.ReplayMismatchError, match="无风险利率快照哈希"):
+        replay.replay_trial(repo, store, "T-0002")
+    r2_path.write_bytes(orig_r2)
+    rf_pq.write_bytes(orig_rf_pq)
+    rf_chk.write_bytes(orig_rf_chk)
+
+    # (e) Appending a brand-new `2018.r02.parquet` revision later MUST NOT break `T-0002` replay,
+    #     while a fresh live `compute_risk_free_returns` cleanly picks up `2018.r02.parquet`!
+    rf_key_18_r2 = "datasets/us-treasury/ust-par-yield-curve/v1/2018.r02.parquet"
+    df_2018_r2 = pl.read_parquet(io.BytesIO(orig_rf_pq)).with_columns(pl.lit(0.06).alias("value"))
+    buf2 = io.BytesIO()
+    df_2018_r2.write_parquet(buf2)
+    r2_pq_bytes = buf2.getvalue()
+    store.put(rf_key_18_r2, r2_pq_bytes)
+    store.put(
+        checksum_key(rf_key_18_r2),
+        ledger.canonical(
+            {
+                "key": rf_key_18_r2,
+                "sha256": hashlib.sha256(r2_pq_bytes).hexdigest(),
+                "bytes": len(r2_pq_bytes),
+            }
+        ),
+    )
+    store.put(
+        rf_key_18_r2.removesuffix(".parquet") + ".inputs.json",
+        ledger.canonical({"part": rf_key_18_r2, "inputs": ["raw/us-treasury/2018_r2.csv"]}),
+    )
+    # Historical T-0002 still replays 100% bit-for-bit using pinned 2018.r01.parquet!
+    assert replay.replay_trial(repo, store, "T-0002").verdict_sha256 == comp2["verdict_sha256"]
+    # Meanwhile a live RF read picks up 2018.r02.parquet without any cross-revision conflict!
+    rf_cfg = calendar.RiskFreeConfig(
+        series_id="us_treasury_3m_cmt",
+        dataset="datasets/us-treasury/ust-par-yield-curve/v1",
+        column="3 Mo",
+        day_count=365.0,
+        max_staleness_days=10,
+    )
+    live_rf = calendar.compute_risk_free_returns(
+        store,
+        rf_cfg,
+        calendar_id="nyse_trading_days",
+        frequency="daily",
+        segment_start=date(2018, 1, 1),
+        return_dates=calendar.expected_segment_dates(
+            "nyse_trading_days", date(2018, 1, 1), date(2018, 1, 31)
+        ),
+    )
+    assert rf_key_18_r2 in live_rf.part_hashes and rf_key_18 not in live_rf.part_hashes
+    assert live_rf.returns[2] == pytest.approx(0.06 / 365.0, rel=1e-12)
+
+
+def test_e4_runner_blocks_study_self_reported_verdict_and_bad_adjudication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E4 + E3 runner rejection tests: self-reported verdict, missing adjudication, >1% net exp,
+    and study pre-subtracted excess returns MUST all fail closed and count in failed.json."""
+    repo, pkg = _build_full_git_repo(tmp_path, monkeypatch)
+    store = LocalStore(tmp_path / "lake_bad")
+    u2_dates_iso = [
+        d.isoformat()
+        for d in calendar.expected_segment_dates(
+            "nyse_trading_days", date(2016, 1, 1), date(2023, 12, 31)
+        )
+    ]
+
+    cases = [
+        (
+            "H-9001",
+            {
+                "mode": "self_reported_verdict",
+                "dates": u2_dates_iso,
+                "seed": 1,
+                "drift": 0.0,
+                "vol": 0.01,
+            },
+            "严禁研究代码自报判定",
+        ),
+        (
+            "H-9002",
+            {
+                "mode": "excess_presubtracted_cheat",
+                "dates": u2_dates_iso,
+                "seed": 2,
+                "drift": 0.0,
+                "vol": 0.01,
+            },
+            "禁止研究代码直接提交预扣",
+        ),
+        (
+            "H-9003",
+            {
+                "mode": "sf_ok",
+                "dates": u2_dates_iso,
+                "seed": 3,
+                "drift": 0.002,
+                "vol": 0.01,
+                "net_exp": 0.02,  # 2% > 1% ceiling!
+                "pbo": 0.01,
+            },
+            "最大绝对净敞口",
+        ),
+    ]
+    for hid, params, _ in cases:
+        ledger.append(
+            repo / trials.TRIALS,
+            {
+                "type": "trial",
+                "hypothesis": hid,
+                "study": "gate_e_study",
+                "segment": "confirmation",
+                "params": params,
+                "note": f"bad case {hid}",
+            },
+        )
+    _merge(repo, "register bad cases")
+
+    for idx, (_, _, match) in enumerate(cases, start=1):
+        tid = f"T-{idx:04d}"
+        with pytest.raises(ValueError, match=match):
+            run.run_trial(repo, store, tid, package=pkg, isolation="subprocess")
+        assert store.exists(f"ledger/trials/{tid}.failed.json")
+        assert not store.exists(run.completed_key(tid))
+
+
+# --- E4: `sqp check` hypothesis [adjudication] fingerprint enforcement --------
+
+
+def test_e4_sqp_check_enforces_confirmed_adjudication_fingerprints(sandbox) -> None:
+    """`sqp check` requires non-numerical [adjudication] fingerprints on confirmed hypotheses."""
+    from conftest import UNIVERSE
+
+    u9 = (
+        UNIVERSE
+        + '[calendar]\nid = "crypto_utc_daily"\n'
+        + '[risk_free]\nseries_id = "us_treasury_3m_cmt"\n'
+        + 'dataset = "datasets/us-treasury/ust-par-yield-curve/v1"\n'
+        + 'column = "3 Mo"\nday_count = 365.0\n'
+    )
+    sandbox.write("registry/universes/U9.toml", u9)
+    reg_card = (
+        'id = "H-0001"\n'
+        'title = "测试假说"\n'
+        'family = "crypto.test"\n'
+        'universe = "U9"\n'
+        'status = "registered"\n'
+        "created = 2026-11-24\n"
+        'mechanism = "机制"\n'
+        'predictions = ["预测"]\n'
+        'falsification = "证伪"\n'
+        "[registration]\n"
+        "registered_at = 2026-11-25\n"
+        'segments = ["confirmation"]\n'
+        "min_effect_sharpe = 1.5\n"
+        'test_plan = "方案"\n'
+        'literature_exposure = "无"\n'
+        "[thresholds]\n"
+        "t_stat = 3.0\n"
+        "deflated_sharpe = 0.95\n"
+        "pbo = 0.10\n"
+        "cost_multiplier = 2.0\n"
+    )
+    sandbox.write("registry/hypotheses/H-0001.toml", reg_card)
+    sandbox.write("src/sqp/research/studies/probe.py", "x = 1\n")
+    sandbox.write("registry/ledger/approvals.jsonl", "")
+    tpath = sandbox.root / trials.TRIALS
+    tpath.parent.mkdir(parents=True, exist_ok=True)
+    tpath.write_text("", encoding="utf-8")
+    ledger.append(
+        tpath,
+        {
+            "type": "trial",
+            "hypothesis": "H-0001",
+            "study": "probe",
+            "segment": "confirmation",
+            "params": {},
+            "note": "conf trial",
+        },
+    )
+    base = sandbox.commit("registered baseline")
+    assert sandbox.rules(base) == set()
+
+    # 1) Transitioning to confirmed WITHOUT [adjudication] -> blocked!
+    confirmed_bare = reg_card.replace('status = "registered"', 'status = "confirmed"')
+    sandbox.write("registry/hypotheses/H-0001.toml", confirmed_bare)
+    assert "hypothesis-adjudication" in sandbox.rules(base)
+
+    # 2) Valid [adjudication] fingerprints -> passes cleanly (including hypothesis-frozen!).
+    valid_adj = (
+        "\n[adjudication]\n"
+        'trial_id = "T-0001"\n'
+        'segment = "confirmation"\n'
+        'verdict = "通过"\n'
+        f'code_commit = "{"a" * 40}"\n'
+        f'verdict_sha256 = "{"1" * 64}"\n'
+        f'returns_sha256 = "{"2" * 64}"\n'
+        f'protocol_sha256 = "{"3" * 64}"\n'
+        f'adjudication_inputs_sha256 = "{"4" * 64}"\n'
+    )
+    sandbox.write("registry/hypotheses/H-0001.toml", confirmed_bare + valid_adj)
+    assert sandbox.rules(base) == set()
+
+    # 3) Leaking derived numeric key (e.g. sharpe) inside [adjudication] -> derived-results!
+    sandbox.write("registry/hypotheses/H-0001.toml", confirmed_bare + valid_adj + "sharpe = 2.5\n")
+    assert "derived-results" in sandbox.rules(base)
+
+    # 4) Confirmed with verdict = "不通过" -> blocked!
+    sandbox.write(
+        "registry/hypotheses/H-0001.toml",
+        confirmed_bare + valid_adj.replace('verdict = "通过"', 'verdict = "不通过"'),
+    )
+    assert "hypothesis-adjudication" in sandbox.rules(base)
+
+    # 5) Unknown trial_id -> blocked!
+    sandbox.write(
+        "registry/hypotheses/H-0001.toml",
+        confirmed_bare + valid_adj.replace('trial_id = "T-0001"', 'trial_id = "T-9999"'),
+    )
+    assert "hypothesis-adjudication" in sandbox.rules(base)
+
+
+def test_e4_ipc_outcome_adjudication_roundtrip_and_type_guards() -> None:
+    """IPC carries Outcome.adjudication strictly with built-in types only."""
+    from sqp.research import ipc
+    from sqp.research.studies import SECTIONS, Outcome
+
+    full = {s: "ok" for s in SECTIONS}
+    adj = {"return_basis": "self_financing_long_short", "returns": [0.01, -0.005]}
+    encoded = ipc.encode_result(Outcome(metrics={"m": 1}, sections=full, adjudication=adj))
+    decoded = ipc.decode_result(encoded)
+    assert isinstance(decoded, Outcome)
+    assert decoded.adjudication == adj
+    assert decoded.verdict is None
+
+    # Subclass dict in adjudication MUST be rejected by IPC!
+    class SneakyDict(dict):
+        pass
+
+    with pytest.raises(TypeError):
+        ipc.encode_result(Outcome(metrics={}, sections=full, adjudication=SneakyDict(adj)))

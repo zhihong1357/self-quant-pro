@@ -19,7 +19,7 @@ from sqp.checks import run_all
 from sqp.data import binance_api, build, gen1, inventory, profile, u2_base, vision
 from sqp.data.pit import PointInTime
 from sqp.repo import GitError, Repo
-from sqp.research import calibration, run
+from sqp.research import calibration, replay, run
 
 
 def _check(args: argparse.Namespace) -> int:
@@ -284,6 +284,25 @@ def _trial_code_hashes(args: argparse.Namespace) -> int:
         print(f"无法计算 9 文件哈希：{exc}")
         return 2
     print(json.dumps(hashes, indent=2, sort_keys=True))
+    return 0
+
+
+def _trial_replay(args: argparse.Namespace) -> int:
+    root = Path(args.repo).resolve()
+    factory, _ = _store_factory(args)
+    store = factory()
+    try:
+        res = replay.replay_trial(root, store, args.trial)
+    except replay.ReplayMismatchError as exc:
+        print(f"重放失败：{exc}")
+        return 1
+    print(
+        f"进程外重放一致：{res.trial_id}（提交 {res.code_commit[:12]}，判定：{res.verdict}）\n"
+        f"  verdict_sha256: {res.verdict_sha256}\n"
+        f"  protocol_sha256: {res.protocol_sha256}\n"
+        f"  returns_sha256: {res.returns_sha256}\n"
+        f"  adjudication_inputs_sha256: {res.adjudication_inputs_sha256}"
+    )
     return 0
 
 
@@ -664,6 +683,14 @@ def main(argv: list[str] | None = None) -> int:
         help="从 refs/remotes/origin/main 读取 9 个文件字节而不是工作区",
     )
     h.set_defaults(func=_trial_code_hashes)
+    rp = trial_sub.add_parser(
+        "replay",
+        help="在干净子进程中按记录提交号重放受保护分段裁决，逐字节核对 verdict.json（门禁 E5）",
+    )
+    rp.add_argument("trial", help="试验编号，例如 T-0008")
+    rp.add_argument("--repo", default=".", help="仓库目录，默认当前目录")
+    rp.add_argument("--local", help="用这个本机目录，而不是谷歌云存储桶")
+    rp.set_defaults(func=_trial_replay)
 
     args = parser.parse_args(argv)
     return args.func(args)

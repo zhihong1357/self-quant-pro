@@ -10,7 +10,7 @@ from sqp.checks.decisions import is_decision
 from sqp.config import Governance, matches
 from sqp.repo import Repo
 
-MUTABLE_HYPOTHESIS_KEYS = {"status", "status_history"}
+MUTABLE_HYPOTHESIS_KEYS = {"status", "status_history", "adjudication"}
 PATH_TOKEN = re.compile(r"[A-Za-z0-9_./\-]+")
 
 

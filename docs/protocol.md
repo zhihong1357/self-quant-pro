@@ -42,7 +42,7 @@ U1 的边界继承自第二代：探索 2019-12-01 至 2024-01-31，确认 2024-
 
 **注册前查文献。** 注册时在 `literature_exposure` 写明查过哪些文献、有没有覆盖确认集时段（决策 0014）。没写不能注册。
 
-**注册后冻结。** 除 `status`、`status_history` 外全部冻结；阈值只能比默认更严；t 统计量门槛只有写明机制理由（`mechanism_exception`）才能从 3 降到 2.85（[决策 0041](decisions/0041-gate-d-ewc-variance-floor.md) 门禁 D）。这些都由 `sqp check` 执行。
+**注册后冻结。** 除 `status`、`status_history` 与非数值的 `[adjudication]` 裁决指纹表（[决策 0042](decisions/0042-gate-e-runner-binding-and-replay.md)）外全部冻结；阈值只能比默认更严；t 统计量门槛只有写明机制理由（`mechanism_exception`）才能从 3 降到 2.85（[决策 0041](decisions/0041-gate-d-ewc-variance-floor.md) 门禁 D）。这些都由 `sqp check` 执行。
 
 ## 4. 证据等级
 
@@ -61,17 +61,17 @@ U1 的边界继承自第二代：探索 2019-12-01 至 2024-01-31，确认 2024-
 
 | 检验 | 定稿值 | 说明 |
 |---|---|---|
-| 收益口径（[决策 0039](decisions/0039-verdict-hardening-and-lrr-guard.md)） | **超额收益或自融资多空** | 裁决输入必须是扣除冻结无风险利率后的超额收益（`excess_over_risk_free`，如 U2 使用美国财政部短期国债基础源）或自融资美元中性多空收益（`self_financing_long_short`），严禁未扣无风险利率的类国库券裸总收益 |
+| 收益口径（[决策 0039](decisions/0039-verdict-hardening-and-lrr-guard.md)、[决策 0042](decisions/0042-gate-e-runner-binding-and-replay.md)） | **运行器实算超额收益或 ≤ 1% 净敞口自融资多空** | `excess_over_risk_free` 由运行器从宇宙卡登记的冻结美国财政部 3M 国债基础源实算并留存 `rf_inputs_sha256`；`self_financing_long_short` 须经运行器与裁决函数核验每期 `|净敞口| ≤ 1%`，严禁研究代码预扣或自报无风险利率 |
 | 统计量口径（[决策 0041](decisions/0041-gate-d-ewc-variance-floor.md)） | **Bartlett + EWC(ν=12) 下限 HAC** | 强制使用肥尾 + `max(LRR_Bartlett, LRR_EWC(12))` 有效长期方差下限 HAC（`t_hac` / `dsr_hac`），封堵 20 阶以外慢变体制漂移，禁止用未修正 `raw_t` / `dsr_raw` 或裸 Bartlett 作准入门槛 |
 | t 统计量（`t_hac`） | ≥ 3.0 | 有明确机制并在注册时写明 `mechanism_exception` 可降到 **2.85**，且须同时满足 `dsr_hac ≥ 0.95`；**若评估频率收益滞后 1 阶自相关 > 0.30、Bartlett 长期方差比 `LRR(20) > 2.0` 或低频等权余弦 `LRR_EWC(12) > 2.0`，任一成立即禁止降档，必须使用默认 ≥ 3.0（决策 0039、0041）** |
-| 折损夏普（`dsr_hac`） | ≥ 0.95 | 按同一研究宇宙、同一分段的全部试验（含继承试验）经有效独立试验数与有效长期方差下限折损 |
+| 折损夏普（`dsr_hac`） | ≥ 0.95 | 按同一研究宇宙、同一分段的全部试验（含继承试验）经有效独立试验数与有效长期方差下限折损；同族收益序列经存储账本 SHA-256 多重集硬核对（门禁 E2） |
 | 回测过拟合概率 | ≤ 0.10 | 从多组参数里选优或同宇宙同分段存在其他试验时必填 |
 | 成本加倍 | 仍为正 | 必检（倍率不低于规程与假说卡中的较高者） |
 | 去掉收益最好的 2 期 | 仍为正 | 按评估频率去掉收益最好的 2 期后，累计收益仍须为正；若某类策略确须按笔检验须另立定义并补做校准 |
 | 参数扰动 | 上下 20% 内符号不变 | 必检，结论不依赖某个精确的参数值 |
-| 分段与样本窗口 | 4 个等长子时期至少 3 个为正；当前基础兜底 ≥ 52 期及缺口/边界检查 | 防单波行情暴利；完整防删日子由后续门禁 E1（逐日等于冻结交易日历）闭合；前向裁决在决策 0030 计划长度与单次锁落地前暂闭（决策 0039） |
+| 分段与交易日历（[决策 0042](decisions/0042-gate-e-runner-binding-and-replay.md)） | 4 个等长子时期至少 3 个为正；≥ 52 期且**逐日/逐期精确等于冻结交易日历** | 防单波行情暴利与删日子挑样本（门禁 E1，零缺口零首尾松弛）；前向裁决在决策 0030 计划长度与单次锁落地前暂闭（决策 0039） |
 
-上述阈值在 G3 5,000 轮校准与[决策 0039](decisions/0039-verdict-hardening-and-lrr-guard.md) 基础上，经[决策 0041](decisions/0041-gate-d-ewc-variance-floor.md)（门禁 D，所有者选定方案 A）升级为 `EWC ν=12` 低频方差下限配 `t_stat_with_mechanism = 2.85`：在最严零继承压力设置下，20 阶以内高阶自相关（隔日 AR / AR(2) / MA(5)）误报全 ≤ 1.50%，慢变 0.25%（2.35%）、慢变 0.50%（3.43%，95% 上界 4.45% < 5%）与 21 阶季节 AR（3.25%，上界 4.40% < 5%）全部过关；在真实 U2（继承 10 次）下全部纯噪声格 ≤ 2.65%，且相对保持 2.5 对真信号通过率零额外损失。**在门禁 E（运行器边界全链路输入绑定与进程外重放裁决）关闭前，仍不得出具任何真实数据的确认/金库/前向裁决**；后续改动 `config/protocol.toml` 必须附新决策记录。
+上述阈值与运行器绑定已通过 G3 5,000 轮校准、[决策 0039](decisions/0039-verdict-hardening-and-lrr-guard.md)、[决策 0041](decisions/0041-gate-d-ewc-variance-floor.md)（门禁 D）与[决策 0042](decisions/0042-gate-e-runner-binding-and-replay.md)（门禁 E）全部冻结：受保护普通分段（确认/金库）一律由 `run.py` 强制调用唯一生产裁决入口 `adjudicate_protocol`（严禁研究代码自报判定），留存完整 `returns.json`、`verdict.json` 及全部输入内容哈希，并支持 `sqp trial replay <T>` 在干净独立子进程中按记录提交号逐字节重放验真；公开假说卡状态升至 `confirmed` 时由 `sqp check` 强检完整非数值 `[adjudication]` 指纹记录。后续改动 `config/protocol.toml` 或宇宙卡冻结字段必须附新决策记录。
 
 ## 6. 试验记账
 

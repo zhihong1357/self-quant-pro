@@ -39,3 +39,15 @@ burned_through = 2026-11-19
 # 只用掉了金库、确认集仍然干净的族：最终检验改用 burned_through 之后的前向数据。
 # myquant 的 funding-history 看过 2026-08-17 至 2026-11-18 的资金费率（决策 0013）。
 vault_burned = ["crypto.funding"]
+
+# 冻结交易日历与无风险利率基准（门禁 E1/E3，决策 0042，未改动任何分段边界与暴露声明）：
+# 加密货币永续合约 7×24 全年按 UTC 自然日计日；非自融资超额收益须扣美国财政部 3M 国债收益率（防止类无风险稳定币收益伪装超额）。
+[calendar]
+id = "crypto_utc_daily"
+
+[risk_free]
+series_id = "us_treasury_3m_cmt"
+dataset = "datasets/us-treasury/ust-par-yield-curve/v1"
+column = "3 Mo"
+day_count = 365.0
+max_staleness_days = 10

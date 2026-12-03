@@ -14,10 +14,11 @@ from pathlib import Path
 import pytest
 
 from conftest import UNIVERSE
-from sqp import ledger
+from sqp import config, ledger
 from sqp.data import build, vision
 from sqp.data.pit import AccessRefused
 from sqp.research import run, trials
+from sqp.research import verdict as verdict_mod
 from sqp.storage import LocalStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -212,6 +213,27 @@ def run(pit, params):
         rows = pit.table("um-klines-1h", end=end).height
     if mode == "short":
         full.pop("稳健性")
+    if mode == "confirmation":
+        from datetime import date, timedelta
+
+        dates = []
+        cur = date(2024, 2, 1)
+        while cur <= date(2025, 10, 31):
+            dates.append(cur.isoformat())
+            cur += timedelta(days=1)
+        n = len(dates)
+        rets = [0.004 if i % 3 else -0.001 for i in range(n)]
+        adj = {
+            "return_basis": "self_financing_long_short",
+            "evaluation_frequency": "daily",
+            "return_dates": dates,
+            "returns": rets,
+            "stressed_cost_returns": [r - 0.0002 for r in rets],
+            "stressed_cost_multiplier": 2.0,
+            "param_perturbation_sign_preserved": True,
+            "net_exposures": [0.0] * n,
+        }
+        return Outcome(metrics={"rows": rows}, sections=full, verdict=None, adjudication=adj)
     if mode == "verdict":
         return Outcome(metrics={"rows": rows}, sections=full, verdict=params["word"])
     if mode == "sneaky":
@@ -285,12 +307,14 @@ def lake(tmp_path: Path) -> LocalStore:
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "repo"
     for sub in (
+        "config",
         "registry/universes",
         "registry/ledger",
         "registry/hypotheses",
         "registry/inherited",
     ):
         (root / sub).mkdir(parents=True)
+    shutil.copy(ROOT / config.PROTOCOL_PATH, root / config.PROTOCOL_PATH)
     shutil.copy(ROOT / "registry/universes/U1.toml", root / "registry/universes/U1.toml")
     shutil.copy(ROOT / trials.INHERITED, root / trials.INHERITED)
     (root / "registry/hypotheses/H-0001.toml").write_text(card_text("H-0001", universe="U1"))
@@ -316,6 +340,8 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
     monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setattr(verdict_mod, "_REPO_ROOT", root)
+    monkeypatch.setattr(verdict_mod, "_DEFAULT_PROTOCOL_FILE", root / config.PROTOCOL_PATH)
     return root
 
 
@@ -390,9 +416,18 @@ def test_a_confirmation_marker_is_written_before_any_read(repo, lake, studies):
 
 
 def test_a_confirmation_trial_reads_with_the_registered_purpose(repo, lake, studies):
-    register(repo, trial(hypothesis="H-0002", segment="confirmation", params={"mode": "peek"}))
-    run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
+    register(
+        repo, trial(hypothesis="H-0002", segment="confirmation", params={"mode": "confirmation"})
+    )
+    done = run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert lake.exists("ledger/confirmations/U1/H-0002.json")
+    assert lake.exists(verdict_mod.returns_key("T-0001"))
+    assert lake.exists(verdict_mod.verdict_key("T-0001"))
+    comp = json.loads(lake.get(run.completed_key("T-0001")))
+    assert comp["verdict"] in ("通过", "不通过")
+    assert len(comp["verdict_sha256"]) == 64
+    assert len(comp["adjudication_inputs_sha256"]) == 64
+    assert any("裁决：" in line for line in done.lines)
 
 
 def test_a_repeat_with_the_same_fingerprints_is_reported_reproducible(repo, lake, studies):
@@ -422,9 +457,12 @@ def test_a_card_that_cannot_run_is_refused_without_blocking_the_rest(repo, lake,
 
 
 def test_a_forward_card_cannot_read_the_confirmation_segment(repo, lake, studies):
+    # Gate E4 / M2 (Decisions 0039 & 0042): forward standard cards fail closed before starting
+    # until Decision 0030 forward rules land (leaving started.json & confirmation untouched).
     register(repo, trial(hypothesis="H-0004", segment="forward", params={"mode": "confirmation"}))
-    with pytest.raises(AccessRefused, match="只登记了"):
+    with pytest.raises(run.TrialRefused, match="前向裁决规则尚未由决策定义"):
         run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
+    assert not lake.exists(run.started_key("T-0001"))
     assert not lake.exists("ledger/confirmations/U1/H-0004.json")
 
 
@@ -434,9 +472,11 @@ def test_a_confirmation_card_cannot_read_forward_data(repo, lake, studies):
         run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
 
 
-def test_a_forward_card_reads_forward_data(repo, lake, studies):
+def test_a_forward_card_is_refused_until_decision_0030(repo, lake, studies):
     register(repo, trial(hypothesis="H-0004", segment="forward", params={"mode": "forward"}))
-    run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
+    with pytest.raises(run.TrialRefused, match="前向裁决规则尚未由决策定义"):
+        run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
+    assert not lake.exists(run.started_key("T-0001"))
 
 
 def test_a_card_for_a_rejected_hypothesis_is_refused_before_any_marker(repo, lake, studies):
