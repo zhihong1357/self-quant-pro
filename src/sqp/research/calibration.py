@@ -230,9 +230,10 @@ def correlation_matrix(return_series: Sequence[Sequence[float]]) -> list[list[fl
             raise ValueError(f"第 {idx} 条试验序列包含非有限数值")
         mean = sum(vals) / n
         c = [v - mean for v in vals]
-        norm = math.sqrt(sum(x * x for x in c))
-        if norm == 0.0:
+        ss = sum(x * x for x in c)
+        if max(vals) == min(vals) or ss <= 1e-24 * n * max(1.0, mean * mean):
             raise ValueError(f"第 {idx} 条试验序列方差为零，无法计算相关性")
+        norm = math.sqrt(ss)
         centred.append(c)
         norms.append(norm)
 
@@ -301,11 +302,12 @@ def effective_trials_from_corr(
     corr: Sequence[Sequence[float]],
     *,
     mc_draws: int = 4000,
+    confidence_z: float = 2.0,
     seed: int = 0,
 ) -> EffectiveTrialsResult:
     """Compute max-equivalent effective independent trials from an M x M correlation matrix.
 
-    Finds the smallest integer N >= 1 such that `expected_max_z_bldp(N) >= E_hat + 2*se`,
+    Finds the smallest integer N >= 1 such that `expected_max_z_bldp(N) >= E_hat + confidence_z*se`,
     where `E_hat` estimates E[max_i Z_i] for Z ~ N(0, corr) via deterministic antithetic
     Monte Carlo using the Jacobi factor `L = V diag(sqrt(lambda+))` (or exact numerical
     quadrature when `corr` is the identity matrix). Does NOT cap N at M so negatively
@@ -319,6 +321,8 @@ def effective_trials_from_corr(
         raise ValueError("相关矩阵不能为空")
     if mc_draws < 200:
         raise ValueError("mc_draws 至少为 200")
+    if not math.isfinite(confidence_z) or confidence_z < 0.0:
+        raise ValueError("confidence_z 必须是非负有限数字")
     for i in range(m):
         if len(corr[i]) != m:
             raise ValueError("相关矩阵必须是方阵")
@@ -386,7 +390,7 @@ def effective_trials_from_corr(
         conservative = max(m, _min_bldp_trials(e_max))
     else:
         e_max, e_se = _mc_expected_max_z(eigs, eigvecs, draws=mc_draws, seed=seed)
-        conservative = _min_bldp_trials(e_max + 2.0 * e_se)
+        conservative = _min_bldp_trials(e_max + confidence_z * e_se)
 
     return EffectiveTrialsResult(
         nominal_trials=m,
@@ -405,11 +409,15 @@ def effective_independent_trials(
     return_series: Sequence[Sequence[float]],
     *,
     mc_draws: int = 4000,
+    confidence_z: float = 2.0,
     seed: int = 0,
 ) -> EffectiveTrialsResult:
     """Estimate max-equivalent independent trials directly from M equal-length return series."""
     return effective_trials_from_corr(
-        correlation_matrix(return_series), mc_draws=mc_draws, seed=seed
+        correlation_matrix(return_series),
+        mc_draws=mc_draws,
+        confidence_z=confidence_z,
+        seed=seed,
     )
 
 
@@ -520,8 +528,7 @@ def evaluate_return_series(
     mean = sum(vals) / n
     centred = [v - mean for v in vals]
     var = sum(c * c for c in centred) / (n - 1)
-    sd = math.sqrt(var)
-    if sd == 0.0:
+    if max(vals) == min(vals) or var <= 1e-24 * max(1.0, mean * mean):
         return SeriesEvaluation(
             sharpe_per_period=0.0,
             sharpe_annual=0.0,
@@ -536,6 +543,7 @@ def evaluate_return_series(
             positive_quarters=0,
         )
 
+    sd = math.sqrt(var)
     m2 = sum(c * c for c in centred) / n
     skew = sum(c**3 for c in centred) / n / (m2**1.5)
     kurt = sum(c**4 for c in centred) / n / (m2**2)
