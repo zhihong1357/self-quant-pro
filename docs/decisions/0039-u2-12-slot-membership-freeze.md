@@ -1,34 +1,44 @@
 # 0039 冻结 U2 12 槽位机械归属表与无幸存者偏差选品规则（履行决策 0038 条件 B）
 
 - 状态：已接受
-- 日期：2026-12-02
-- 提出：Antigravity（在下载任何 U2 ETF 日线价格数据之前履行决策 0034 与决策 0038 条件 B），所有者合并即冻结
+- 日期：2026-12-03
+- 提出：Antigravity（在下载任何 U2 ETF 日线价格数据之前履行决策 0034 与决策 0038 条件 B，并采纳模型 B 第 12 轮独立复核全部阻塞项 B1–B2 及建议项 S1–S5），所有者合并即冻结
 
 ## 背景
 
 1. [决策 0034](0034-u2-etf-first-principles-design.md)（第 3.1 节）与 [`docs/research-map.md`](../research-map.md)（第 7.3 节）约定：U2 核心跨资产结构池由 **12 个正交经济槽位**构成，不得事后挑幸存龙头代码，而须按基准指数族/资产类别机械归类并按时点未复权合并成交额自动选出各槽位龙头。
-2. [决策 0038](0038-g3-accepted.md)（**条件 B**）将该承诺结转至 G4 并立下硬截止红线：**在下载任何 U2 ETF 日线价格数据之前，必须机械冻结 12 槽位归属表**，并与 `config/protocol.toml` `[provisional_benchmark]` 的槽位 ID 精确绑定。
+2. [决策 0038](0038-g3-accepted.md)（**条件 B**）将该承诺结转至 G4 并立下硬截止红线：**在下载任何 U2 ETF 日线价格数据之前，必须机械冻结 12 槽位归属表**，并与 `config/protocol.toml` `[provisional_benchmark]` 的槽位 ID 强制绑定。
 3. 截至本决策提交之日，仓库与私有存储桶**尚未下载任何 U2 可交易 ETF 日线价格数据**（仅同步了零成本的美国财政部日度利率曲线与 Kenneth French 学术因子/行业库），处于严格的“看 ETF 数据前冻结”时点。
+4. 根据模型 B 第 12 轮复核（`review_result_b12_pr41_pr42_conditions_abc.md`），在合并冻结前一次性补齐以下全部口径与代码加固，避免合并后再次修改冻结表：
+   - 明确美债久期唯一静态口径 `maturity_basis`（目标指数到期区间中点；20+ 年/长久期统一取 25.0），缺失或与基准族冲突一律失败即停（B2a）；
+   - 交易所白名单纳入 `NYSE_AMERICAN` 并映射 `AMEX` / `NYSE_ALTERNEXT` / `NYSE_MKT` 别名，完整覆盖 1993–2009 年早期美股 ETF 上市地历史（B2b）；
+   - 按久期同质性收窄 3 个固收槽位（S4）：短久期美债槽限定为 1–3 年（0–3 月国库券/纯现金在 12 槽之外由美国财政部 3 个月国库券曲线基础源统一刻画，防止同槽龙头切换引发 10 倍波动跳变与风险平价权重暴增），TIPS 与投资级信用债均限定为全期限主基准族；
+   - 在冻结表中固化全部 64 个基准指数族的确切官方指数全名，归类只允许规范化后的精确匹配，严禁子串/模糊匹配，未命中一律不归类并记日志（S5）；
+   - 选品状态机强制从 U2 宇宙起点（`1993-01-29`）起跑并按上市日到 `t` 日的交易日历天数计满 252 日，支持 `output_from` 截取输出以消除冷启动与路径依赖（B1）；支持按时间段变动的动态元数据（`valid_from`/`valid_to`）并在在任龙头丧失资格当天收盘强制切换（S1）；在任龙头 1–4 日短暂停牌时按有效日均值比较成交额，避免切换门槛被暗降（S2）；`config/protocol.toml` 绑定缺文件或缺权重时失败即停（S3）。
 
 ## 决定
 
 新增受 `config/*` 冻结与禁删规则自动保护的配置文件 `config/u2_slots.toml`，并配套确定性归类与时点龙头选品引擎 `src/sqp/data/u2_slots.py`：
 
-1. **12 个严格互斥的经济槽位（不写死幸存者代码，只写死经济分类、底层机制、久期分段与基准指数族）**：
-   - 股票类（4 槽）：`us_large_cap_equity`（美股大盘，显式排除 Nasdaq-100 等非全市场窄基）、`us_small_value_equity`（美股小盘/价值）、`developed_ex_us_equity`（发达非美股票）、`emerging_market_equity`（新兴市场股票）；
-   - 固收类（5 槽）：三档严格无重叠划分的名义美债——`us_short_treasury_cash` `(0, 3]` 年、`us_intermediate_treasury` `(3, 10]` 年、`us_long_treasury` `(10, +∞)` 年，加 `us_tips`（通胀保值债）与 `us_investment_grade_credit`（纯美元投资级企业债，排除含大量国债/MBS 的综合债与垃圾债）；
+1. **12 个严格互斥且槽内久期一致的经济槽位（不写死幸存者代码，只写死经济分类、底层机制、久期分段与精确官方基准指数全名）**：
+   - 股票类（4 槽）：`us_large_cap_equity`（美股大盘，显式排除 Nasdaq-100 等窄基与风格/因子变体）、`us_small_value_equity`（美股小盘/价值）、`developed_ex_us_equity`（发达非美股票）、`emerging_market_equity`（新兴市场股票）；
+   - 固收类（5 槽）：三档严格无重叠划分的名义美债——`us_short_treasury_cash` `(1, 3]` 年（1–3 年短债；0–3 个月国库券/纯现金在 12 槽之外用财政部基础源单独刻画）、`us_intermediate_treasury` `(3, 10]` 年、`us_long_treasury` `(10, +∞)` 年，加全期限 `us_tips`（排除 0–5 年超短 TIPS）与全期限 `us_investment_grade_credit`（纯美元投资级企业债，排除中短期细分债、含国债/MBS 的综合债与垃圾债）；
    - 实物/另类类（3 槽）：`gold`（仅限实物金条信托/ETF，排除金矿股与 ETN）、`broad_commodities`（仅限覆盖 ≥ 3 个商品板块的交易所期货型 ETF/商品池，排除单一商品基金与 ETN）、`us_reits`（美国上市权益型 REITs，排除纯抵押型 mREITs）。
-2. **合格产品硬边界（消除法律结构歧义）**：仅允许美国主流交易所（NYSE Arca / NASDAQ / Cboe BZX / NYSE）上市的 1 倍非杠杆、非反向、无内嵌杠杆、非总收益掉期主导、非单股票、非加密的合格产品（允许 `etf`、实物黄金 `physical_bullion_trust` 与直接持有交易所期货的 `commodity_futures_pool`；严禁 `etn`、`total_return_swap`、`closed_end_fund`、`mutual_fund`）。
-3. **六项无前视时点选品铁律（全部固化在 `config/u2_slots.toml` 与 `src/sqp/data/u2_slots.py`）**：
+2. **合格产品硬边界与静态久期口径**：
+   - 仅允许美国主流交易所（`NYSE_ARCA` / `NASDAQ` / `CBOE_BZX` / `NYSE` / `NYSE_AMERICAN`，含 `AMEX`、`NYSE_ALTERNEXT`、`NYSE_MKT` 别名映射）上市的 1 倍非杠杆、非反向、无内嵌杠杆、非总收益掉期主导、非单股票、非加密合格产品（允许 `etf`、`physical_bullion_trust`、`commodity_futures_pool`；严禁 `etn`、`total_return_swap`、`closed_end_fund`、`mutual_fund`）；
+   - 美债久期采用唯一静态口径 `maturity_basis = "target_index_range_midpoint_or_25_for_20plus"`（目标指数到期区间中点，20+ 年/长久期取 25.0），命中美债基准族但缺失久期或久期与槽位区间矛盾时一律报错失败即停；
+   - 全部基准指数族在 `[benchmark_index_names]` 固化精确官方全名，仅允许严格规范化后的精确匹配（拒不可见控制字符、绝不做子串匹配），未命中不归类并记录日志。
+3. **无前视、路径无关的时点选品铁律（全部固化在 `config/u2_slots.toml` 与 `src/sqp/data/u2_slots.py`）**：
+   - 状态机必须从 U2 宇宙起点（`registry/universes/U2.toml` 的 `1993-01-29`）且不晚于任一成员上市日运行，通过 `output_from` 参数截取目标输出窗口，确保重叠日期决定 100% 路径无关；
    - 成交额口径严格为 `unadjusted_close × unadjusted_sip_volume`（未复权收盘价 × 未复权全美合并成交量）；
-   - 上市满 `252` 个交易日且过去 `60` 个交易日全勤有效成交额方可入围（之前槽位严格零权重）；
-   - 有合格在任龙头时，新候选须**连续 60 个交易日**领先在任龙头 **≥ 25%** 方可切换（任一日中断即计数归零）；
-   - 在任龙头退市、合并、丧失资格或连续停牌 **≥ 5 个交易日**时机械强制切至当时第一名；
-   - 严格 `t` 日收盘判定、`t + 1` 日执行生效；
-   - 任意产品若同时命中多于 1 个槽位直接报错失败即停（保证严格互斥）。
-4. **与 `config/protocol.toml` 双向绑定**：`load_u2_slot_table()` 机械核对 `config/protocol.toml` `[provisional_benchmark.weights]` 引用的 `us_large_cap_equity` 与 `us_intermediate_treasury` 均存在于 `config/u2_slots.toml`，确保零漂移。
+   - 按上市日到 `t` 日的交易日历天数满 `252` 日且过去 `60` 个交易日全勤有效成交额方可入围（之前槽位严格零权重）；
+   - 支持动态分段元数据（`valid_from`/`valid_to`，严格防重叠）；有合格在任龙头时，新候选须**连续 60 个交易日**领先在任龙头 **≥ 25%** 方可切换（任一日中断即归零）；在任龙头 1–4 日短暂停牌期间按其窗口内有效交易日均值作比较基准（不暗降门槛）；
+   - 在任龙头退市、合并、丧失资格（如改指数/改结构）或连续停牌 **≥ 5 个交易日**时机械强制切至当时第一名；
+   - 严格 `t` 日收盘判定、`t + 1` 日执行生效；任意产品若同时命中多于 1 个槽位直接报错失败即停。
+4. **与 `config/protocol.toml` 强制绑定（失败即停）**：`load_u2_slot_table()` 强制读取并核对 `config/protocol.toml` `[provisional_benchmark.weights]` 引用的槽位均存在于 `config/u2_slots.toml`，缺文件、缺权重或引用不存在槽位一律报错拒绝。
 
 ## 后果
 
-- 决策 0038 **条件 B** 在下载任何 U2 ETF 日线之前正式闭合；`config/u2_slots.toml` 合并后即受 `sqp check` 的 `frozen-file` 与 `no-delete` 双重保护，后续任何增删槽位或修改基准指数族必须另立新决策记录。
-- 未来接入 U2 可交易 ETF 日线数据源（须另立付费/合规数据源决策）时，须直接通过 `sqp.data.u2_slots` 从含已退市品种的时点主清单中机械生成 12 槽位龙头序列。
+- 决策 0038 **条件 B** 在下载任何 U2 ETF 日线之前正式闭合；`config/u2_slots.toml` 合并后即受 `sqp check` 的 `frozen-file` 与 `no-delete` 双重保护，后续任何增删槽位、调整基准指数全名或放宽久期口径必须另立新决策记录。
+- 0–3 个月国库券/纯现金不占用 12 个风险槽位，而在统一模型与风险控制层由已同步的美国财政部 3 个月国库券曲线基础源（`us-treasury`）统一刻画；未来若希望在 12 槽位之外单独为纯现金配置可交易国库券 ETF（如仅用于实盘闲置现金生息），须另立独立现金执行规则，绝不与 1–3 年短债槽位混装。
+- 未来接入 U2 可交易 ETF 日线数据源（须另立付费/合规数据源决策）时，须直接通过 `sqp.data.u2_slots` 从含已退市品种与动态历史元数据的时点主清单中机械生成 12 槽位龙头序列。

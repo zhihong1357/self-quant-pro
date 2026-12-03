@@ -1,7 +1,8 @@
-# U2（美国上市跨资产 ETF）12 槽位机械归属表与无幸存者偏差龙头选品规则（决策 0034、0038 条件 B、0039）。
-# 在下载任何 U2 ETF 日线价格数据之前冻结；本文件受 config/* 冻结与禁删保护。
-# 任何后续修改必须在同一个 PR 新增决策记录，正文写明 config/u2_slots.toml。
-# 重要原则：本表只按资产类别、地域、久期分段、底层实现与基准指数族机械归类，严禁手挑或写死幸存者代码清单。
+# U2（美国上市跨资产 ETF）12 槽位机械归属表与无前视选品规则（决策 0034、决策 0038 条件 B）。
+# 本文件在下载任何 U2 ETF 日线价格数据之前冻结；位于 config/* 下，合并后受 sqp check 的
+# frozen-file 与 no-delete 双重保护，后续修改必须新增决策记录并正文写明 config/u2_slots.toml。
+# 重要原则：本表只按资产类别、地域、久期分段、底层实现与精确规范化基准指数全名机械归类，
+# 严禁手挑或写死幸存者代码清单。
 
 universe = "U2"
 version = 1
@@ -9,8 +10,9 @@ frozen_before_etf_download = true
 decision = "docs/decisions/0039-u2-12-slot-membership-freeze.md"
 
 [eligibility]
-# 决策 0034 第 3.1 节：可机械判定的合格产品边界（消除“实物/物理”定义歧义）
-allowed_exchanges = ["NYSE_ARCA", "NASDAQ", "CBOE_BZX", "NYSE"]
+# 决策 0034 第 3.1 节 & 模型 B 第 12 轮 B2(a)/(b)：可机械判定的合格产品边界
+# 含 NYSE_AMERICAN（原 AMEX / NYSE Alternext / NYSE MKT，覆盖 1993–2009 年 SPY 等早期 ETF 上市地）
+allowed_exchanges = ["NYSE_ARCA", "NASDAQ", "CBOE_BZX", "NYSE", "NYSE_AMERICAN"]
 allowed_structures = ["etf", "physical_bullion_trust", "commodity_futures_pool"]
 forbidden_structures = ["etn", "total_return_swap", "closed_end_fund", "mutual_fund"]
 required_leverage_factor = 1.0
@@ -19,13 +21,20 @@ allow_embedded_leverage = false
 allow_total_return_swap_primary = false
 allow_single_stock = false
 allow_crypto = false                    # 加密 ETF 归属 U1，防止风险重复暴露
+# 美债久期唯一测量口径（静态、看数据前可机械确定）：目标指数到期区间中点；20+ 年/长久期统一取 25.0
+maturity_basis = "target_index_range_midpoint_or_25_for_20plus"
+
+[eligibility.exchange_aliases]
+AMEX = "NYSE_AMERICAN"
+NYSE_ALTERNEXT = "NYSE_AMERICAN"
+NYSE_MKT = "NYSE_AMERICAN"
 
 [selection]
 # 决策 0034 / docs/research-map.md 第 7.3 节：六项防前视与防幸存者偏差机械选品口径
 volume_basis = "unadjusted_close_times_unadjusted_sip_volume"  # 严格未复权收盘价 × 未复权全美合并成交量
-min_trading_days_listed = 252           # 上市满 252 个交易日方可进入候选；之前槽位严格零权重
+min_trading_days_listed = 252           # 按上市日到 t 日的交易日历天数满 252 天方可入围；之前槽位严格零权重
 adv_window_trading_days = 60            # 过去 60 个交易日日均未复权合并成交额
-min_valid_days_in_adv_window = 60       # 60 日窗口内须全勤有效（缺口或零成交天数即不合格）
+min_valid_days_in_adv_window = 60       # 候选 60 日窗口内须全勤有效（在任龙头 1–4 日短暂停牌按有效日均值比对）
 switch_lead_ratio = 0.25                # 新候选须领先在任龙头至少 25%（ADV >= 1.25 * incumbent）
 switch_consecutive_days = 60            # 须连续 60 个交易日持续领先 >= 25% 才切换（中断即归零）
 forced_switch_halt_days = 5             # 在任龙头退市、合并、丧失资格或连续停牌 >= 5 个交易日时强制切换
@@ -33,7 +42,10 @@ execution_lag_trading_days = 1          # t 日收盘后判定，t+1 日执行�
 tie_breaker = ["earliest_inception_date", "symbol_asc"]  # ADV 完全相同时确定性破平规则
 
 # --- 12 个正交经济槽位（严格互斥：任意产品若同时命中多于 1 个槽位则代码报错拒绝）---
-# 注：示例基准指数族为按经济定义预先锁定的指数族标识；美国国债三档久期 (0, 3]、(3, 10]、(10, +inf) 构成严格无重叠划分。
+# 久期一致性（模型 B 第 12 轮 S4）：
+# - 美债三档严格划分 (1.0, 3.0]、(3.0, 10.0]、(10.0, +inf)；0–3 个月国库券/纯现金在 12 槽之外由美国财政部
+#   3 个月国库券曲线基础源统一刻画，避免 1–3 年美债与 0–3 月国库券在同槽切换引发 10 倍波动跳变与风险平价权重暴增；
+# - TIPS 与投资级信用债均收窄为全期限/主基准族，消除短/中期与全期限混放导致的久期跳变。
 
 [[slots]]
 id = "us_large_cap_equity"
@@ -54,7 +66,7 @@ benchmark_families = [
   "russell_3000",
   "sp_1500",
 ]
-# 显式排除：行业窄基（如 Nasdaq-100 排除金融股）、主题型、主动选股与单因子策略
+# 显式排除：行业窄基（如 Nasdaq-100 排除金融股）、主题型、主动选股与单因子/风格变体
 
 [[slots]]
 id = "us_small_value_equity"
@@ -111,26 +123,23 @@ benchmark_families = [
 
 [[slots]]
 id = "us_short_treasury_cash"
-label = "短久期美债/现金"
+label = "短久期美债（1–3年）"
 asset_class = "sovereign_bond"
 region = "us"
-sub_category = "nominal_treasury_short"
+sub_category = "nominal_treasury_short_1_3y"
 allowed_structures = ["etf"]
 allowed_mechanisms = ["sovereign_bond_basket"]
-maturity_min_years_exclusive = 0.0      # 严格划分 (0, 3.0] 年
+maturity_min_years_exclusive = 1.0      # 严格划分 (1.0, 3.0] 年；0–3 月国库券/纯现金在 12 槽之外用财政部基础源单独处理
 maturity_max_years_inclusive = 3.0
 benchmark_families = [
-  "ice_us_treasury_0_3m",
   "ice_us_treasury_1_3y",
-  "bloomberg_us_t_bill_1_3m",
-  "bloomberg_us_treasury_0_1y",
   "bloomberg_us_treasury_1_3y",
   "ftse_us_treasury_1_3y",
 ]
 
 [[slots]]
 id = "us_intermediate_treasury"
-label = "中久期美债"
+label = "中久期美债（3–10年）"
 asset_class = "sovereign_bond"
 region = "us"
 sub_category = "nominal_treasury_intermediate"
@@ -149,7 +158,7 @@ benchmark_families = [
 
 [[slots]]
 id = "us_long_treasury"
-label = "长久期美债"
+label = "长久期美债（10年以上）"
 asset_class = "sovereign_bond"
 region = "us"
 sub_category = "nominal_treasury_long"
@@ -166,34 +175,33 @@ benchmark_families = [
 
 [[slots]]
 id = "us_tips"
-label = "通胀保值债 TIPS"
+label = "通胀保值债 TIPS（全期限）"
 asset_class = "inflation_linked_bond"
 region = "us"
-sub_category = "tips_broad"
+sub_category = "tips_all_maturity"
 allowed_structures = ["etf"]
 allowed_mechanisms = ["inflation_linked_bond_basket"]
 benchmark_families = [
   "bloomberg_us_tips",
-  "bloomberg_us_tips_0_5y",
   "ice_us_inflation_linked_treasury",
   "ftse_us_tips",
 ]
+# 显式排除：0–5 年超短 TIPS（防同槽久期跳变）
 
 [[slots]]
 id = "us_investment_grade_credit"
-label = "投资级信用债"
+label = "投资级信用债（全期限）"
 asset_class = "corporate_bond"
 region = "us"
-sub_category = "usd_investment_grade_corporate"
+sub_category = "usd_investment_grade_corporate_broad"
 allowed_structures = ["etf"]
 allowed_mechanisms = ["corporate_bond_basket"]
 benchmark_families = [
   "markit_iboxx_usd_liquid_ig",
   "bloomberg_us_corporate_ig",
-  "bloomberg_us_intermediate_corporate_ig",
   "ice_bofa_us_corporate_ig",
 ]
-# 显式排除：高收益/垃圾债，以及混入大量国债/MBS 的综合债指数（防与美债三槽位重复暴露）
+# 显式排除：高收益/垃圾债、综合债指数，以及短/中期限细分投资级债（防同槽久期跳变）
 
 [[slots]]
 id = "gold"
@@ -246,3 +254,214 @@ benchmark_families = [
   "wilshire_us_reit",
 ]
 # 显式排除：纯抵押型 REITs（mREITs）与非美房地产 ETF
+
+# --- 基准指数族确切全名映射表（模型 B 第 12 轮 S5：只允许规范化后精确匹配，严禁子串/模糊匹配）---
+[benchmark_index_names]
+# 1. us_large_cap_equity
+sp_500 = ["S&P 500 Index", "S&P 500", "Standard & Poor's 500 Index"]
+russell_1000 = ["Russell 1000 Index", "Russell 1000"]
+crsp_us_large_cap = ["CRSP US Large Cap Index"]
+crsp_us_total_market = ["CRSP US Total Market Index"]
+dow_jones_us_large_cap = [
+  "Dow Jones U.S. Large-Cap Total Stock Market Index",
+  "Dow Jones US Large-Cap Total Stock Market Index",
+]
+msci_usa = ["MSCI USA Index"]
+msci_usa_large_cap = ["MSCI USA Large Cap Index"]
+russell_3000 = ["Russell 3000 Index", "Russell 3000"]
+sp_1500 = ["S&P Composite 1500 Index", "S&P 1500 Index"]
+
+# 2. us_small_value_equity
+russell_2000 = ["Russell 2000 Index", "Russell 2000"]
+russell_2000_value = ["Russell 2000 Value Index"]
+sp_600 = ["S&P SmallCap 600 Index", "S&P 600 Index"]
+sp_600_value = ["S&P SmallCap 600 Value Index", "S&P 600 Value Index"]
+crsp_us_small_cap = ["CRSP US Small Cap Index"]
+crsp_us_small_cap_value = ["CRSP US Small Cap Value Index"]
+dow_jones_us_small_cap = [
+  "Dow Jones U.S. Small-Cap Total Stock Market Index",
+  "Dow Jones US Small-Cap Total Stock Market Index",
+]
+msci_usa_small_cap = ["MSCI USA Small Cap Index"]
+msci_usa_small_cap_value = ["MSCI USA Small Cap Value Index"]
+
+# 3. developed_ex_us_equity
+msci_eafe = ["MSCI EAFE Index", "MSCI EAFE"]
+ftse_developed_ex_us = ["FTSE Developed ex US Index", "FTSE Developed ex-US Index"]
+ftse_developed_all_cap_ex_us = [
+  "FTSE Developed All Cap ex US Index",
+  "FTSE Developed All Cap ex-US Index",
+]
+msci_world_ex_usa = ["MSCI World ex USA Index", "MSCI World ex-USA Index"]
+sp_developed_ex_us_bmi = [
+  "S&P Developed Ex-U.S. BMI Index",
+  "S&P Developed Ex-US BMI Index",
+]
+dow_jones_developed_ex_us = [
+  "Dow Jones Developed Markets ex-U.S. Index",
+  "Dow Jones Developed Markets ex-US Index",
+]
+
+# 4. emerging_market_equity
+msci_emerging_markets = ["MSCI Emerging Markets Index", "MSCI EM Index"]
+msci_emerging_markets_imi = [
+  "MSCI Emerging Markets Investable Market Index",
+  "MSCI Emerging Markets IMI Index",
+]
+ftse_emerging = ["FTSE Emerging Index"]
+ftse_emerging_all_cap = [
+  "FTSE Emerging Markets All Cap China A Inclusion Index",
+  "FTSE Emerging All Cap Index",
+]
+sp_emerging_bmi = ["S&P Emerging BMI Index"]
+
+# 5. us_short_treasury_cash (1-3y)
+ice_us_treasury_1_3y = [
+  "ICE U.S. Treasury 1-3 Year Index",
+  "ICE US Treasury 1-3 Year Index",
+  "ICE U.S. Treasury 1-3 Year Bond Index",
+]
+bloomberg_us_treasury_1_3y = [
+  "Bloomberg U.S. Treasury 1-3 Year Index",
+  "Bloomberg US Treasury 1-3 Year Index",
+  "Bloomberg Barclays U.S. Treasury 1-3 Year Index",
+]
+ftse_us_treasury_1_3y = [
+  "FTSE US Treasury 1-3 Years Select Index",
+  "FTSE US Treasury 1-3 Year Index",
+]
+
+# 6. us_intermediate_treasury (3-10y)
+ice_us_treasury_3_7y = [
+  "ICE U.S. Treasury 3-7 Year Index",
+  "ICE US Treasury 3-7 Year Index",
+  "ICE U.S. Treasury 3-7 Year Bond Index",
+]
+ice_us_treasury_7_10y = [
+  "ICE U.S. Treasury 7-10 Year Index",
+  "ICE US Treasury 7-10 Year Index",
+  "ICE U.S. Treasury 7-10 Year Bond Index",
+]
+bloomberg_us_treasury_3_7y = [
+  "Bloomberg U.S. Treasury 3-7 Year Index",
+  "Bloomberg US Treasury 3-7 Year Index",
+  "Bloomberg Barclays U.S. Treasury 3-7 Year Index",
+]
+bloomberg_us_treasury_3_10y = [
+  "Bloomberg U.S. Treasury 3-10 Year Index",
+  "Bloomberg US Treasury 3-10 Year Index",
+  "Bloomberg Barclays U.S. Treasury 3-10 Year Index",
+]
+bloomberg_us_treasury_7_10y = [
+  "Bloomberg U.S. Treasury 7-10 Year Index",
+  "Bloomberg US Treasury 7-10 Year Index",
+  "Bloomberg Barclays U.S. Treasury 7-10 Year Index",
+]
+ftse_us_treasury_3_10y = [
+  "FTSE US Treasury 3-10 Years Select Index",
+  "FTSE US Treasury 3-10 Year Index",
+]
+
+# 7. us_long_treasury (10+y)
+ice_us_treasury_10_20y = [
+  "ICE U.S. Treasury 10-20 Year Index",
+  "ICE US Treasury 10-20 Year Index",
+  "ICE U.S. Treasury 10-20 Year Bond Index",
+]
+ice_us_treasury_20_plus_y = [
+  "ICE U.S. Treasury 20+ Year Index",
+  "ICE US Treasury 20+ Year Index",
+  "ICE U.S. Treasury 20+ Year Bond Index",
+]
+bloomberg_us_treasury_long = [
+  "Bloomberg U.S. Long Treasury Index",
+  "Bloomberg US Long Treasury Index",
+  "Bloomberg Barclays U.S. Long Treasury Index",
+]
+bloomberg_us_treasury_20_plus_y = [
+  "Bloomberg U.S. Treasury 20+ Year Index",
+  "Bloomberg US Treasury 20+ Year Index",
+  "Bloomberg Barclays U.S. Treasury 20+ Year Index",
+]
+ftse_us_treasury_long = [
+  "FTSE US Treasury 10+ Years Select Index",
+  "FTSE US Treasury Long Index",
+]
+
+# 8. us_tips (all-maturity)
+bloomberg_us_tips = [
+  "Bloomberg U.S. Treasury Inflation Protected Securities (TIPS) Index",
+  "Bloomberg US Treasury Inflation-Linked Bond Index",
+  "Bloomberg Barclays U.S. Treasury Inflation Protected Securities (TIPS) Index",
+]
+ice_us_inflation_linked_treasury = [
+  "ICE U.S. Treasury Inflation Linked Bond Index",
+  "ICE US Treasury Inflation Linked Bond Index",
+  "ICE BofA US Inflation-Linked Treasury Index",
+]
+ftse_us_tips = [
+  "FTSE US Inflation-Linked Securities Index",
+  "FTSE US TIPS Index",
+]
+
+# 9. us_investment_grade_credit (broad/all-maturity)
+markit_iboxx_usd_liquid_ig = [
+  "Markit iBoxx USD Liquid Investment Grade Index",
+  "iBoxx USD Liquid Investment Grade Index",
+]
+bloomberg_us_corporate_ig = [
+  "Bloomberg U.S. Corporate Bond Index",
+  "Bloomberg US Corporate Bond Index",
+  "Bloomberg Barclays U.S. Corporate Bond Index",
+]
+ice_bofa_us_corporate_ig = [
+  "ICE BofA US Corporate Index",
+  "ICE BofA U.S. Corporate Index",
+]
+
+# 10. gold
+lbma_gold_price = ["LBMA Gold Price PM", "LBMA Gold Price", "LBMA Gold Price PM USD"]
+london_gold_pm_fix = ["London Gold PM Fix", "London PM Gold Fix"]
+spot_gold_bullion = ["Spot Gold Bullion", "Gold Bullion Spot Price"]
+
+# 11. broad_commodities
+dbiq_optimum_yield_diversified_commodity = [
+  "DBIQ Optimum Yield Diversified Commodity Index Excess Return",
+  "DBIQ Optimum Yield Diversified Commodity Index",
+]
+bloomberg_commodity_index = [
+  "Bloomberg Commodity Index",
+  "Bloomberg Commodity Index Total Return",
+  "Dow Jones-UBS Commodity Index",
+]
+sp_gsci = ["S&P GSCI Index", "S&P GSCI Total Return Index", "S&P GSCI"]
+rogers_international_commodity = ["Rogers International Commodity Index"]
+thomson_reuters_crb = [
+  "Thomson Reuters/CoreCommodity CRB Index",
+  "Refinitiv/CoreCommodity CRB Index",
+]
+summerhaven_dynamic_commodity = [
+  "SummerHaven Dynamic Commodity Index",
+  "SummerHaven Dynamic Commodity Index Total Return",
+]
+
+# 12. us_reits
+dow_jones_us_real_estate = [
+  "Dow Jones U.S. Real Estate Index",
+  "Dow Jones US Real Estate Index",
+  "Dow Jones U.S. Real Estate Capped Index",
+]
+dow_jones_us_select_reit = [
+  "Dow Jones U.S. Select REIT Index",
+  "Dow Jones US Select REIT Index",
+]
+msci_us_investable_market_real_estate = [
+  "MSCI US Investable Market Real Estate 25/50 Index",
+  "MSCI US REIT Index",
+]
+ftse_nareit_all_equity_reits = [
+  "FTSE Nareit All Equity REITs Index",
+  "FTSE NAREIT Equity REITs Index",
+]
+sp_us_reit = ["S&P United States REIT Index", "S&P U.S. REIT Index"]
+wilshire_us_reit = ["Wilshire US REIT Index", "Wilshire U.S. REIT Index"]
