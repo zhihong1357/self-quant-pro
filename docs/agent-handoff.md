@@ -2,29 +2,19 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
-## 2026-12-03（PR #41 修订，决策 0039，G4 第 1 个 PR）· Antigravity · 修复模型 B 第 11 轮全部阻塞项 B1–B3 及建议项 S1–S5、C1
+## 2026-12-03（PR #41 终稿，决策 0039，G4 第 1 个 PR）· Antigravity · 修复模型 B 第 11 轮 B1–B3 及第 13 轮 M1–M2、C-1、C-3，正式立新硬门禁 D、E
 
 **进展**
-- **PR #40（决策 0038）已由所有者合并进 `main`（`b664b94`）**，`STAGE` 正式进入 **G4（统一模型、成本、容量，时间盒 3 周至 2026-12-23）**。
-- 收到模型 B 第 11 轮对 PR #41 的独立复核报告（`review_result_b11_pr41_g4_verdict.md`）：指出 3 项阻塞项（B1–B3）及 5 项建议项（S1–S5）与 2 项增强项（C1–C2）。已在 PR #41 内**一次性修完 B1–B3、S1–S5 与 C1**（零新增外部依赖）：
-  1. **决策 0039 与 `config/protocol.toml`（B1 + S3 + S4）**：新增 [决策 0039](decisions/0039-verdict-hardening-and-lrr-guard.md) 明确列名解锁 `config/protocol.toml`，一次性冻结 8 项确定性门禁参数并同步更新 `docs/protocol.md` 第 5 节与 `docs/decisions/README.md`：
-     - 高阶自相关守卫：`mechanism_exception_max_long_run_ratio = 2.0`、`mechanism_exception_lrr_bartlett_lags = 20`（滞后 1 阶 `> 0.30` 或 `LRR(20) > 2.0` 任一成立即机械拒绝 `t ≥ 2.5` 降档，堵住隔日 AR 7.2% 绕过漏洞）；
-     - 样本窗口与缺口约束：`min_evaluation_periods = 52`、按频率伸缩的最大相邻自然日缺口 `max(14, 1.5 * 365.25 / periods_per_year)` 与有界分段首尾偏移上限 `max(7, 1.2 * 365.25 / periods_per_year)`（严禁越界或挑子窗口）；
-     - 收益口径白名单：`allowed_return_bases = ["excess_over_risk_free", "self_financing_long_short"]`（超额收益须显式注明所扣冻结无风险利率序列标识，禁止类国库券裸总收益冒充阿尔法）。
-  2. **生产裁决函数全面加固 `src/sqp/research/verdict.py` 与 `src/sqp/checks/code.py`（B2 + B3 + S1 + S5 + C1）**：
-     - **B3 零手工注入**：彻底删除 `protocol: ProtocolSpec` 参数，改为从磁盘现读现算 SHA-256（按 `(规范路径, SHA-256)` 缓存）；生产 Actions 事件（`schedule`/`workflow_dispatch`）运行期拒绝覆盖 `protocol_path`/`repo_root`；`src/sqp/checks/code.py` 新增 `verdict-override` 静态 AST 规则拦截 `src/` 和 `scripts/` 里任何覆盖路径或 `**kwargs` 拆包调用（含导入别名）。
-     - **B2 零宽松默认 + 硬绑注册表与账本**：彻底删除 `inherited_trials`/`mechanism_exception`/`card_*_threshold` 等调用方参数与所有宽松默认值；继承试验只从 `registry/inherited/trials.json` 按宇宙领域读取，机制理由与更严门槛只从注册假说卡读取；强制核验 `registry/ledger/trials.jsonl` 哈希链、确认 `(hypothesis_id, segment)` 已登记并硬核 `1 + len(peers) + missing == 账本同宇宙同分段试验数`；压力成本收益（倍率 ≥ 规程/假说卡较高者）与参数扰动必检，同分段存在多试验时 PBO 必填；已烧毁族严禁出确认/金库裁决。
-     - **S1 / S5 / C1**：彻底删除 `mc_seed` 参数，改由 `protocol_sha256 + returns_sha256` 确定性派生，并按哈希排序有效同族序列消除顺序敏感；同族零方差退化序列自动转计独立缺失试验（+1）不再抛错；裁决记录写入 `returns_sha256` 与 `long_run_ratio_check`。
-  3. **CI 双格 2,000 轮纯噪声回归测试 `tests/test_verdict.py`（B1 #4 + S2）**：
-     - 直接调用真实生产函数 `adjudicate_protocol` + 真实冻结 `config/protocol.toml`（`mc_draws = 4000`），在 0 继承试验最严压力边界下全流程过账本核对：
-       - **U2 `ar1_pos` 机制档（2,000 轮，种子 `20261202`）**：实测 **58/2,000 = 2.90%**，机制档生效 **97.35%**，**95% Wilson 上界 3.73% < 5.00%**；
-       - **U2 隔日 AR (`x_t = 0.5*x_{t-2} + e`) 对抗格（2,000 轮，种子 `20261203`）**：实测 **71/2,000 = 3.55%**，LRR(20) 拒绝降档 **98.35%**，**95% Wilson 上界 4.45% < 5.00%**（独立种子 `20261204` 另复验 54/2,000 = 2.70%，合计 4,000 轮 3.13%）。
-     - 另注：此前在 1,200 轮下隔日 AR 种子 `20261203` 曾因置信区间偏宽触及 47/1,200（Wilson 上界 5.17%），恰好实证印证了模型 B S2 的样本量判断；升级为双格各 2,000 轮后两格余量充足且全量测试仍在约 2 分钟内完成。
+- **模型 B 第 13 轮复核（`review_result_b13_pr41_round2_pr42.md`）确认**：PR #41（`ed2631e`）已使第 11 轮 B1–B3 的原始攻击全部失效，2,000 轮纯噪声回归换 6 个独立种子 6/6 全过（合计 12,000 轮 **3.12%**），判定**改完 M1、M2 两处小改动后即可合并**，合并后决策 0038 **条件 A 与条件 C 按其硬要求正式关闭**；同时针对新发现的 5 类更深缺口（N1–N5：20 阶以外慢变依赖、同族副本替换、日频删日子、进程内伪造与前向反复偷看）确立新硬门禁 **D、E**。
+- 已在 PR #41 内完成全部 **M1、M2、C-1、C-3**：
+  1. **M1（准确修正表述并立新门禁 D、E）**：更新 [决策 0039](decisions/0039-verdict-hardening-and-lrr-guard.md) 与 `docs/protocol.md` 第 5 节，去掉“全部实测漏洞一次闭合”和“防挑子窗口”等夸大表述，明确写入：**门禁 D（EWC 慢变依赖方差下限校准）与门禁 E（运行器边界的日历对齐 E1、账本结果哈希核对 E2、实算超额收益/净敞口核验 E3、`run.py` 唯一裁决入口 E4 与全输入内容哈希 E5）全部关闭前，不得出具任何真实数据的确认/金库/前向裁决**。
+  2. **M2（暂闭前向裁决）**：`adjudicate_protocol` 对 `segment == "forward"` 直接报错拒绝（待决策 0030 冻结计划最短前向长度与单次锁后再启用），并在 `tests/test_verdict.py` 补充单元测试。
+  3. **C-1 & C-3**：蒙特卡洛种子改为仅由 `protocol_sha256` 单一派生（单测验证 1-ULP 收益微扰不改变种子与 $N_{\text{eff}}$）；`config/protocol.toml` 补齐 `min_evaluation_periods = 52` 仅作基础兜底的准确注释。
 
 **下一步**
-- 将更新后的 PR #41 交模型 B 第 12 轮复审签字（连同尚未合并的 PR #42），确认决策 0038 **条件 A 与条件 C** 彻底闭合后由所有者以 **`Create a merge commit`** 合并。
-- **提醒编号衔接**：PR #41 合并占用了**决策 0039**，合并后立即把等待审合的 **PR #42（U2 12 槽位冻结）** 里的决策文件顺延重编号为 **决策 0040** 并合入最新 `main` 解开 `docs/agent-handoff.md` 与 `docs/decisions/README.md` 轻微冲突。
-- 随后推进 **G4 第 3 个 PR**：统一模型（信号合成 + 风险模型）、双端成本与容量曲线（含小资金最低佣金与非美 0%/30% 股息预扣税双列）及 `H-0009` 准入/前向门槛（决策 0030），并在已入桶的 U2 百年零成本基线与 U1 上跑通首个真实信号完整准入流程。
+- 将 **PR #41（M1/M2 已修）** 与 **PR #42（`ae6a1f1`，第 12 轮 B1–B2 与 S1–S5 已全修、云端 `ci / tests` 1m42s 绿灯通过）** 合并打包交 **模型 B 一次性签字**。
+- 合并顺序（严格遵守 `AGENTS.md` 第 3 节，只用合并提交 `git merge`，绝不 rebase）：所有者**先合并 PR #41（正式占用决策 `0039`）** → 我立即在 PR #42 分支 `git merge origin/main`，按模型 B 清单将 PR #42 全部 6 个文件 8 处 `0039` 顺延改号为 **`0040`** 并解开两行冲突 → 所有者合并 PR #42（关闭条件 B）。
+- 条件 A、B、C 全闭后，立即双线推进 G4 核心赚钱底座：① **统一模型 + 真实双端成本/小资金容量曲线（含 0%/30% 股息税与闲置现金 0–3M 国库券单独泊车规则）+ U2 百年零成本代理压测 + U2 ETF 数据源立项**；② 在出具首次真实受保护分段裁决前落地精简后的 **门禁 D（EWC 方差下限）+ 门禁 E（直接放在受信运行器 `run.py` 与存储桶锁上）**。
 
 ## 2026-12-02（PR #40，决策 0038）· Antigravity · G3 验收通过，`STAGE` 正式进入 G4（附带三项硬条件）
 

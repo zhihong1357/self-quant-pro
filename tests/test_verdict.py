@@ -802,6 +802,28 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
     assert payload["risk_free_series_id"] == "us_treasury_3m_cmt"
     assert payload["returns_sha256"] == res_a.returns_sha256
 
+    # C-1: 1-ULP perturbation changes returns_sha256 but keeps protocol-only mc_seed identical!
+    series_1ulp = [math.nextafter(series[0], math.inf), *series[1:]]
+    res_1ulp = verdict.adjudicate_protocol(
+        series_1ulp,
+        return_dates=u2_dates,
+        hypothesis_id="H-9001",
+        segment="confirmation",
+        periods_per_year=252.0,
+        return_basis="excess_over_risk_free",
+        risk_free_series_id="us_treasury_3m_cmt",
+        peer_return_series=[peer1, peer2, flat_peer],
+        missing_series_trials=1,
+        stressed_cost_returns=[x - 0.0001 for x in series_1ulp],
+        stressed_cost_multiplier=2.5,
+        param_perturbation_sign_preserved=True,
+        pbo=0.06,
+        repo_root=repo_u2,
+    )
+    assert res_1ulp.returns_sha256 != res_a.returns_sha256
+    assert res_1ulp.derived_mc_seed == res_a.derived_mc_seed
+    assert res_1ulp.effective_trials_mc == res_a.effective_trials_mc
+
     # B2 abuse checks:
     # (a) Omitting peers so count != ledger (5) -> MUST fail closed!
     with pytest.raises(ValueError, match="账本不一致"):
@@ -1144,13 +1166,10 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             repo_root=repo_no_trial,
         )
 
-    # (i) Forward segment enforces max(forward.start, registered_at, burned_through + 1d).
+    # (i) M2 / N5: Forward segment MUST fail closed until Decision 0030 forward rules land.
     repo_fwd = _write_temp_repo(
         tmp_path / "repo_fwd",
         inherited_by_domain={"tradfi": 0},
-        family="tradfi.credit-spread-lead",
-        families_burned=["tradfi.credit-spread-lead"],
-        burned_through="2026-12-10",
         segments_planned=["forward"],
         registered_at="2026-12-15",
         ledger_trials=[
@@ -1164,14 +1183,14 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             }
         ],
     )
-    fwd_dates_early = [date(2026, 12, 12) + timedelta(days=i) for i in range(60)]
+    fwd_dates = [date(2026, 12, 16) + timedelta(days=i) for i in range(60)]
     fwd_series = _series_with_target_t_hac(
         n=60, periods_per_year=365.0, phi=0.0, target_t_hac=3.60, seed=909
     )
-    with pytest.raises(ValueError, match="前向起点"):
+    with pytest.raises(ValueError, match="前向裁决规则尚未由决策定义"):
         verdict.adjudicate_protocol(
             fwd_series,
-            return_dates=fwd_dates_early,
+            return_dates=fwd_dates,
             hypothesis_id="H-9001",
             segment="forward",
             periods_per_year=365.0,
@@ -1183,21 +1202,6 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             param_perturbation_sign_preserved=True,
             repo_root=repo_fwd,
         )
-    fwd_dates_ok = [date(2026, 12, 15) + timedelta(days=i) for i in range(60)]
-    assert verdict.adjudicate_protocol(
-        fwd_series,
-        return_dates=fwd_dates_ok,
-        hypothesis_id="H-9001",
-        segment="forward",
-        periods_per_year=365.0,
-        return_basis="self_financing_long_short",
-        peer_return_series=(),
-        missing_series_trials=0,
-        stressed_cost_returns=fwd_series,
-        stressed_cost_multiplier=2.0,
-        param_perturbation_sign_preserved=True,
-        repo_root=repo_fwd,
-    ).passed
 
     # (j) Looser hypothesis card thresholds than protocol.toml MUST fail closed.
     for tag, kwargs, match in [

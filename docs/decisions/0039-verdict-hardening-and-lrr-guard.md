@@ -2,7 +2,7 @@
 
 - 状态：已接受
 - 日期：2026-12-03
-- 提出：Antigravity（响应模型 B 第 11 轮独立复核报告 `review_result_b11_pr41_g4_verdict.md` 阻塞项 B1–B3 及建议项 S1–S5、C1），所有者合并即批准
+- 提出：Antigravity（响应模型 B 第 11 轮 `review_result_b11_pr41_g4_verdict.md` B1–B3/S1–S5/C1 及第 13 轮 `review_result_b13_pr41_round2_pr42.md` M1–M2/C-1/C-3），所有者合并即批准
 
 ## 背景
 
@@ -32,10 +32,10 @@
 1. **解锁并更新冻结文件 `config/protocol.toml`**，在 `[thresholds]` 小节新增以下 8 项确定性门禁参数（与现有阈值同等受冻结保护，后续修改须另立新决策）：
    - `mechanism_exception_max_long_run_ratio = 2.0`：评估频率收益的 Bartlett 长期方差比 `LRR(lags) > 2.0` 时，同样机械禁止使用 `t ≥ 2.5` 机制降档，强制适用默认 `t ≥ 3.0`；
    - `mechanism_exception_lrr_bartlett_lags = 20`：条件 C 长期方差比检验的 Bartlett 滞后窗口；
-   - `min_evaluation_periods = 52`：确认裁决的最短评估期数（至少 1 年周频或约 2.5 个月日频）；
-   - `max_calendar_gap_days_floor = 14` 与 `max_calendar_gap_period_multiplier = 1.5`：分段内相邻评估日期最大允许自然日缺口为 `max(14, 1.5 * 365.25 / periods_per_year)`（日频/周频 14 天，月频约 45.7 天）；
-   - `max_segment_boundary_slack_days_floor = 7` 与 `max_segment_boundary_slack_period_multiplier = 1.2`：有界分段（探索/确认/金库）首尾收益日期与注册分段起止边界的最大允许自然日偏移为 `max(7, 1.2 * 365.25 / periods_per_year)`（且严禁任何日期越出分段边界）；
-   - `allowed_return_bases = ["excess_over_risk_free", "self_financing_long_short"]`：生产裁决仅接受扣除冻结无风险利率的超额收益（`excess_over_risk_free`，须注明冻结无风险利率序列标识，如 U2 美国财政部短期国债基础源）或自融资美元中性多空收益（`self_financing_long_short`），严禁未扣无风险利率的裸总收益进入裁决。
+   - `min_evaluation_periods = 52`：兜底最短样本期数（不随频率缩放；完整日期核对与前向最短长度由后续 E1 与决策 0030 接管）；
+   - `max_calendar_gap_days_floor = 14` 与 `max_calendar_gap_period_multiplier = 1.5`：临时基础最大相邻自然日缺口 `max(14, 1.5 * 365.25 / periods_per_year)`（后续 E1 逐日等于冻结交易日历落地后移除）；
+   - `max_segment_boundary_slack_days_floor = 7` 与 `max_segment_boundary_slack_period_multiplier = 1.2`：有界分段首尾临时基础偏移上限 `max(7, 1.2 * 365.25 / periods_per_year)`（严禁越出边界；后续 E1 落地后移除）；
+   - `allowed_return_bases = ["excess_over_risk_free", "self_financing_long_short"]`：生产裁决口径白名单（扣除冻结无风险利率的超额收益或自融资美元中性多空收益；当前为接口声明校验，运行器按宇宙卡唯一无风险利率实算与日净敞口 ≤ 1% 核验由后续 E3 落地）。
 
 2. **强制加固唯一生产裁决入口 `sqp.research.verdict.adjudicate_protocol`**：
    - **消除手工注入（B3）**：删除 `protocol: ProtocolSpec` 参数，一律从磁盘读取 `config/protocol.toml` 原字节现算 SHA-256 并按 `(规范路径, SHA-256)` 缓存解析结果；在 GitHub Actions 生产运行事件（`schedule` / `workflow_dispatch`）下运行期禁止传入非默认 `protocol_path` 或 `repo_root`，同时在 `src/sqp/checks/code.py` 增加静态规则 `verdict-override`，拦截 `src/` 与 `scripts/` 中任何向 `adjudicate_protocol` 传入 `protocol_path`、`repo_root` 或 `**kwargs` 的调用。
@@ -44,11 +44,23 @@
      - 继承试验次数只从 `registry/inherited/trials.json` 按研究宇宙所属领域机械读取，机制理由与更严门槛只从已合并/登记的假说卡 `registry/hypotheses/H-NNNN.toml` 读取（受保护分段须为 `registered`/`confirmed` 且计划包含该分段，严禁对已烧毁假说族出确认/金库裁决）；
      - 强制校验 `registry/ledger/trials.jsonl` 哈希链完整性，确认该 `(hypothesis_id, segment)` 已登记试验卡，并硬性核对 `1 + len(peer_return_series) + missing_series_trials == 账本中同宇宙同分段累计试验数`；
      - 压力成本收益（倍率不低于规程与假说卡较高者）与参数扰动符号保持改为必检，缺少即报错、不通过即判“不通过”；当存在同宇宙同分段其他试验（`len(peer_return_series) > 0` 或 `missing_series_trials > 0`）时，PBO 改为必填。
-   - **确定性种子、退化同族处理与审计指纹（S1、S5、C1）**：删除 `mc_seed` 参数，改为由 `protocol_sha256` 与候选序列规范 IEEE-754 字节的 `returns_sha256` 确定性派生，同时按哈希排序有效同族序列以消除顺序敏感；零方差退化同族序列自动转计为独立缺失试验（+1）不再抛错；裁决记录写入 `returns_sha256` 与 `long_run_ratio_check`。
-   - **升级 CI 纯噪声回归测试（S2 + B1）**：生产函数回归测试升级为 U2 `ar1_pos` 机制档 **2,000 轮**（实测 **58/2,000 = 2.90%**，95% Wilson 上界 **3.73% < 5%**，机制档生效 97.35%）+ 隔日自相关（`x_t = 0.5 * x_{t-2} + e`）对抗格 **2,000 轮**（实测 **71/2,000 = 3.55%**，95% Wilson 上界 **4.45% < 5%**，LRR(20) 拒绝降档 98.35%；独立种子 `20261204` 复验 54/2,000 = 2.70%，合计 4,000 轮 3.13%），双格机械断言 95% Wilson 置信区间上界严格 **< 5%**。
+   - **确定性种子、退化同族处理与审计指纹（S1 / C-1、S5、C1）**：删除 `mc_seed` 参数，改由 `protocol_sha256` 单一确定性派生（彻底消除微小浮点扰动重抽种子），同时按哈希排序有效同族序列以消除顺序敏感；零方差退化同族序列自动转计为独立缺失试验（+1）不再抛错；裁决记录写入 `returns_sha256` 与 `long_run_ratio_check`。
+   - **暂闭前向分段裁决（M2 / N5）**：在[决策 0030](0030-h0009-waits-for-the-model.md) 约定的前向计划最短长度与单次裁决锁正式落地之前，`adjudicate_protocol` 对 `segment == "forward"` 一律直接报错拒绝，防止前向数据按月反复偷看放大误报率。
+   - **升级 CI 纯噪声回归测试（S2 + B1）**：生产函数回归测试升级为 U2 `ar1_pos` 机制档 **2,000 轮**（`ed2631e` 基线实测 **58/2,000 = 2.90%**，95% Wilson 上界 **3.73% < 5%**，模型 B 独立换 6 个种子合计 12,000 轮 **3.12%**、6/6 全过）+ 隔日自相关（`x_t = 0.5 * x_{t-2} + e`）对抗格 **2,000 轮**（`ed2631e` 基线实测 **71/2,000 = 3.55%**，95% Wilson 上界 **4.45% < 5%**，LRR(20) 拒绝降档 98.35%）；按 C-1 改用纯 `protocol_sha256` 派生种子后双格 2,000 轮回归全量复测继续严格满足 95% Wilson 上界 **< 5%**。
+
+3. **正式确立两项新硬门禁 D、E（模型 B 第 13 轮复核新发现 N1–N5）**：
+   本决策合入后，[决策 0038](0038-g3-accepted.md) 的**条件 A 与条件 C 按其写明的硬要求正式关闭**；但模型 B 第 13 轮对抗实验进一步暴露了 5 类更深层缺口（20 阶以外的慢变依赖、同族序列替换为副本、删日子挑样本、进程内自报审计标记可伪造、以及前向反复偷看）。因此本决策立下不可逾越的新硬红线——**在下列门禁 D 与门禁 E 全部关闭之前，系统不得出具任何真实数据的确认、金库或前向裁决**：
+   - **门禁 D（对慢变依赖稳健的方差估计）**：针对半衰期约 69 个交易日的慢变漂移（w = 0.25%–1%）与 21 阶周期自相关导致 7 阶 Bartlett HAC 低估方差的问题，须在后续决策中校准等权余弦（EWC）方差下限（在 $\nu \in \{8, 12, 16\}$ 之间权衡误报率与真实信号夏普 1.0/1.5 通过率，由所有者拍板可接受的功效损失），使现有各格加慢变 0.25%/0.5% 格在 2,000 轮压力设置下 95% Wilson 上界均 `< 5%`，并将慢变 0.5% 格纳入 CI 回归。
+   - **门禁 E（运行器边界的输入绑定与全链路审计，优先从架构源头在受信运行器与私有存储桶锁上闭合）**：
+     - **E1**：`return_dates` 须逐日等于该宇宙冻结交易日历在分段内的全部交易日（周/月频取对应期末交易日），届时移除当前作为临时兜底的 14 天缺口与 7 天首尾松弛；
+     - **E2**：运行器将每条试验收益序列 SHA-256 写入账本，裁决时逐条重算候选与同族哈希，须与账本中同（宇宙，分段）记录完全一致（不多、不少、不重复），堵死同族副本替换；
+     - **E3**：超额收益由运行器按宇宙卡登记的唯一冻结无风险利率序列（附数据快照哈希）直接实算，`risk_free_series_id` 须精确匹配宇宙卡白名单；`self_financing_long_short` 仅在运行器核验每日净敞口 ≤ 1% 时允许；
+     - **E4**：`src/sqp/research/run.py` 对受保护分段一律通过 `adjudicate_protocol` 出裁决，拒绝研究代码自报“通过”，并配 `sqp check` 校验受保护分段结论须附完整裁决记录；
+     - **E5**：裁决记录写入全部输入文件与输入序列的内容哈希（假说卡、宇宙卡、继承文件、账本链头、同族序列、压力成本序列、日期序列与代码提交号），由进程外 CI/审计核对，不依赖进程内自报布尔标记；
+     - **E6（静态规则范围待模型 B 确认）**：模型 B 第 13 轮同时建议扩展静态规则以拦截进程内别名/属性赋值绕过；鉴于研究代码运行于独立 Linux 低权用户沙箱（`sqp-study`）、`run.py` 仅在经独立复核并合并的 `main` 上运行且叠加 E5 进程外全输入哈希核对，将在门禁 E 落地 PR 中与模型 B 确认是否需要扩展进程内 AST 规则（若模型 B 仍认为必要则同步补齐）。
 
 ## 后果
 
-- `config/protocol.toml` 的文件指纹（SHA-256）将随本次新增门禁参数更新，后续所有生产裁决自动记录新指纹；`docs/protocol.md` 第 5 节同步更新说明。
-- 决策 0038 条件 A 与条件 C 的全部实测漏洞（高阶自相关、输入绕过、对象注入、种子挑选、样本窗口与裸收益口径）在合并本 PR 后一次闭合。
-- 若未来引入新的合法收益口径（例如带明确融资基准的期货保证金超额收益）或调整最短窗口期数，须通过新决策解锁 `config/protocol.toml` 并补做纯噪声回归验证。
+- `config/protocol.toml` 的文件指纹（SHA-256）随本次新增门禁参数更新，后续所有生产裁决自动记录新指纹；`docs/protocol.md` 第 5 节同步更新准确边界说明。
+- 决策 0038 条件 A 与条件 C 的硬要求在本 PR 合并后关闭；在门禁 D 与门禁 E 全部闭合之前，系统可继续推进统一模型、成本/容量曲线、探索集/百年零成本代理研究与 U2 数据源立项，但**严禁出具任何真实数据的确认、金库或前向裁决**。
+- `segment == "forward"` 在决策 0030 的前向最短长度与单次锁落地前保持关闭状态；未来引入新的合法收益口径或落地门禁 D/E 时，须通过新决策解锁 `config/protocol.toml` 并补做回归验证。

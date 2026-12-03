@@ -14,8 +14,8 @@ read directly from the repository and cross-checked:
   same-universe, same-segment trials in `registry/ledger/trials.jsonl`;
 - Stress-cost returns, parameter-perturbation sign preservation, and PBO (whenever peer
   or missing trials exist in the segment) are mandatory;
-- `mc_seed` is deterministically derived from `protocol_sha256` and canonical IEEE-754
-  `returns_sha256` (no caller seed shopping).
+- `mc_seed` is deterministically derived solely from `protocol_sha256` (no caller seed shopping);
+- `segment == "forward"` fails closed until Decision 0030 planned length & once-only lock land.
 
 Internal calculations directly reuse the G3-calibrated primitives:
 - `sqp.research.engine.long_run_ratio`
@@ -335,9 +335,9 @@ def _canonical_series_sha256(vals: Sequence[float]) -> str:
     return hashlib.sha256(packed).hexdigest()
 
 
-def _derive_mc_seed(protocol_sha256: str, returns_sha256: str) -> int:
-    """Deterministically derive MC seed from protocol hash + candidate returns hash (S1)."""
-    digest = hashlib.sha256(f"{protocol_sha256}:{returns_sha256}".encode("ascii")).digest()
+def _derive_mc_seed(protocol_sha256: str) -> int:
+    """Deterministically derive MC seed solely from `protocol_sha256` (Model B C-1)."""
+    digest = hashlib.sha256(protocol_sha256.encode("ascii")).digest()
     return int.from_bytes(digest[:8], "big")
 
 
@@ -705,8 +705,9 @@ def adjudicate_protocol(
       and allowed excess/self-financing return basis;
     - Denies `t_stat_with_mechanism` whenever lag-1 autocorrelation > 0.30 OR Bartlett
       `LRR(20) > 2.0`;
-    - Deterministically derives MC seed from `protocol_sha256 + returns_sha256`, sorts valid
+    - Deterministically derives MC seed solely from `protocol_sha256`, sorts valid
       peers by hash, and counts degenerate zero-variance peers as independent missing trials;
+    - Rejects `segment == "forward"` until Decision 0030 forward rules land (M2);
     - Requires stress-cost returns (`>= effective_cost_multiplier`), parameter perturbation
       sign preservation, and PBO whenever multiple trials exist in the segment.
     """
@@ -729,6 +730,10 @@ def adjudicate_protocol(
         raise ValueError(f"hypothesis_id 必须形如 H-0001，实际为 {hypothesis_id!r}")
     if not isinstance(segment, str) or segment not in spec.segments:
         raise ValueError(f"segment 必须是 {'/'.join(spec.segments)} 之一，实际为 {segment!r}")
+    if segment == "forward":
+        raise ValueError(
+            "前向裁决规则尚未由决策定义（须待决策 0030 冻结计划最短前向长度与单次裁决锁后再启用）"
+        )
     if (
         isinstance(periods_per_year, bool)
         or not isinstance(periods_per_year, (int, float))
@@ -938,9 +943,9 @@ def adjudicate_protocol(
     effective_dsr = max(spec.deflated_sharpe, card_dsr)
     effective_pbo_max = min(spec.pbo_max, card_pbo)
 
-    # S1 & C1: Canonical returns fingerprint and un-gameable deterministic MC seed.
+    # S1 / C-1 & C1: Canonical returns fingerprint and un-gameable protocol-only MC seed.
     returns_sha256 = _canonical_series_sha256(vals)
-    derived_mc_seed = _derive_mc_seed(spec.protocol_sha256, returns_sha256)
+    derived_mc_seed = _derive_mc_seed(spec.protocol_sha256)
 
     # S7 trial aggregation via calibrated `effective_trials_from_corr`.
     corr_inputs = ([vals] if candidate_has_variance else []) + valid_peers
