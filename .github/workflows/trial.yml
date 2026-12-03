@@ -103,6 +103,7 @@ jobs:
           TRIAL: ${{ inputs.trial }}
         run: uv run sqp trial run -- "$TRIAL"
       - name: 受保护分段进程外重放验真（门禁 E5 / R3，决策 0043）
+        if: ${{ !cancelled() }}
         env:
           TRIAL: ${{ inputs.trial }}
           EXPECTED_COMMIT: ${{ github.sha }}

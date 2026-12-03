@@ -34,7 +34,7 @@
      - **新增**冻结参数：`require_exact_trading_calendar = true`（E1）与 `max_self_financing_abs_net_exposure = 0.01`（E3，每期绝对净敞口上限 1%）。
    - **`registry/universes/U1.toml`**（更新后 SHA-256：`4d1a5115e5a610bd17ddbf5caf321543cce8e3c302b552faa464024a85117c14`）与 **`registry/universes/U2.toml`**（更新后 SHA-256：`bb0130042ca41f98c08eb505df32b45fd77b1bfe10fa7d9f094571aec1548ec0`）：
      - 原样保留全部 `[segments.*]` 与 `[exposure]`，仅新增冻结的 `[calendar]`（`U1`: `"crypto_utc_daily"`，`U2`: `"nyse_trading_days"`）与唯一 `[risk_free]` 基准（均为 `series_id = "us_treasury_3m_cmt"`、`dataset = "datasets/us-treasury/ust-par-yield-curve/v1"`、`column = "3 Mo"`、`day_count = 365.0`、`max_staleness_days = 10`；U1 加密多空永续仍走 `self_financing_long_short`，但任何非自融资方向性 U1 策略同样必须跑赢 3M 美国国债，防止类无风险稳定币收益伪装超额）。
-   - **`.github/workflows/trial.yml`**（更新后 SHA-256：`77f265201d7e90969eb7b3e15f038b4c2225af13591d663c139151737d7cba45`）：
+   - **`.github/workflows/trial.yml`**（更新后 SHA-256：`f97c224b1450be244a174a61e3ea099936e58b6408c63360038878c96ace18ca`）：
      - 为 `actions/checkout` 增加 `fetch-depth: 0`（确保 `git merge-base --is-ancestor` 具备完整 `refs/remotes/origin/main` 祖先历史）；
      - 在“跑试验”之后紧接新增必跑步骤“受保护分段进程外重放验真（门禁 E5 / R3）”：`uv run sqp trial replay --post-run --expected-commit "$EXPECTED_COMMIT" -- "$TRIAL"`（其中 `EXPECTED_COMMIT` 绑定 `${{ github.sha }}`），受保护普通分段试验重放失败即令工作流报错终止。
 
