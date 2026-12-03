@@ -7,7 +7,7 @@
 universe = "U2"
 version = 2
 frozen_before_etf_download = true
-decision = "docs/decisions/0041-u2-slot-historical-names-and-b-prime.md"
+decision = "docs/decisions/0042-u2-slot-historical-names-and-b-prime.md"
 
 [eligibility]
 # 决策 0034 第 3.1 节、模型 B 第 12 轮 B2(a)/(b) & 第 14 轮门禁 B′：可机械判定的合格产品边界
@@ -258,7 +258,7 @@ benchmark_families = [
 # 显式排除：纯抵押型 REITs（mREITs）与非美房地产 ETF
 
 # --- 基准指数族确切全名映射表（S5 + 门禁 B′-1：只允许规范化后精确匹配，严禁子串/模糊匹配）---
-# 仅收录经 SEC 文件或指数商公开公告证实的 1993 年以来官方改名记录（决策 0041 逐条附证据），
+# 仅收录经 SEC 文件或指数商公开公告证实的 1993 年以来官方改名记录（决策 0042 逐条附证据），
 # 不新增基准族，不调整 12 槽位归属。商标符号（®/™/℠）由代码规范化统一剔除（B′-2）。
 [benchmark_index_names]
 # 1. us_large_cap_equity
