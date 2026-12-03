@@ -379,6 +379,58 @@ def test_autocorrelation_makes_results_look_better_than_they_are_and_is_correcte
     )
 
 
+def _ewc_by_hand(values: list[float], nu: int) -> float:
+    """Independent LLSW (2018) EWC formula: (1/nu) * sum_j (sqrt(2/T) sum_t cos(...) u_t)^2."""
+    n = len(values)
+    mean = sum(values) / n
+    u = [v - mean for v in values]
+    omega = 0.0
+    for j in range(1, nu + 1):
+        lam = math.sqrt(2.0 / n) * sum(
+            math.cos(math.pi * j * (t - 0.5) / n) * u[t - 1] for t in range(1, n + 1)
+        )
+        omega += lam * lam / nu
+    plain = sum(x * x for x in u) / n
+    return max(1.0, omega / plain)
+
+
+def test_ewc_long_run_ratio_matches_llsw_formula_and_fails_closed():
+    """Gate D (Decision 0041): equal-weighted cosine long-run variance ratio, floored at 1."""
+    trend = [0.01 * t + (0.003 if t % 2 else -0.003) for t in range(120)]
+    assert engine.ewc_long_run_ratio(trend, 12) == pytest.approx(_ewc_by_hand(trend, 12), rel=1e-12)
+    assert engine.ewc_long_run_ratio(trend, 12) > 5.0  # Parseval ceiling is n/nu = 10.0
+    wobble = [0.02, -0.01, 0.03, -0.02, 0.01, 0.00, 0.02, -0.01, 0.015, 0.005]
+    assert engine.ewc_long_run_ratio(wobble, 4) == pytest.approx(_ewc_by_hand(wobble, 4), rel=1e-12)
+    # nu is clipped to n - 1 orthogonal waves on short samples.
+    assert engine.ewc_long_run_ratio(trend[:6], 12) == pytest.approx(_ewc_by_hand(trend[:6], 5))
+    # Constant and near-constant series never inflate.
+    assert engine.ewc_long_run_ratio([0.01] * 50, 12) == 1.0
+    assert engine.ewc_long_run_ratio([0.0] * 50, 12) == 1.0
+    for bad_nu in (0, -3, True, 12.0):
+        with pytest.raises(ValueError, match="nu"):
+            engine.ewc_long_run_ratio(trend, bad_nu)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="至少要 4 期"):
+        engine.ewc_long_run_ratio([0.1, 0.2, 0.3], 12)
+
+
+def test_ewc_long_run_ratio_tracks_autocorrelation_and_sees_slow_drift_bartlett_misses():
+    """EWC(12) averages ~ (1+rho)/(1-rho) for AR(1); never rewards negative dependence; and
+    detects a slow regime wave that lag-1 and a 20-lag Bartlett window barely register."""
+    pos = [engine.ewc_long_run_ratio(ar1(0.4, 4000, s), 12) for s in range(40)]
+    assert sum(pos) / len(pos) == pytest.approx(2.33, rel=0.15)
+    iid = [engine.ewc_long_run_ratio(ar1(0.0, 4000, 100 + s), 12) for s in range(40)]
+    assert 1.0 <= sum(iid) / len(iid) < 1.35
+    assert engine.ewc_long_run_ratio(ar1(-0.4, 4000, 3), 12) == 1.0
+
+    import random
+
+    rng = random.Random(7)
+    n = 2000
+    wave = [rng.gauss(0, 1) + 0.25 * math.sin(2 * math.pi * 1.3 * t / n) for t in range(n)]
+    assert engine.long_run_ratio(wave, 20) < 2.0
+    assert engine.ewc_long_run_ratio(wave, 12) > 2.0
+
+
 def test_results_are_rounded_to_ten_digits():
     assert engine.rounded(1 / 3) == float("0.3333333333")
     assert engine.rounded(float("nan")) is None

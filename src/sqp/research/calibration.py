@@ -507,6 +507,8 @@ class SeriesEvaluation:
     dsr_hac: float
     drop_best_positive: bool
     positive_quarters: int
+    bartlett_long_run_ratio: float = 1.0
+    ewc_long_run_ratio: float | None = None
 
 
 def evaluate_return_series(
@@ -515,15 +517,22 @@ def evaluate_return_series(
     periods_per_year: float,
     trials: int,
     drop_best_periods: int = 2,
+    ewc_nu: int | None = None,
 ) -> SeriesEvaluation:
-    """Compute exact fat-tail t, Bartlett HAC t, raw & HAC-adjusted DSR, and robustness flags.
+    """Compute fat-tail t, HAC t (Bartlett or Bartlett+EWC floor), raw & HAC DSR, and flags.
 
-    Uses the identical lag rule and moment formulas as `sqp.research.engine.summarize` and
-    `sqp.stats.deflated_sharpe`.
+    Uses the identical Bartlett lag rule and moment formulas as `sqp.research.engine.summarize`
+    and `sqp.stats.deflated_sharpe`. When `ewc_nu` is provided (Gate D), enforces the low-
+    frequency variance floor `effective_lrr = max(lrr_bartlett, lrr_ewc(ewc_nu))` for BOTH
+    `t_stat_hac` and `dsr_hac`.
     """
     n = len(values)
     if n < 4:
         raise ValueError("至少需要 4 期收益")
+    if ewc_nu is not None and (
+        isinstance(ewc_nu, bool) or not isinstance(ewc_nu, int) or ewc_nu < 1
+    ):
+        raise ValueError("ewc_nu 必须是正整数或 None")
     vals = [float(v) for v in values]
     mean = sum(vals) / n
     centred = [v - mean for v in vals]
@@ -541,6 +550,8 @@ def evaluate_return_series(
             dsr_hac=0.5,
             drop_best_positive=False,
             positive_quarters=0,
+            bartlett_long_run_ratio=1.0,
+            ewc_long_run_ratio=1.0 if ewc_nu is not None else None,
         )
 
     sd = math.sqrt(var)
@@ -552,13 +563,15 @@ def evaluate_return_series(
     t_stat = sr / se
 
     lags = max(int(4 * (n / 100) ** (2 / 9)), round(7 * periods_per_year / 365))
-    lrr = engine.long_run_ratio(vals, lags)
-    inflation = math.sqrt(lrr)
+    lrr_bartlett = engine.long_run_ratio(vals, lags)
+    lrr_ewc = engine.ewc_long_run_ratio(vals, ewc_nu) if ewc_nu is not None else None
+    effective_lrr = max(lrr_bartlett, lrr_ewc) if lrr_ewc is not None else lrr_bartlett
+    inflation = math.sqrt(effective_lrr)
     t_stat_hac = t_stat / inflation
 
     dsr_raw = stats.deflated_sharpe(sr, n, max(1, trials), skew=skew, kurtosis=kurt)
     # Exact continuous HAC-adjusted DSR: under positive autocorrelation (Lo 2002), both
-    # the null Sharpe dispersion (expected max) and estimator SE inflate by sqrt(LRR).
+    # the null Sharpe dispersion (expected max) and estimator SE inflate by sqrt(effective_lrr).
     eff_trials = max(1, trials)
     if eff_trials > 1:
         z1 = _Z.inv_cdf(1.0 - 1.0 / eff_trials)
@@ -591,13 +604,15 @@ def evaluate_return_series(
         sharpe_annual=sr * math.sqrt(periods_per_year),
         t_stat=t_stat,
         t_stat_hac=t_stat_hac,
-        autocorrelation_factor=lrr,
+        autocorrelation_factor=effective_lrr,
         skew=skew,
         kurtosis=kurt,
         dsr_raw=dsr_raw,
         dsr_hac=dsr_hac,
         drop_best_positive=drop_pos,
         positive_quarters=pos_q,
+        bartlett_long_run_ratio=lrr_bartlett,
+        ewc_long_run_ratio=lrr_ewc,
     )
 
 
