@@ -1,0 +1,248 @@
+# U2（美国上市跨资产 ETF）12 槽位机械归属表与无幸存者偏差龙头选品规则（决策 0034、0038 条件 B、0039）。
+# 在下载任何 U2 ETF 日线价格数据之前冻结；本文件受 config/* 冻结与禁删保护。
+# 任何后续修改必须在同一个 PR 新增决策记录，正文写明 config/u2_slots.toml。
+# 重要原则：本表只按资产类别、地域、久期分段、底层实现与基准指数族机械归类，严禁手挑或写死幸存者代码清单。
+
+universe = "U2"
+version = 1
+frozen_before_etf_download = true
+decision = "docs/decisions/0039-u2-12-slot-membership-freeze.md"
+
+[eligibility]
+# 决策 0034 第 3.1 节：可机械判定的合格产品边界（消除“实物/物理”定义歧义）
+allowed_exchanges = ["NYSE_ARCA", "NASDAQ", "CBOE_BZX", "NYSE"]
+allowed_structures = ["etf", "physical_bullion_trust", "commodity_futures_pool"]
+forbidden_structures = ["etn", "total_return_swap", "closed_end_fund", "mutual_fund"]
+required_leverage_factor = 1.0
+allow_inverse = false
+allow_embedded_leverage = false
+allow_total_return_swap_primary = false
+allow_single_stock = false
+allow_crypto = false                    # 加密 ETF 归属 U1，防止风险重复暴露
+
+[selection]
+# 决策 0034 / docs/research-map.md 第 7.3 节：六项防前视与防幸存者偏差机械选品口径
+volume_basis = "unadjusted_close_times_unadjusted_sip_volume"  # 严格未复权收盘价 × 未复权全美合并成交量
+min_trading_days_listed = 252           # 上市满 252 个交易日方可进入候选；之前槽位严格零权重
+adv_window_trading_days = 60            # 过去 60 个交易日日均未复权合并成交额
+min_valid_days_in_adv_window = 60       # 60 日窗口内须全勤有效（缺口或零成交天数即不合格）
+switch_lead_ratio = 0.25                # 新候选须领先在任龙头至少 25%（ADV >= 1.25 * incumbent）
+switch_consecutive_days = 60            # 须连续 60 个交易日持续领先 >= 25% 才切换（中断即归零）
+forced_switch_halt_days = 5             # 在任龙头退市、合并、丧失资格或连续停牌 >= 5 个交易日时强制切换
+execution_lag_trading_days = 1          # t 日收盘后判定，t+1 日执行生效（严禁当日收盘前视）
+tie_breaker = ["earliest_inception_date", "symbol_asc"]  # ADV 完全相同时确定性破平规则
+
+# --- 12 个正交经济槽位（严格互斥：任意产品若同时命中多于 1 个槽位则代码报错拒绝）---
+# 注：示例基准指数族为按经济定义预先锁定的指数族标识；美国国债三档久期 (0, 3]、(3, 10]、(10, +inf) 构成严格无重叠划分。
+
+[[slots]]
+id = "us_large_cap_equity"
+label = "美股大盘"
+asset_class = "equity"
+region = "us"
+sub_category = "large_cap_broad"
+allowed_structures = ["etf"]
+allowed_mechanisms = ["equity_basket"]
+benchmark_families = [
+  "sp_500",
+  "russell_1000",
+  "crsp_us_large_cap",
+  "crsp_us_total_market",
+  "dow_jones_us_large_cap",
+  "msci_usa",
+  "msci_usa_large_cap",
+  "russell_3000",
+  "sp_1500",
+]
+# 显式排除：行业窄基（如 Nasdaq-100 排除金融股）、主题型、主动选股与单因子策略
+
+[[slots]]
+id = "us_small_value_equity"
+label = "美股小盘/价值"
+asset_class = "equity"
+region = "us"
+sub_category = "small_cap_or_small_value"
+allowed_structures = ["etf"]
+allowed_mechanisms = ["equity_basket"]
+benchmark_families = [
+  "russell_2000",
+  "russell_2000_value",
+  "sp_600",
+  "sp_600_value",
+  "crsp_us_small_cap",
+  "crsp_us_small_cap_value",
+  "dow_jones_us_small_cap",
+  "msci_usa_small_cap",
+  "msci_usa_small_cap_value",
+]
+
+[[slots]]
+id = "developed_ex_us_equity"
+label = "发达非美股票"
+asset_class = "equity"
+region = "developed_ex_us"
+sub_category = "broad_market"
+allowed_structures = ["etf"]
+allowed_mechanisms = ["equity_basket"]
+benchmark_families = [
+  "msci_eafe",
+  "ftse_developed_ex_us",
+  "ftse_developed_all_cap_ex_us",
+  "msci_world_ex_usa",
+  "sp_developed_ex_us_bmi",
+  "dow_jones_developed_ex_us",
+]
+
+[[slots]]
+id = "emerging_market_equity"
+label = "新兴市场股票"
+asset_class = "equity"
+region = "emerging"
+sub_category = "broad_market"
+allowed_structures = ["etf"]
+allowed_mechanisms = ["equity_basket"]
+benchmark_families = [
+  "msci_emerging_markets",
+  "msci_emerging_markets_imi",
+  "ftse_emerging",
+  "ftse_emerging_all_cap",
+  "sp_emerging_bmi",
+]
+
+[[slots]]
+id = "us_short_treasury_cash"
+label = "短久期美债/现金"
+asset_class = "sovereign_bond"
+region = "us"
+sub_category = "nominal_treasury_short"
+allowed_structures = ["etf"]
+allowed_mechanisms = ["sovereign_bond_basket"]
+maturity_min_years_exclusive = 0.0      # 严格划分 (0, 3.0] 年
+maturity_max_years_inclusive = 3.0
+benchmark_families = [
+  "ice_us_treasury_0_3m",
+  "ice_us_treasury_1_3y",
+  "bloomberg_us_t_bill_1_3m",
+  "bloomberg_us_treasury_0_1y",
+  "bloomberg_us_treasury_1_3y",
+  "ftse_us_treasury_1_3y",
+]
+
+[[slots]]
+id = "us_intermediate_treasury"
+label = "中久期美债"
+asset_class = "sovereign_bond"
+region = "us"
+sub_category = "nominal_treasury_intermediate"
+allowed_structures = ["etf"]
+allowed_mechanisms = ["sovereign_bond_basket"]
+maturity_min_years_exclusive = 3.0      # 严格划分 (3.0, 10.0] 年（对应 protocol.toml 临时参照组合 40% 槽位）
+maturity_max_years_inclusive = 10.0
+benchmark_families = [
+  "ice_us_treasury_3_7y",
+  "ice_us_treasury_7_10y",
+  "bloomberg_us_treasury_3_7y",
+  "bloomberg_us_treasury_3_10y",
+  "bloomberg_us_treasury_7_10y",
+  "ftse_us_treasury_3_10y",
+]
+
+[[slots]]
+id = "us_long_treasury"
+label = "长久期美债"
+asset_class = "sovereign_bond"
+region = "us"
+sub_category = "nominal_treasury_long"
+allowed_structures = ["etf"]
+allowed_mechanisms = ["sovereign_bond_basket"]
+maturity_min_years_exclusive = 10.0     # 严格划分 (10.0, +inf) 年
+benchmark_families = [
+  "ice_us_treasury_10_20y",
+  "ice_us_treasury_20_plus_y",
+  "bloomberg_us_treasury_long",
+  "bloomberg_us_treasury_20_plus_y",
+  "ftse_us_treasury_long",
+]
+
+[[slots]]
+id = "us_tips"
+label = "通胀保值债 TIPS"
+asset_class = "inflation_linked_bond"
+region = "us"
+sub_category = "tips_broad"
+allowed_structures = ["etf"]
+allowed_mechanisms = ["inflation_linked_bond_basket"]
+benchmark_families = [
+  "bloomberg_us_tips",
+  "bloomberg_us_tips_0_5y",
+  "ice_us_inflation_linked_treasury",
+  "ftse_us_tips",
+]
+
+[[slots]]
+id = "us_investment_grade_credit"
+label = "投资级信用债"
+asset_class = "corporate_bond"
+region = "us"
+sub_category = "usd_investment_grade_corporate"
+allowed_structures = ["etf"]
+allowed_mechanisms = ["corporate_bond_basket"]
+benchmark_families = [
+  "markit_iboxx_usd_liquid_ig",
+  "bloomberg_us_corporate_ig",
+  "bloomberg_us_intermediate_corporate_ig",
+  "ice_bofa_us_corporate_ig",
+]
+# 显式排除：高收益/垃圾债，以及混入大量国债/MBS 的综合债指数（防与美债三槽位重复暴露）
+
+[[slots]]
+id = "gold"
+label = "黄金"
+asset_class = "precious_metal"
+region = "global"
+sub_category = "physical_gold_bullion"
+allowed_structures = ["etf", "physical_bullion_trust"]
+allowed_mechanisms = ["physical_bullion"]
+benchmark_families = [
+  "lbma_gold_price",
+  "london_gold_pm_fix",
+  "spot_gold_bullion",
+]
+# 显式排除：金矿股 ETF、黄金 ETN、合成掉期黄金产品
+
+[[slots]]
+id = "broad_commodities"
+label = "综合大宗商品"
+asset_class = "commodities"
+region = "global"
+sub_category = "diversified_multi_sector_futures"
+allowed_structures = ["etf", "commodity_futures_pool"]
+allowed_mechanisms = ["exchange_traded_futures"]
+min_commodity_sectors = 3               # 至少覆盖 3 个独立商品板块（能源/金属/农产品），排除单一商品基金
+benchmark_families = [
+  "dbiq_optimum_yield_diversified_commodity",
+  "bloomberg_commodity_index",
+  "sp_gsci",
+  "rogers_international_commodity",
+  "thomson_reuters_crb",
+  "summerhaven_dynamic_commodity",
+]
+# 显式排除：商品 ETN（如 DJP）、总收益掉期型产品、单一商品基金（如原油/白银）
+
+[[slots]]
+id = "us_reits"
+label = "美国房地产 REITs"
+asset_class = "real_estate"
+region = "us"
+sub_category = "us_equity_reits"
+allowed_structures = ["etf"]
+allowed_mechanisms = ["equity_reit_basket"]
+benchmark_families = [
+  "dow_jones_us_real_estate",
+  "dow_jones_us_select_reit",
+  "msci_us_investable_market_real_estate",
+  "ftse_nareit_all_equity_reits",
+  "sp_us_reit",
+  "wilshire_us_reit",
+]
+# 显式排除：纯抵押型 REITs（mREITs）与非美房地产 ETF
