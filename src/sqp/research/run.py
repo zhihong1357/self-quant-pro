@@ -49,7 +49,8 @@ from sqp.data.pit import (
     dataset_window_ready,
     parse_iso_utc,
 )
-from sqp.research import blind, ipc, sandbox, trials
+from sqp.research import blind, calendar, ipc, replay, sandbox, trials
+from sqp.research import verdict as verdict_mod
 from sqp.research.studies import SECTIONS, VERDICTS, BlindMetrics
 from sqp.storage import ObjectExists, Store
 
@@ -186,12 +187,13 @@ def _report(trial: trials.Trial, card: dict, sections: dict, facts: dict) -> byt
     return "\n".join(lines).encode()
 
 
-def _outcome(result: object) -> tuple[dict, dict, str | None]:
+def _outcome(result: object) -> tuple[dict, dict, str | None, dict | None]:
     if isinstance(result, BlindMetrics):
         raise TypeError("普通试验不能返回 BlindMetrics，必须返回 Outcome")
     metrics = getattr(result, "metrics", None)
     sections = getattr(result, "sections", None)
     verdict = getattr(result, "verdict", None)
+    adjudication = getattr(result, "adjudication", None)
     if not isinstance(metrics, dict) or not isinstance(sections, dict):
         raise TypeError("研究代码必须返回 Outcome(metrics=dict, sections=dict)")
     missing = [s for s in SECTIONS if not str(sections.get(s, "")).strip()]
@@ -203,7 +205,9 @@ def _outcome(result: object) -> tuple[dict, dict, str | None]:
         if type(verdict) is not str or verdict not in VERDICTS:
             raise ValueError(f"判定只能是 {'、'.join(VERDICTS)} 之一")  # never echo it
         verdict = VERDICTS[VERDICTS.index(verdict)]
-    return metrics, sections, verdict
+    if adjudication is not None and type(adjudication) is not dict:
+        raise TypeError("Outcome.adjudication 必须是内置字典或 None")
+    return metrics, sections, verdict, adjudication
 
 
 def _preflight_readiness(store: Store, params: dict, *, required: bool = False) -> None:
@@ -265,12 +269,26 @@ def run_trial(
     stamp = {"trial": tid, "card_hash": trial.record["hash"], "code_commit": commit}
 
     is_blind = trial.mode == "blind_replication"
+    is_guarded_standard = trial.segment in trials.GUARDED and not is_blind
     ref: blind.InheritedRef | None = None
     ref_bytes: bytes | None = None
     limit_dt: datetime | None = None
     extra_sys_path: str | None = None
     # Pre-flight: every check before started.json leaves the card & one-time approval intact.
     try:
+        if is_guarded_standard:
+            if trial.segment == "forward":
+                raise TrialRefused(
+                    "前向裁决规则尚未由决策定义"
+                    "（须待决策 0030 冻结计划最短前向长度与单次裁决锁后再启用）"
+                )
+            if repo_root.resolve() != verdict_mod.official_repo_root():
+                raise TrialRefused("受保护分段裁决要求运行仓库根目录与官方冻结代码仓库一致")
+            ucard_pre = tomllib.loads(
+                _on_main(repo_root, f"registry/universes/{universe}.toml") or ""
+            )
+            calendar.parse_universe_calendar(ucard_pre)
+            calendar.parse_universe_risk_free(ucard_pre)
         if is_blind:
             limit_dt = parse_iso_utc(trial.max_knowable_time)
             if limit_dt is None:
@@ -397,6 +415,11 @@ def run_trial(
             raise study_err.cause from None
         console_text = iso.console
         raw_result = iso.value
+        returns_bytes: bytes | None = None
+        verdict_bytes: bytes | None = None
+        protocol_verdict: verdict_mod.ProtocolVerdict | None = None
+        prepared_adj: replay.PreparedAdjudication | None = None
+        included_peer_ids: list[str] = []
         if is_blind:
             if type(raw_result) is not BlindMetrics:
                 raise TypeError("盲复现研究必须返回内置 BlindMetrics")
@@ -410,10 +433,74 @@ def run_trial(
                 trial.params,
                 max_knowable_time=limit_dt,
             )
-            metrics, sections, verdict = _outcome(compared)
+            metrics, sections, verdict, _ = _outcome(compared)
             blind.assert_no_forbidden_keys(metrics)
+        elif is_guarded_standard:
+            metrics, sections, study_verdict, adjudication_raw = _outcome(raw_result)
+            if study_verdict is not None:
+                raise ValueError(
+                    "受保护分段严禁研究代码自报判定，"
+                    "必须由运行器调用 adjudicate_protocol 裁决（门禁 E4）"
+                )
+            if adjudication_raw is None:
+                raise ValueError(
+                    "受保护分段必须提供完整的 Outcome.adjudication 收益序列与稳健性输入，"
+                    "交由运行器裁决（门禁 E4）"
+                )
+            ucard = tomllib.loads(_on_main(repo_root, f"registry/universes/{universe}.toml") or "")
+            prepared_adj = replay.prepare_adjudication_inputs(
+                adjudication_raw,
+                store=store,
+                universe_card=ucard,
+                segment=trial.segment,
+            )
+            cross_peers, missing_cross, included_peer_ids = (
+                replay.load_store_peers_for_adjudication(
+                    repo_root,
+                    store,
+                    trial_id=tid,
+                    universe=universe,
+                    segment=trial.segment,
+                    candidate_len=len(prepared_adj.returns),
+                )
+            )
+            curr_tests = int(trial.record.get("tests", 1))
+            missing_total = missing_cross + (
+                curr_tests - 1 - len(prepared_adj.intra_card_peer_returns)
+            )
+            protocol_verdict = verdict_mod.adjudicate_protocol(
+                prepared_adj.returns,
+                trial_id=tid,
+                store=store,
+                return_dates=prepared_adj.return_dates,
+                hypothesis_id=trial.hypothesis,
+                segment=trial.segment,
+                periods_per_year=prepared_adj.periods_per_year,
+                return_basis=prepared_adj.return_basis,
+                peer_return_series=[*cross_peers, *prepared_adj.intra_card_peer_returns],
+                missing_series_trials=missing_total,
+                stressed_cost_returns=prepared_adj.stressed_cost_returns,
+                stressed_cost_multiplier=prepared_adj.stressed_cost_multiplier,
+                param_perturbation_sign_preserved=prepared_adj.param_perturbation_sign_preserved,
+                pbo=prepared_adj.pbo,
+                risk_free_series_id=prepared_adj.risk_free_series_id,
+                rf_inputs_sha256=prepared_adj.rf_inputs_sha256,
+                net_exposures=prepared_adj.net_exposures,
+                code_commit=commit,
+            )
+            returns_bytes = ledger.canonical(
+                replay.build_returns_document(
+                    trial_id=tid,
+                    hypothesis_id=trial.hypothesis,
+                    universe=universe,
+                    segment=trial.segment,
+                    prepared=prepared_adj,
+                )
+            )
+            verdict_bytes = protocol_verdict.to_canonical_bytes()
+            verdict = protocol_verdict.verdict
         else:
-            metrics, sections, verdict = _outcome(raw_result)
+            metrics, sections, verdict, _ = _outcome(raw_result)
         inputs = dict(pit.inputs) if pit is not None else {}
         # allow_nan=False: NaN and Infinity are not JSON; a study must say what it means
         result = json.dumps(
@@ -442,12 +529,20 @@ def run_trial(
         raise BlindTrialFailed("盲复现运行失败") from exc
     if not is_blind:
         _keep_console(store, tid, console_text)
+    if returns_bytes is not None:
+        store.put(verdict_mod.returns_key(tid), returns_bytes, content_type=JSON)
+    if verdict_bytes is not None:
+        store.put(verdict_mod.verdict_key(tid), verdict_bytes, content_type=JSON)
     store.put(f"{DERIVED_PREFIX}{tid}/result.json", result, content_type=JSON)
     store.put(
         f"{DERIVED_PREFIX}{tid}/report.md", report, content_type="text/markdown; charset=utf-8"
     )
-    completed = {
+    completed: dict[str, object] = {
         **stamp,
+        "mode": trial.mode,
+        "universe": universe,
+        "segment": trial.segment,
+        "hypothesis": trial.hypothesis,
         "params_sha256": _sha(ledger.canonical(trial.params)),
         "inputs_sha256": facts["inputs_sha256"],
         "result_sha256": _sha(result),
@@ -456,6 +551,31 @@ def run_trial(
         "at": _now(),
         **_run_info(),
     }
+    if protocol_verdict is not None and prepared_adj is not None and verdict_bytes is not None:
+        completed.update(
+            {
+                "adjudicated_at": (
+                    datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+                ),
+                "return_basis": protocol_verdict.return_basis,
+                "evaluation_frequency": protocol_verdict.evaluation_frequency,
+                "sample_periods": protocol_verdict.sample_periods,
+                "returns_sha256": protocol_verdict.returns_sha256,
+                "return_dates_sha256": protocol_verdict.return_dates_sha256,
+                "stressed_cost_returns_sha256": protocol_verdict.stressed_cost_returns_sha256,
+                "net_exposures_sha256": protocol_verdict.net_exposures_sha256,
+                "rf_inputs_sha256": protocol_verdict.rf_inputs_sha256,
+                "intra_card_peer_returns_sha256": [
+                    verdict_mod.canonical_series_sha256(arm)
+                    for arm in prepared_adj.intra_card_peer_returns
+                ],
+                "peer_returns_sha256": list(protocol_verdict.peer_returns_sha256),
+                "peer_trials_included": included_peer_ids,
+                "protocol_sha256": protocol_verdict.protocol_sha256,
+                "adjudication_inputs_sha256": protocol_verdict.adjudication_inputs_sha256,
+                "verdict_sha256": _sha(verdict_bytes),
+            }
+        )
     store.put(completed_key(tid), ledger.canonical(completed), content_type=JSON)
 
     done = Finished(tid)
@@ -466,6 +586,13 @@ def run_trial(
         f"指纹：输入 {completed['inputs_sha256']}；结果 {completed['result_sha256']}；"
         f"报告 {completed['report_sha256']}",
     ]
+    if protocol_verdict is not None:
+        done.lines += [
+            f"收益序列：{verdict_mod.returns_key(tid)}（指纹 {completed['returns_sha256']}）",
+            f"裁决：{verdict_mod.verdict_key(tid)}（指纹 {completed['verdict_sha256']}）",
+            f"规程指纹：{completed['protocol_sha256']}；"
+            f"裁决全输入指纹：{completed['adjudication_inputs_sha256']}",
+        ]
     if verdict is not None:
         done.lines.append(f"判定：{verdict}")
     if trial.repeat_of:

@@ -1,32 +1,29 @@
-"""Single production protocol adjudication entrypoint (G4 PR #1, Decisions 0038 & 0039).
+"""Single production protocol adjudication entrypoint (Decisions 0038, 0039, 0041, 0043).
 
-Every threshold, effective-trials setting, strong-autocorrelation boundary (lag-1 AND
-Bartlett LRR), sample-window bound, and return-basis whitelist is loaded exclusively from
-the frozen `config/protocol.toml` on disk — zero hardcoded gate constants and zero
-caller-injected `ProtocolSpec` objects exist in production verdict logic.
+Every threshold, effective-trials setting, strong-autocorrelation boundary (lag-1, Bartlett
+LRR(20), and Gate D EWC(nu) floor), exact trading calendar requirement, and self-financing
+net exposure ceiling is loaded exclusively from the frozen `config/protocol.toml` on disk —
+zero hardcoded gate constants and zero caller-injected `ProtocolSpec` objects exist in
+production verdict logic.
 
-Registry inputs (hypothesis card, universe card, inherited trials, and trials ledger) are
-read directly from the repository and cross-checked:
-- Inherited trial counts come strictly from `registry/inherited/trials.json` by domain;
-- `mechanism_exception` and stricter card thresholds come strictly from the registered
-  hypothesis card `registry/hypotheses/H-NNNN.toml` (never ad-hoc at evaluation time);
-- `1 + len(peer_return_series) + missing_series_trials` MUST equal the verified count of
-  same-universe, same-segment trials in `registry/ledger/trials.jsonl`;
-- Stress-cost returns, parameter-perturbation sign preservation, and PBO (whenever peer
-  or missing trials exist in the segment) are mandatory;
-- `mc_seed` is deterministically derived solely from `protocol_sha256` (no caller seed shopping);
-- `segment == "forward"` fails closed until Decision 0030 planned length & once-only lock land.
+Gate D (Decision 0041, owner-approved Option A):
+- Both HAC t-statistic and HAC DSR use `effective_lrr = max(LRR_Bartlett, LRR_EWC(nu))` with
+  Lazarus-Lewis-Stock-Watson (2018) equal-weighted cosine estimator (`nu = 12`), and the
+  mechanism tier (`t >= 2.85`) is additionally denied whenever `LRR_EWC(12) > 2.0`.
 
-Gate D (Decision 0041, owner-approved Option A): the HAC t-statistic and HAC DSR use the
-effective long-run variance ratio `max(LRR_Bartlett, LRR_EWC(nu))` with the Lazarus-Lewis-
-Stock-Watson (2018) equal-weighted cosine estimator (`nu` from config), and the mechanism
-tier is additionally denied whenever `LRR_EWC(nu) > mechanism_exception_max_ewc_lrr`.
-
-Internal calculations directly reuse the G3-calibrated primitives:
-- `sqp.research.engine.long_run_ratio` and `sqp.research.engine.ewc_long_run_ratio`
-- `sqp.research.calibration.correlation_matrix`
-- `sqp.research.calibration.effective_trials_from_corr` (`mc_draws` & `confidence_z` from config)
-- `sqp.research.calibration.evaluate_return_series` (`drop_best_periods` from config)
+Gate E (Decision 0043):
+- E1: Bounded segments MUST match the universe's exact frozen trading calendar (`calendar.py`,
+  element-for-element for `daily`, `weekly`, or `monthly` period-end trading dates) — zero
+  deleted days, zero interior gaps, zero boundary slack.
+- E2: Reconciles candidate and peer return series SHA-256 hashes against `trials.jsonl` AND
+  the store ledger (`ledger/trials/<T>.completed.json`) for `(universe, segment)` with exact
+  multiset equality — blocks peer duplication, omission, and substitution.
+- E3: `excess_over_risk_free` requires the universe card's unique registered `risk_free.series_id`
+  plus a 64-hex `rf_inputs_sha256` from the runner's checksum-verified RF Parquet read;
+  `self_financing_long_short` requires per-period `net_exposures` with `max(|e|) <= 1%`.
+- E5: Records full cryptographic content hashes of every input file and return series (and a
+  master `adjudication_inputs_sha256`), without relying on in-process self-reported booleans;
+  paired with out-of-process replay verification (`sqp.research.replay`).
 """
 
 from __future__ import annotations
@@ -35,15 +32,19 @@ import hashlib
 import json
 import math
 import os
+import re
 import struct
+import subprocess
 import tomllib
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from sqp import config, ledger
-from sqp.research import calibration, engine, trials
+from sqp.research import calendar, calibration, engine, trials
+from sqp.storage import Store
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_PROTOCOL_FILE = _REPO_ROOT / config.PROTOCOL_PATH
@@ -52,12 +53,31 @@ _VALID_HYPOTHESIS_STATUSES = frozenset(
     {"draft", "registered", "confirmed", "inconclusive", "rejected", "retired"}
 )
 _PRODUCTION_ACTION_EVENTS = frozenset({"schedule", "workflow_dispatch"})
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _MAX_CACHE_ENTRIES = 128
 
 _PROTOCOL_CACHE: dict[tuple[Path, str], ProtocolSpec] = {}
 _TOML_CACHE: dict[tuple[Path, str], dict] = {}
 _JSON_CACHE: dict[tuple[Path, str], dict] = {}
 _LEDGER_CACHE: dict[tuple[Path, str], tuple[trials.Trial, ...]] = {}
+
+
+def official_repo_root() -> Path:
+    """Return the resolved official repository root housing this module."""
+    return _REPO_ROOT.resolve()
+
+
+def completed_key(tid: str) -> str:
+    return f"ledger/trials/{tid}.completed.json"
+
+
+def returns_key(tid: str) -> str:
+    return f"derived/trials/{tid}/returns.json"
+
+
+def verdict_key(tid: str) -> str:
+    return f"derived/trials/{tid}/verdict.json"
 
 
 @dataclass(frozen=True)
@@ -80,10 +100,8 @@ class ProtocolSpec:
     min_positive_quarters: int
     nominal_fwer_cap: float
     min_evaluation_periods: int
-    max_calendar_gap_days_floor: int
-    max_calendar_gap_period_multiplier: float
-    max_segment_boundary_slack_days_floor: int
-    max_segment_boundary_slack_period_multiplier: float
+    require_exact_trading_calendar: bool
+    max_self_financing_abs_net_exposure: float
     allowed_return_bases: tuple[str, ...]
     segments: tuple[str, ...]
     effective_trials_method: str
@@ -106,6 +124,13 @@ def _require_int(section: dict, key: str, section_name: str) -> int:
     val = section.get(key)
     if isinstance(val, bool) or not isinstance(val, int):
         raise ValueError(f"config/protocol.toml [{section_name}].{key} 缺失或不是整数")
+    return val
+
+
+def _require_bool(section: dict, key: str, section_name: str) -> bool:
+    val = section.get(key)
+    if type(val) is not bool:
+        raise ValueError(f"config/protocol.toml [{section_name}].{key} 缺失或不是布尔值")
     return val
 
 
@@ -229,12 +254,8 @@ def load_protocol_spec(path: Path | None = None) -> ProtocolSpec:
     min_positive_quarters = _require_int(th, "min_positive_quarters", "thresholds")
     nominal_fwer_cap = _require_number(th, "nominal_fwer_cap", "thresholds")
     min_eval_periods = _require_int(th, "min_evaluation_periods", "thresholds")
-    max_gap_floor = _require_int(th, "max_calendar_gap_days_floor", "thresholds")
-    max_gap_mult = _require_number(th, "max_calendar_gap_period_multiplier", "thresholds")
-    max_slack_floor = _require_int(th, "max_segment_boundary_slack_days_floor", "thresholds")
-    max_slack_mult = _require_number(
-        th, "max_segment_boundary_slack_period_multiplier", "thresholds"
-    )
+    require_exact_cal = _require_bool(th, "require_exact_trading_calendar", "thresholds")
+    max_net_exp = _require_number(th, "max_self_financing_abs_net_exposure", "thresholds")
     allowed_return_bases = _require_str_list(th, "allowed_return_bases", "thresholds")
     segment_names = _require_str_list(segs, "names", "segments")
 
@@ -266,14 +287,20 @@ def load_protocol_spec(path: Path | None = None) -> ProtocolSpec:
         raise ValueError("nominal_fwer_cap 必须在 (0, 0.5) 之间")
     if min_eval_periods < 4:
         raise ValueError("min_evaluation_periods 至少为 4")
-    if max_gap_floor < 1:
-        raise ValueError("max_calendar_gap_days_floor 至少为 1")
-    if max_gap_mult < 1.0:
-        raise ValueError("max_calendar_gap_period_multiplier 必须不少于 1.0")
-    if max_slack_floor < 0:
-        raise ValueError("max_segment_boundary_slack_days_floor 不能为负数")
-    if max_slack_mult < 0.0:
-        raise ValueError("max_segment_boundary_slack_period_multiplier 不能为负数")
+    if not require_exact_cal:
+        raise ValueError("require_exact_trading_calendar 必须为 true（门禁 E1，决策 0043）")
+    if not (0.0 < max_net_exp <= 0.05):
+        raise ValueError("max_self_financing_abs_net_exposure 必须在 (0, 0.05] 之间")
+
+    # Reject stale pre-Gate-E gap/slack keys if someone tries to re-introduce them.
+    for obsolete in (
+        "max_calendar_gap_days_floor",
+        "max_calendar_gap_period_multiplier",
+        "max_segment_boundary_slack_days_floor",
+        "max_segment_boundary_slack_period_multiplier",
+    ):
+        if obsolete in th:
+            raise ValueError(f"临时松弛参数 {obsolete} 已由门禁 E1（决策 0043）废止，禁止保留")
 
     method = _require_str(eff, "method", "effective_trials")
     if method != "mc_max_equivalent_bldp":
@@ -304,10 +331,8 @@ def load_protocol_spec(path: Path | None = None) -> ProtocolSpec:
         min_positive_quarters=min_positive_quarters,
         nominal_fwer_cap=nominal_fwer_cap,
         min_evaluation_periods=min_eval_periods,
-        max_calendar_gap_days_floor=max_gap_floor,
-        max_calendar_gap_period_multiplier=max_gap_mult,
-        max_segment_boundary_slack_days_floor=max_slack_floor,
-        max_segment_boundary_slack_period_multiplier=max_slack_mult,
+        require_exact_trading_calendar=require_exact_cal,
+        max_self_financing_abs_net_exposure=max_net_exp,
         allowed_return_bases=allowed_return_bases,
         segments=segment_names,
         effective_trials_method=method,
@@ -344,11 +369,16 @@ def _has_positive_variance(vals: Sequence[float]) -> bool:
     return ss_v > 1e-24 * n * max(1.0, mean_v * mean_v)
 
 
-def _canonical_series_sha256(vals: Sequence[float]) -> str:
+def canonical_series_sha256(vals: Sequence[float]) -> str:
     """SHA-256 of canonical little-endian IEEE-754 float64 bytes (normalizing -0.0 -> 0.0)."""
-    norm = [0.0 if v == 0.0 else v for v in vals]
+    norm = [0.0 if v == 0.0 else float(v) for v in vals]
     packed = struct.pack(f"<{len(norm)}d", *norm)
     return hashlib.sha256(packed).hexdigest()
+
+
+def canonical_dates_sha256(dates: Sequence[date]) -> str:
+    """SHA-256 of canonical ISO-8601 date list."""
+    return hashlib.sha256(ledger.canonical([d.isoformat() for d in dates])).hexdigest()
 
 
 def _derive_mc_seed(protocol_sha256: str) -> int:
@@ -379,75 +409,46 @@ def _normalize_dates(raw_dates: Sequence[date | datetime], expected_len: int) ->
     return out
 
 
-def _validate_window_coverage(
+def _validate_exact_trading_calendar(
     dates: Sequence[date],
     *,
     universe_card: dict,
     segment: str,
     periods_per_year: float,
-    spec: ProtocolSpec,
-    registered_at: date | None,
-    family_burned: bool,
-) -> None:
+) -> tuple[str, str]:
+    """Gate E1: bounded segment `return_dates` must equal exact frozen trading calendar."""
     segments = universe_card.get("segments")
     if not isinstance(segments, dict) or not isinstance(segments.get(segment), dict):
         raise ValueError(f"研究宇宙缺少分段定义 segments.{segment}")
     seg_def = segments[segment]
     seg_start = seg_def.get("start")
-    if type(seg_start) is not date:
-        raise ValueError(f"研究宇宙 segments.{segment}.start 必须是日期")
+    seg_end = seg_def.get("end")
+    if type(seg_start) is not date or type(seg_end) is not date or seg_end < seg_start:
+        raise ValueError(f"研究宇宙 segments.{segment} 缺少合法有界起止日期")
 
-    step_days = 365.25 / periods_per_year
-    max_gap_days = max(
-        float(spec.max_calendar_gap_days_floor),
-        spec.max_calendar_gap_period_multiplier * step_days,
-    )
-    max_slack_days = max(
-        float(spec.max_segment_boundary_slack_days_floor),
-        spec.max_segment_boundary_slack_period_multiplier * step_days,
-    )
-
-    for idx in range(1, len(dates)):
-        gap = (dates[idx] - dates[idx - 1]).days
-        if gap > max_gap_days:
-            raise ValueError(
-                f"收益序列在 {dates[idx - 1]} 至 {dates[idx]} 间缺口达 {gap} 天，"
-                f"超过规程上限 {max_gap_days:.1f} 天"
-            )
-
-    if "end" in seg_def:
-        seg_end = seg_def.get("end")
-        if type(seg_end) is not date or seg_end < seg_start:
-            raise ValueError(f"研究宇宙 segments.{segment}.end 非法")
-        if dates[0] < seg_start or dates[-1] > seg_end:
-            raise ValueError(
-                f"收益日期范围 [{dates[0]}, {dates[-1]}] 越出了 {segment} 分段边界 "
-                f"[{seg_start}, {seg_end}]"
-            )
-        start_slack = (dates[0] - seg_start).days
-        end_slack = (seg_end - dates[-1]).days
-        if start_slack > max_slack_days or end_slack > max_slack_days:
-            raise ValueError(
-                f"收益日期范围 [{dates[0]}, {dates[-1]}] 未完整覆盖 {segment} 分段 "
-                f"[{seg_start}, {seg_end}]（首尾缺口 {start_slack}/{end_slack} 天 > "
-                f"允许上限 {max_slack_days:.1f} 天）"
-            )
-    else:
-        effective_start = seg_start
-        if registered_at is not None:
-            effective_start = max(effective_start, registered_at)
-        if family_burned:
-            exposure = universe_card.get("exposure") or {}
-            burned_through = exposure.get("burned_through")
-            if type(burned_through) is not date:
-                raise ValueError("已烧毁假说族所在宇宙缺少合法的 exposure.burned_through")
-            effective_start = max(effective_start, burned_through + timedelta(days=1))
-        if dates[0] < effective_start:
-            raise ValueError(f"前向收益起始日 {dates[0]} 早于允许的前向起点 {effective_start}")
+    cal_id = calendar.parse_universe_calendar(universe_card)
+    freq = calendar.infer_frequency(cal_id, periods_per_year)
+    expected = calendar.expected_segment_dates(cal_id, seg_start, seg_end, freq)
+    actual = tuple(dates)
+    if actual != expected:
+        expected_set = set(expected)
+        actual_set = set(actual)
+        missing = sorted(expected_set - actual_set)
+        extra = sorted(actual_set - expected_set)
+        parts = [f"实测 {len(actual)} 期 != 冻结日历 {cal_id}({freq}) 应有 {len(expected)} 期"]
+        if missing:
+            parts.append(f"缺少 {len(missing)} 期（首缺 {missing[0].isoformat()}）")
+        if extra:
+            parts.append(f"多出/越界 {len(extra)} 期（首项 {extra[0].isoformat()}）")
+        raise ValueError(
+            f"收益日期与 {segment} 分段 [{seg_start}, {seg_end}] 冻结交易日历不完全一致"
+            "（门禁 E1）：" + "；".join(parts)
+        )
+    return cal_id, freq
 
 
-def _load_inherited_trials(root: Path, domain: str) -> int:
-    data, _ = _load_json_cached(root / trials.INHERITED, trials.INHERITED)
+def _load_inherited_trials(root: Path, domain: str) -> tuple[int, str]:
+    data, digest = _load_json_cached(root / trials.INHERITED, trials.INHERITED)
     summary = data.get("summary")
     if not isinstance(summary, dict) or not isinstance(summary.get("counted_by_domain"), dict):
         raise ValueError(f"{trials.INHERITED} 缺少 summary.counted_by_domain")
@@ -455,7 +456,7 @@ def _load_inherited_trials(root: Path, domain: str) -> int:
     for key, val in by_domain.items():
         if not isinstance(key, str) or isinstance(val, bool) or not isinstance(val, int) or val < 0:
             raise ValueError(f"{trials.INHERITED} 的 counted_by_domain[{key!r}] 不是非负整数")
-    return int(by_domain.get(domain, 0))
+    return int(by_domain.get(domain, 0)), digest
 
 
 def _load_card_thresholds(
@@ -463,7 +464,7 @@ def _load_card_thresholds(
     *,
     segment: str,
     spec: ProtocolSpec,
-) -> tuple[str | None, float, float, float, float, date | None]:
+) -> tuple[str | None, float, float, float, float]:
     """Extract and validate registration & thresholds strictly from the hypothesis card."""
     status = card.get("status")
     if status not in _VALID_HYPOTHESIS_STATUSES:
@@ -484,12 +485,6 @@ def _load_card_thresholds(
         reg_at = registration.get("registered_at")
         if type(reg_at) is not date:
             raise ValueError("假说卡 registration.registered_at 必须是日期")
-    else:
-        reg_at = (
-            registration.get("registered_at")
-            if isinstance(registration, dict) and type(registration.get("registered_at")) is date
-            else None
-        )
 
     if status == "draft":
         mech_exc: str | None = None
@@ -508,7 +503,6 @@ def _load_card_thresholds(
             spec.deflated_sharpe,
             spec.pbo_max,
             spec.cost_multiplier,
-            reg_at,
         )
 
     if not isinstance(card_thresholds, dict):
@@ -545,21 +539,115 @@ def _load_card_thresholds(
             f"不能低于规程下限 ({spec.cost_multiplier:g})"
         )
 
-    return mech_exc, card_t, card_dsr, card_pbo, card_cost_mult, reg_at
+    return mech_exc, card_t, card_dsr, card_pbo, card_cost_mult
 
 
-def _reconcile_ledger_trials(
+def _read_completed_doc(store: Store, tid: str, expected_card_hash: str) -> dict | None:
+    key = completed_key(tid)
+    if not store.exists(key):
+        return None
+    try:
+        doc = json.loads(store.get(key).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"存储账本 {key} 损坏：{exc}") from exc
+    if not isinstance(doc, dict):
+        raise ValueError(f"存储账本 {key} 顶层必须是 JSON 对象")
+    if doc.get("trial") != tid or doc.get("card_hash") != expected_card_hash:
+        raise ValueError(
+            f"存储账本 {key} 与 git 试验账本卡指纹不一致"
+            f"（trial={doc.get('trial')!r}, card_hash 不匹配）"
+        )
+    return doc
+
+
+def _extract_completed_hashes(doc: dict, tid: str, max_tests: int) -> list[str]:
+    hashes: list[str] = []
+    primary = doc.get("returns_sha256")
+    if primary is not None:
+        if not isinstance(primary, str) or not _SHA256_RE.match(primary):
+            raise ValueError(f"存储账本 {completed_key(tid)} 的 returns_sha256 非法")
+        hashes.append(primary)
+    intra = doc.get("intra_card_peer_returns_sha256")
+    if intra is not None:
+        if not isinstance(intra, list) or any(
+            not isinstance(h, str) or not _SHA256_RE.match(h) for h in intra
+        ):
+            raise ValueError(
+                f"存储账本 {completed_key(tid)} 的 intra_card_peer_returns_sha256 非法"
+            )
+        hashes.extend(intra)
+    if len(hashes) > max_tests:
+        raise ValueError(
+            f"存储账本 {completed_key(tid)} 记录的序列数 ({len(hashes)}) "
+            f"超过试验卡 tests ({max_tests})"
+        )
+    return hashes
+
+
+def parse_utc_timestamp(raw: object) -> datetime | None:
+    """Parse an ISO-8601 UTC timestamp string (with or without microseconds) to UTC datetime."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(UTC)
+
+
+def _verify_store_returns_object(store: Store, tid: str, expected_hashes: Sequence[str]) -> None:
+    """Confirm `derived/trials/<T>/returns.json` matches primary and intra-card SHA-256 hashes."""
+    key = returns_key(tid)
+    if not store.exists(key):
+        raise ValueError(f"存储缺少同族试验 {tid} 的收益序列文件 {key}")
+    try:
+        doc = json.loads(store.get(key).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"收益序列文件 {key} 损坏：{exc}") from exc
+    if not isinstance(doc, dict) or not isinstance(doc.get("returns"), list):
+        raise ValueError(f"收益序列文件 {key} 缺少 returns 列表")
+    vals = _validate_float_series(doc["returns"], f"{tid} 收益序列")
+    actual = canonical_series_sha256(vals)
+    if actual != expected_hashes[0]:
+        raise ValueError(
+            f"同族试验 {tid} 收益序列内容哈希 ({actual[:12]}) "
+            f"与账本记录 ({expected_hashes[0][:12]}) 不一致（门禁 E2）"
+        )
+    exp_intra = expected_hashes[1:]
+    raw_intra = doc.get("intra_card_peer_returns") or []
+    if not isinstance(raw_intra, list) or len(raw_intra) != len(exp_intra):
+        raise ValueError(f"同族试验 {tid} 卡内同族臂数量与账本记录不一致（门禁 E2）")
+    for idx, (arm_raw, exp_h) in enumerate(zip(raw_intra, exp_intra, strict=True)):
+        if not isinstance(arm_raw, list):
+            raise ValueError(f"同族试验 {tid} 第 {idx} 臂不是列表")
+        arm_vals = _validate_float_series(arm_raw, f"{tid} 第 {idx} 臂")
+        if canonical_series_sha256(arm_vals) != exp_h:
+            raise ValueError(f"同族试验 {tid} 第 {idx} 臂内容哈希与账本记录不一致（门禁 E2）")
+
+
+def _reconcile_ledger_and_store_peers(
     root: Path,
+    store: Store,
     *,
+    trial_id: str,
     hypothesis_id: str,
     universe: str,
     segment: str,
-) -> int:
-    """Verify `trials.jsonl` chain, confirm card exists, and sum same-universe/segment trials."""
-    parsed_trials, _ = _load_trials_ledger_cached(root / trials.TRIALS)
-    has_this_hypothesis = False
-    total = 0
+    candidate_len: int,
+    candidate_sha256: str,
+    provided_peer_hashes: Sequence[str],
+    missing_series_trials: int,
+) -> tuple[int, str]:
+    """Gate E2: verify `trials.jsonl` chain & exact multiset hash match against store ledger."""
+    parsed_trials, ledger_sha256 = _load_trials_ledger_cached(root / trials.TRIALS)
     hyp_universe_cache: dict[str, str] = {}
+    same_scope: list[trials.Trial] = []
+    current_card: trials.Trial | None = None
 
     for item in parsed_trials:
         if item.segment != segment:
@@ -575,18 +663,159 @@ def _reconcile_ledger_trials(
             hyp_universe_cache[hyp] = u_val.strip()
         if hyp_universe_cache[hyp] != universe:
             continue
-        if hyp == hypothesis_id:
-            has_this_hypothesis = True
+        same_scope.append(item)
+        if item.id == trial_id:
+            current_card = item
+
+    if current_card is None:
+        raise ValueError(
+            f"试验账本 {trials.TRIALS} 中不存在 ({trial_id}, {universe}, {segment}) 的已登记试验卡"
+        )
+    if current_card.hypothesis != hypothesis_id:
+        raise ValueError(
+            f"试验卡 {trial_id} 对应的假说是 {current_card.hypothesis}，"
+            f"与传入 {hypothesis_id} 不一致"
+        )
+    if current_card.mode != "standard":
+        raise ValueError(f"试验卡 {trial_id} 的 mode 为 {current_card.mode!r}，不能走普通规程裁决")
+
+    current_tests = int(current_card.record.get("tests", 1))
+    curr_doc = _read_completed_doc(store, trial_id, current_card.record["hash"])
+    curr_adj_dt = (
+        parse_utc_timestamp(curr_doc.get("adjudicated_at") or curr_doc.get("at"))
+        if curr_doc is not None
+        else None
+    )
+    curr_included_peers: set[str] | None = None
+    if curr_doc is not None and isinstance(curr_doc.get("peer_trials_included"), list):
+        curr_included_peers = {str(x) for x in curr_doc["peer_trials_included"]}
+
+    ledger_total = 0
+    expected_peer_hashes: Counter[str] = Counter()
+    expected_missing = 0
+
+    for item in same_scope:
         tests_val = item.record.get("tests", 1)
         if isinstance(tests_val, bool) or not isinstance(tests_val, int) or tests_val < 1:
             raise ValueError(f"试验 {item.id} 的 tests 字段非法：{tests_val!r}")
-        total += tests_val
+        ledger_total += tests_val
+        if item.id == trial_id:
+            continue
+        doc = _read_completed_doc(store, item.id, item.record["hash"])
+        if doc is None:
+            expected_missing += tests_val
+            continue
+        if curr_adj_dt is not None and curr_included_peers is not None:
+            peer_adj_dt = parse_utc_timestamp(doc.get("adjudicated_at") or doc.get("at"))
+            if (
+                item.id not in curr_included_peers
+                and peer_adj_dt is not None
+                and peer_adj_dt > curr_adj_dt
+            ):
+                # Peer completed strictly after `trial_id` was adjudicated: was legitimately
+                # counted conservatively as an independent missing trial at adjudication time.
+                expected_missing += tests_val
+                continue
+        rec_hashes = _extract_completed_hashes(doc, item.id, tests_val)
+        expected_missing += tests_val - len(rec_hashes)
+        if not rec_hashes:
+            continue
+        peer_periods = doc.get("sample_periods")
+        if (
+            peer_periods is not None
+            and not isinstance(peer_periods, bool)
+            and isinstance(peer_periods, int)
+            and peer_periods != candidate_len
+        ):
+            # Different evaluation frequency: verify stored series integrity, then count
+            # conservatively as independent missing trials.
+            _verify_store_returns_object(store, item.id, rec_hashes)
+            expected_missing += len(rec_hashes)
+        else:
+            expected_peer_hashes.update(rec_hashes)
 
-    if not has_this_hypothesis:
+    provided_total = 1 + len(provided_peer_hashes) + missing_series_trials
+    if provided_total != ledger_total:
         raise ValueError(
-            f"试验账本 {trials.TRIALS} 中不存在 ({hypothesis_id}, {segment}) 的已登记试验卡"
+            f"同宇宙同分段试验计数与账本不一致：1 + 同族序列 ({len(provided_peer_hashes)}) + "
+            f"缺失数 ({missing_series_trials}) = {provided_total}，"
+            f"但 {trials.TRIALS} 登记为 {ledger_total}"
         )
-    return total
+
+    actual_peer_hashes = Counter(provided_peer_hashes)
+    if curr_doc is not None:
+        # Post-completion / replay audit: BOTH candidate and any intra-card peer hashes MUST match.
+        rec_cand = curr_doc.get("returns_sha256")
+        if rec_cand != candidate_sha256:
+            raise ValueError(
+                f"候选收益序列哈希 ({candidate_sha256[:12]}) 与存储账本 "
+                f"{completed_key(trial_id)} 记录 ({str(rec_cand)[:12]}) 不一致（门禁 E2）"
+            )
+        rec_all = _extract_completed_hashes(curr_doc, trial_id, current_tests)
+        rec_intra = rec_all[1:]
+        expected_peer_hashes.update(rec_intra)
+        expected_missing += current_tests - 1 - len(rec_intra)
+        if actual_peer_hashes != expected_peer_hashes:
+            raise ValueError(
+                "同族收益序列哈希多重集与存储账本记录不完全一致"
+                "（门禁 E2：严禁缺漏、重复或替换同族序列）"
+            )
+        if missing_series_trials != expected_missing:
+            raise ValueError(
+                f"缺失序列试验数 ({missing_series_trials}) 与存储账本核对值 "
+                f"({expected_missing}) 不一致（门禁 E2）"
+            )
+    elif current_tests == 1:
+        if actual_peer_hashes != expected_peer_hashes:
+            raise ValueError(
+                "同族收益序列哈希多重集与存储账本记录不完全一致"
+                "（门禁 E2：严禁缺漏、重复或替换同族序列）"
+            )
+        if missing_series_trials != expected_missing:
+            raise ValueError(
+                f"缺失序列试验数 ({missing_series_trials}) 与存储账本核对值 "
+                f"({expected_missing}) 不一致（门禁 E2）"
+            )
+    else:
+        # Live multi-arm trial (`tests > 1`): every recorded peer hash MUST be present; remaining
+        # slots belong strictly to intra-card arms (`<= current_tests - 1`).
+        missing_recorded = expected_peer_hashes - actual_peer_hashes
+        if missing_recorded:
+            raise ValueError(
+                "缺少存储账本中已记录的同族收益序列哈希（门禁 E2：严禁省略或替换已有同族序列）"
+            )
+        intra_extra = sum((actual_peer_hashes - expected_peer_hashes).values())
+        if intra_extra > current_tests - 1:
+            raise ValueError(
+                f"卡内额外同族序列数 ({intra_extra}) 超过本卡 tests - 1 "
+                f"({current_tests - 1})（门禁 E2）"
+            )
+        expected_total_missing = expected_missing + (current_tests - 1 - intra_extra)
+        if missing_series_trials != expected_total_missing:
+            raise ValueError(
+                f"缺失序列试验数 ({missing_series_trials}) 与存储账本核对值 "
+                f"({expected_total_missing}) 不一致（门禁 E2）"
+            )
+
+    return ledger_total, ledger_sha256
+
+
+def _resolve_git_commit(root: Path, explicit: str | None) -> str | None:
+    if explicit is not None:
+        if not isinstance(explicit, str) or not _COMMIT_RE.match(explicit):
+            raise ValueError(f"code_commit 必须是 40 位小写十六进制提交号，实际为 {explicit!r}")
+        return explicit
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+    sha = proc.stdout.strip()
+    return sha if _COMMIT_RE.match(sha) else None
 
 
 def sample_lag1_autocorr(values: Sequence[float]) -> float:
@@ -606,13 +835,16 @@ def sample_lag1_autocorr(values: Sequence[float]) -> float:
 
 @dataclass(frozen=True)
 class ProtocolVerdict:
-    """Auditable deterministic verdict produced by `adjudicate_protocol`."""
+    """Auditable deterministic verdict produced by `adjudicate_protocol` (Gates D & E)."""
 
     passed: bool
     verdict: str  # "通过" | "不通过" (aligned with sqp.research.studies.VERDICTS)
+    trial_id: str
     hypothesis_id: str
     universe: str
     segment: str
+    calendar_id: str
+    evaluation_frequency: str
     return_basis: str
     risk_free_series_id: str | None
     sample_start_date: str
@@ -638,21 +870,34 @@ class ProtocolVerdict:
     effective_cost_multiplier: float
     mechanism_exception_applied: bool
     mechanism_exception_denied_reason: str | None
-    returns_sha256: str
+    max_abs_net_exposure: float | None
+    code_commit: str | None
     derived_mc_seed: int
-    protocol_sha256: str
     mc_draws: int
-    uses_official_repo_protocol: bool
-    uses_official_repo_registry: bool
+    protocol_sha256: str
+    hypothesis_card_sha256: str
+    universe_card_sha256: str
+    inherited_trials_sha256: str
+    trials_ledger_sha256: str
+    returns_sha256: str
+    return_dates_sha256: str
+    stressed_cost_returns_sha256: str
+    peer_returns_sha256: tuple[str, ...]
+    rf_inputs_sha256: str | None
+    net_exposures_sha256: str | None
+    adjudication_inputs_sha256: str
 
     def to_dict(self) -> dict[str, object]:
-        """JSON-serializable summary for private bucket trial results (never public logs)."""
+        """JSON-serializable summary for private bucket `verdict.json` (never public logs)."""
         return {
             "passed": self.passed,
             "verdict": self.verdict,
+            "trial_id": self.trial_id,
             "hypothesis_id": self.hypothesis_id,
             "universe": self.universe,
             "segment": self.segment,
+            "calendar_id": self.calendar_id,
+            "evaluation_frequency": self.evaluation_frequency,
             "return_basis": self.return_basis,
             "risk_free_series_id": self.risk_free_series_id,
             "sample_start_date": self.sample_start_date,
@@ -686,18 +931,36 @@ class ProtocolVerdict:
             "effective_cost_multiplier": self.effective_cost_multiplier,
             "mechanism_exception_applied": self.mechanism_exception_applied,
             "mechanism_exception_denied_reason": self.mechanism_exception_denied_reason,
-            "returns_sha256": self.returns_sha256,
+            "max_abs_net_exposure": (
+                None if self.max_abs_net_exposure is None else round(self.max_abs_net_exposure, 6)
+            ),
+            "code_commit": self.code_commit,
             "derived_mc_seed": self.derived_mc_seed,
-            "protocol_sha256": self.protocol_sha256,
             "mc_draws": self.mc_draws,
-            "uses_official_repo_protocol": self.uses_official_repo_protocol,
-            "uses_official_repo_registry": self.uses_official_repo_registry,
+            "protocol_sha256": self.protocol_sha256,
+            "hypothesis_card_sha256": self.hypothesis_card_sha256,
+            "universe_card_sha256": self.universe_card_sha256,
+            "inherited_trials_sha256": self.inherited_trials_sha256,
+            "trials_ledger_sha256": self.trials_ledger_sha256,
+            "returns_sha256": self.returns_sha256,
+            "return_dates_sha256": self.return_dates_sha256,
+            "stressed_cost_returns_sha256": self.stressed_cost_returns_sha256,
+            "peer_returns_sha256": list(self.peer_returns_sha256),
+            "rf_inputs_sha256": self.rf_inputs_sha256,
+            "net_exposures_sha256": self.net_exposures_sha256,
+            "adjudication_inputs_sha256": self.adjudication_inputs_sha256,
         }
+
+    def to_canonical_bytes(self) -> bytes:
+        """Canonical UTF-8 JSON bytes for `derived/trials/<T>/verdict.json` & replay comparison."""
+        return ledger.canonical(self.to_dict())
 
 
 def adjudicate_protocol(
     returns: Sequence[float],
     *,
+    trial_id: str,
+    store: Store,
     return_dates: Sequence[date | datetime],
     hypothesis_id: str,
     segment: str,
@@ -710,29 +973,13 @@ def adjudicate_protocol(
     param_perturbation_sign_preserved: bool,
     pbo: float | None = None,
     risk_free_series_id: str | None = None,
+    rf_inputs_sha256: str | None = None,
+    net_exposures: Sequence[float] | None = None,
+    code_commit: str | None = None,
     protocol_path: Path | None = None,
     repo_root: Path | None = None,
 ) -> ProtocolVerdict:
-    """Single production adjudication function governed strictly by `config/protocol.toml`.
-
-    Enforces Decisions 0038 (Conditions A & C), 0039 and 0041 (Gate D):
-    - Always reads and hashes `config/protocol.toml` directly from disk (no `ProtocolSpec`
-      injection); blocks custom `protocol_path` / `repo_root` in production Actions events;
-    - Loads `mechanism_exception` and card thresholds strictly from the registered hypothesis
-      card, `inherited_trials` strictly from `registry/inherited/trials.json` by domain, and
-      reconciles `1 + len(peer_return_series) + missing_series_trials` against the verified
-      `registry/ledger/trials.jsonl`;
-    - Enforces sample window length, monotonic dates, segment boundary coverage, max gap,
-      and allowed excess/self-financing return basis;
-    - HAC t and HAC DSR use `max(LRR_Bartlett, LRR_EWC(nu))` (Gate D low-frequency floor);
-    - Denies `t_stat_with_mechanism` whenever lag-1 autocorrelation > 0.30 OR Bartlett
-      `LRR(20) > 2.0` OR `LRR_EWC(nu) > mechanism_exception_max_ewc_lrr`;
-    - Deterministically derives MC seed solely from `protocol_sha256`, sorts valid
-      peers by hash, and counts degenerate zero-variance peers as independent missing trials;
-    - Rejects `segment == "forward"` until Decision 0030 forward rules land (M2);
-    - Requires stress-cost returns (`>= effective_cost_multiplier`), parameter perturbation
-      sign preservation, and PBO whenever multiple trials exist in the segment.
-    """
+    """Single production adjudication function governed strictly by `config/protocol.toml`."""
     if (
         os.environ.get("GITHUB_ACTIONS") == "true"
         and os.environ.get("GITHUB_EVENT_NAME") in _PRODUCTION_ACTION_EVENTS
@@ -745,9 +992,9 @@ def adjudicate_protocol(
         protocol_path if protocol_path is not None else (root / config.PROTOCOL_PATH)
     ).resolve()
     spec = load_protocol_spec(proto_file)
-    uses_official_protocol = proto_file == _DEFAULT_PROTOCOL_FILE.resolve()
-    uses_official_registry = root == _REPO_ROOT.resolve()
 
+    if not isinstance(trial_id, str) or not trials.TRIAL_ID.match(trial_id):
+        raise ValueError(f"trial_id 必须形如 T-0001，实际为 {trial_id!r}")
     if not isinstance(hypothesis_id, str) or not trials.HYPOTHESIS.match(hypothesis_id):
         raise ValueError(f"hypothesis_id 必须形如 H-0001，实际为 {hypothesis_id!r}")
     if not isinstance(segment, str) or segment not in spec.segments:
@@ -771,18 +1018,6 @@ def adjudicate_protocol(
             f"禁止未扣无风险利率的总收益进入裁决（实际为 {return_basis!r}）"
         )
     basis_clean = return_basis.strip()
-    rf_id_clean: str | None
-    if risk_free_series_id is None:
-        rf_id_clean = None
-    elif isinstance(risk_free_series_id, str) and risk_free_series_id.strip():
-        rf_id_clean = risk_free_series_id.strip()
-    else:
-        raise ValueError("risk_free_series_id 如果提供则必须是非空字符串")
-    if basis_clean == "excess_over_risk_free" and rf_id_clean is None:
-        raise ValueError(
-            "超额收益口径（excess_over_risk_free）必须提供所扣冻结无风险利率标识 "
-            "risk_free_series_id"
-        )
 
     if (
         isinstance(missing_series_trials, bool)
@@ -801,7 +1036,7 @@ def adjudicate_protocol(
     cost_mult_tested = float(stressed_cost_multiplier)
 
     # Load and validate hypothesis card strictly from registry.
-    hcard, _ = _load_toml_cached(
+    hcard, hypothesis_card_sha256 = _load_toml_cached(
         root / f"registry/hypotheses/{hypothesis_id}.toml",
         f"registry/hypotheses/{hypothesis_id}.toml",
     )
@@ -818,14 +1053,9 @@ def adjudicate_protocol(
     if universe == "synthetic":
         raise ValueError("合成研究宇宙不参与生产规程裁决")
 
-    (
-        mech_exc,
-        card_t,
-        card_dsr,
-        card_pbo,
-        card_cost_mult,
-        registered_at,
-    ) = _load_card_thresholds(hcard, segment=segment, spec=spec)
+    mech_exc, card_t, card_dsr, card_pbo, card_cost_mult = _load_card_thresholds(
+        hcard, segment=segment, spec=spec
+    )
 
     effective_cost_multiplier = max(spec.cost_multiplier, card_cost_mult)
     if cost_mult_tested < effective_cost_multiplier:
@@ -834,8 +1064,8 @@ def adjudicate_protocol(
             f"低于规程/假说卡要求的成本加倍倍数 ({effective_cost_multiplier:g})"
         )
 
-    # Load universe card, verify exposure, and load inherited trials by domain.
-    ucard, _ = _load_toml_cached(
+    # Load universe card, verify exposure, frozen calendar/RF, and inherited trials by domain.
+    ucard, universe_card_sha256 = _load_toml_cached(
         root / f"registry/universes/{universe}.toml",
         f"registry/universes/{universe}.toml",
     )
@@ -856,36 +1086,114 @@ def adjudicate_protocol(
     if segment == "vault" and family in vault_burned:
         raise ValueError(f"假说族 {family} 已在 {universe} 的 vault_burned 中，不能再做金库裁决")
 
-    inherited_trials = _load_inherited_trials(root, domain)
+    # E3: Strictly enforce universe-registered risk-free series ID / RF hash or <= 1% net exposure.
+    rf_cfg = calendar.parse_universe_risk_free(ucard)
+    rf_id_clean: str | None = None
+    rf_hash_clean: str | None = None
+    net_exp_vals: list[float] | None = None
+    max_abs_net_exposure: float | None = None
+    net_exposures_sha256: str | None = None
 
-    # Validate candidate return series, timestamps, and segment window coverage (S3).
+    # Validate candidate return series, timestamps, and Gate E1 exact frozen trading calendar.
     vals = _validate_float_series(returns, "收益序列")
     if len(vals) < spec.min_evaluation_periods:
         raise ValueError(
             f"收益序列长度 ({len(vals)}) 低于规程最短要求 ({spec.min_evaluation_periods} 期)"
         )
     dates = _normalize_dates(return_dates, len(vals))
-    _validate_window_coverage(
+    cal_id, eval_freq = _validate_exact_trading_calendar(
         dates,
         universe_card=ucard,
         segment=segment,
         periods_per_year=ppy,
-        spec=spec,
-        registered_at=registered_at,
-        family_burned=(family in families_burned or family in vault_burned),
     )
 
-    # Reconcile trial count strictly against `registry/ledger/trials.jsonl` (B2).
-    ledger_segment_trials = _reconcile_ledger_trials(
-        root, hypothesis_id=hypothesis_id, universe=universe, segment=segment
-    )
-    provided_segment_trials = 1 + len(peer_return_series) + missing_series_trials
-    if provided_segment_trials != ledger_segment_trials:
+    if basis_clean == "excess_over_risk_free":
+        if (
+            not isinstance(risk_free_series_id, str)
+            or risk_free_series_id.strip() != rf_cfg.series_id
+        ):
+            raise ValueError(
+                f"超额收益口径（excess_over_risk_free）要求 risk_free_series_id 精确等于研究宇宙"
+                f"冻结无风险利率 {rf_cfg.series_id!r}，实际为 {risk_free_series_id!r}（门禁 E3）"
+            )
+        if not isinstance(rf_inputs_sha256, str) or not _SHA256_RE.match(rf_inputs_sha256):
+            raise ValueError(
+                "超额收益口径必须提供运行器实算无风险利率的数据快照哈希 rf_inputs_sha256（门禁 E3）"
+            )
+        rf_id_clean = rf_cfg.series_id
+        rf_hash_clean = rf_inputs_sha256
+    else:
+        # self_financing_long_short
+        if risk_free_series_id is not None or rf_inputs_sha256 is not None:
+            raise ValueError(
+                "self_financing_long_short 口径不得携带 risk_free_series_id 或 rf_inputs_sha256"
+            )
+        if net_exposures is None:
+            raise ValueError(
+                "self_financing_long_short 口径必须提供每期净敞口序列 net_exposures "
+                "并核验 |净敞口| <= 1%（门禁 E3）"
+            )
+        if len(net_exposures) != len(vals):
+            raise ValueError(
+                f"net_exposures 长度 ({len(net_exposures)}) 与 returns ({len(vals)}) 不一致"
+            )
+        net_exp_vals = _validate_float_series(net_exposures, "净敞口序列")
+        max_abs_net_exposure = max(abs(x) for x in net_exp_vals)
+        if max_abs_net_exposure > spec.max_self_financing_abs_net_exposure:
+            raise ValueError(
+                f"self_financing_long_short 口径最大绝对净敞口 {max_abs_net_exposure:.4%} "
+                f"超过规程上限 {spec.max_self_financing_abs_net_exposure:.2%}（门禁 E3）"
+            )
+        net_exposures_sha256 = canonical_series_sha256(net_exp_vals)
+
+    inherited_trials, inherited_trials_sha256 = _load_inherited_trials(root, domain)
+
+    # Validate mandatory stressed-cost returns (B2).
+    if len(stressed_cost_returns) != len(vals):
         raise ValueError(
-            f"同宇宙同分段试验计数与账本不一致：1 + 同族序列 ({len(peer_return_series)}) + "
-            f"缺失数 ({missing_series_trials}) = {provided_segment_trials}，"
-            f"但 {trials.TRIALS} 登记为 {ledger_segment_trials}"
+            f"stressed_cost_returns 长度 ({len(stressed_cost_returns)}) "
+            f"与 returns ({len(vals)}) 不一致"
         )
+    dc_vals = _validate_float_series(stressed_cost_returns, "压力成本收益序列")
+
+    # Validate peer return series, compute canonical hashes, and demote degenerate peers (S5).
+    returns_sha256 = canonical_series_sha256(vals)
+    return_dates_sha256 = canonical_dates_sha256(dates)
+    stressed_cost_returns_sha256 = canonical_series_sha256(dc_vals)
+
+    all_peer_hashes: list[str] = []
+    valid_peers_with_hash: list[tuple[str, list[float]]] = []
+    degenerate_peers = 0
+    for idx, raw_peer in enumerate(peer_return_series):
+        if len(raw_peer) != len(vals):
+            raise ValueError(
+                f"第 {idx} 条同族序列长度 ({len(raw_peer)}) 与候选序列 ({len(vals)}) 不一致"
+            )
+        p_vals = _validate_float_series(raw_peer, f"第 {idx} 条同族序列")
+        p_hash = canonical_series_sha256(p_vals)
+        all_peer_hashes.append(p_hash)
+        if _has_positive_variance(p_vals):
+            valid_peers_with_hash.append((p_hash, p_vals))
+        else:
+            degenerate_peers += 1
+    all_peer_hashes.sort()
+    valid_peers_with_hash.sort(key=lambda pair: pair[0])
+    valid_peers = [p for _, p in valid_peers_with_hash]
+
+    # Gate E2: reconcile counts AND exact peer/candidate hash multiset against git + store ledgers.
+    ledger_segment_trials, trials_ledger_sha256 = _reconcile_ledger_and_store_peers(
+        root,
+        store,
+        trial_id=trial_id,
+        hypothesis_id=hypothesis_id,
+        universe=universe,
+        segment=segment,
+        candidate_len=len(vals),
+        candidate_sha256=returns_sha256,
+        provided_peer_hashes=all_peer_hashes,
+        missing_series_trials=missing_series_trials,
+    )
 
     # Mandatory PBO whenever multiple trials exist in the segment (B2).
     if (len(peer_return_series) > 0 or missing_series_trials > 0) and pbo is None:
@@ -901,30 +1209,6 @@ def adjudicate_protocol(
         pbo_val: float | None = float(pbo)
     else:
         pbo_val = None
-
-    # Validate mandatory stressed-cost returns (B2).
-    if len(stressed_cost_returns) != len(vals):
-        raise ValueError(
-            f"stressed_cost_returns 长度 ({len(stressed_cost_returns)}) "
-            f"与 returns ({len(vals)}) 不一致"
-        )
-    dc_vals = _validate_float_series(stressed_cost_returns, "压力成本收益序列")
-
-    # Validate peer return series and gracefully demote zero-variance peers to missing (S5).
-    valid_peers_with_hash: list[tuple[str, list[float]]] = []
-    degenerate_peers = 0
-    for idx, raw_peer in enumerate(peer_return_series):
-        if len(raw_peer) != len(vals):
-            raise ValueError(
-                f"第 {idx} 条同族序列长度 ({len(raw_peer)}) 与候选序列 ({len(vals)}) 不一致"
-            )
-        p_vals = _validate_float_series(raw_peer, f"第 {idx} 条同族序列")
-        if _has_positive_variance(p_vals):
-            valid_peers_with_hash.append((_canonical_series_sha256(p_vals), p_vals))
-        else:
-            degenerate_peers += 1
-    valid_peers_with_hash.sort(key=lambda pair: pair[0])
-    valid_peers = [p for _, p in valid_peers_with_hash]
 
     # Condition C (Decisions 0038 & 0039) + Gate D (Decision 0041): lag-1 > 0.30 OR Bartlett
     # LRR(20) > 2.0 OR LRR_EWC(nu) > 2.0 blocks the mechanism tier.
@@ -976,8 +1260,6 @@ def adjudicate_protocol(
     effective_dsr = max(spec.deflated_sharpe, card_dsr)
     effective_pbo_max = min(spec.pbo_max, card_pbo)
 
-    # S1 / C-1 & C1: Canonical returns fingerprint and un-gameable protocol-only MC seed.
-    returns_sha256 = _canonical_series_sha256(vals)
     derived_mc_seed = _derive_mc_seed(spec.protocol_sha256)
 
     # S7 trial aggregation via calibrated `effective_trials_from_corr`.
@@ -1030,13 +1312,46 @@ def adjudicate_protocol(
         failed_gates.append("pbo")
         reasons.append(f"回测过拟合概率 PBO = {pbo_val:.3f} > {effective_pbo_max:g}")
 
+    resolved_commit = _resolve_git_commit(root, code_commit)
+    inputs_manifest = {
+        "trial_id": trial_id,
+        "hypothesis_id": hypothesis_id,
+        "universe": universe,
+        "segment": segment,
+        "calendar_id": cal_id,
+        "evaluation_frequency": eval_freq,
+        "periods_per_year": ppy,
+        "return_basis": basis_clean,
+        "risk_free_series_id": rf_id_clean,
+        "stressed_cost_multiplier": cost_mult_tested,
+        "param_perturbation_sign_preserved": param_perturbation_sign_preserved,
+        "pbo": pbo_val,
+        "missing_series_trials": missing_series_trials,
+        "code_commit": resolved_commit,
+        "protocol_sha256": spec.protocol_sha256,
+        "hypothesis_card_sha256": hypothesis_card_sha256,
+        "universe_card_sha256": universe_card_sha256,
+        "inherited_trials_sha256": inherited_trials_sha256,
+        "trials_ledger_sha256": trials_ledger_sha256,
+        "returns_sha256": returns_sha256,
+        "return_dates_sha256": return_dates_sha256,
+        "stressed_cost_returns_sha256": stressed_cost_returns_sha256,
+        "peer_returns_sha256": all_peer_hashes,
+        "rf_inputs_sha256": rf_hash_clean,
+        "net_exposures_sha256": net_exposures_sha256,
+    }
+    adjudication_inputs_sha256 = hashlib.sha256(ledger.canonical(inputs_manifest)).hexdigest()
+
     passed = not failed_gates
     return ProtocolVerdict(
         passed=passed,
         verdict="通过" if passed else "不通过",
+        trial_id=trial_id,
         hypothesis_id=hypothesis_id,
         universe=universe,
         segment=segment,
+        calendar_id=cal_id,
+        evaluation_frequency=eval_freq,
         return_basis=basis_clean,
         risk_free_series_id=rf_id_clean,
         sample_start_date=dates[0].isoformat(),
@@ -1062,10 +1377,20 @@ def adjudicate_protocol(
         effective_cost_multiplier=effective_cost_multiplier,
         mechanism_exception_applied=mech_applied,
         mechanism_exception_denied_reason=mech_denied_reason,
-        returns_sha256=returns_sha256,
+        max_abs_net_exposure=max_abs_net_exposure,
+        code_commit=resolved_commit,
         derived_mc_seed=derived_mc_seed,
-        protocol_sha256=spec.protocol_sha256,
         mc_draws=spec.mc_draws,
-        uses_official_repo_protocol=uses_official_protocol,
-        uses_official_repo_registry=uses_official_registry,
+        protocol_sha256=spec.protocol_sha256,
+        hypothesis_card_sha256=hypothesis_card_sha256,
+        universe_card_sha256=universe_card_sha256,
+        inherited_trials_sha256=inherited_trials_sha256,
+        trials_ledger_sha256=trials_ledger_sha256,
+        returns_sha256=returns_sha256,
+        return_dates_sha256=return_dates_sha256,
+        stressed_cost_returns_sha256=stressed_cost_returns_sha256,
+        peer_returns_sha256=tuple(all_peer_hashes),
+        rf_inputs_sha256=rf_hash_clean,
+        net_exposures_sha256=net_exposures_sha256,
+        adjudication_inputs_sha256=adjudication_inputs_sha256,
     )

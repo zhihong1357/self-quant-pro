@@ -13,10 +13,21 @@ from sqp import ledger
 from sqp.checks import Violation
 from sqp.config import PROTOCOL_PATH, Governance, load_protocol, matches
 from sqp.repo import Repo
+from sqp.research import calendar as cal_mod
+from sqp.research import trials as trials_mod
 
 SEGMENTS = ("exploration", "confirmation", "vault")
 STATUSES = ("draft", "registered", "confirmed", "inconclusive", "rejected", "retired")
 HYPOTHESIS_ID = re.compile(r"^H-\d{4}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_ADJUDICATION_HASH_KEYS = (
+    "verdict_sha256",
+    "returns_sha256",
+    "protocol_sha256",
+    "adjudication_inputs_sha256",
+)
+_ADJUDICATION_VERDICTS = ("通过", "不通过")
 REQUIRED = {
     "id": str,
     "title": str,
@@ -68,6 +79,16 @@ def _universe(path: str, card: dict) -> list[Violation]:
         found.append(
             Violation("universe-schema", path, "segments.forward.start 必须是金库结束的第二天")
         )
+    if "calendar" in card:
+        try:
+            cal_mod.parse_universe_calendar(card)
+        except ValueError as exc:
+            found.append(Violation("universe-schema", path, str(exc)))
+    if "risk_free" in card:
+        try:
+            cal_mod.parse_universe_risk_free(card)
+        except ValueError as exc:
+            found.append(Violation("universe-schema", path, str(exc)))
     return found
 
 
@@ -145,7 +166,136 @@ def _thresholds(path: str, thresholds: dict, registration: dict, default: dict) 
     return found
 
 
-def _hypothesis(path: str, card: dict, universes: set[str], protocol: dict) -> list[Violation]:
+def _adjudication(
+    path: str,
+    card: dict,
+    ledger_trials_by_id: dict[str, trials_mod.Trial],
+    forbidden_keys: tuple[str, ...],
+) -> list[Violation]:
+    """Gate E4: guarded-segment passing conclusions need complete adjudication fingerprints."""
+    status = card.get("status")
+    adj = card.get("adjudication")
+    if status == "confirmed" and card.get("universe") != "synthetic" and adj is None:
+        return [
+            Violation(
+                "hypothesis-adjudication",
+                path,
+                "状态为 confirmed 时必须附完整的 [adjudication] 裁决指纹记录（门禁 E4，决策 0043）",
+            )
+        ]
+    if adj is None:
+        return []
+    if not isinstance(adj, dict):
+        return [Violation("hypothesis-adjudication", path, "[adjudication] 必须是 TOML 表")]
+
+    found: list[Violation] = []
+    if leaked := sorted(set(adj) & set(forbidden_keys)):
+        found.append(
+            Violation(
+                "derived-results",
+                path,
+                f"[adjudication] 不能包含派生数值字段 {', '.join(leaked)}，公开仓库只记指纹",
+            )
+        )
+
+    tid = adj.get("trial_id")
+    seg = adj.get("segment")
+    verdict_word = adj.get("verdict")
+    commit = adj.get("code_commit")
+    if not isinstance(tid, str) or not trials_mod.TRIAL_ID.match(tid):
+        found.append(
+            Violation("hypothesis-adjudication", path, "adjudication.trial_id 必须形如 T-0001")
+        )
+    else:
+        tcard = ledger_trials_by_id.get(tid)
+        if tcard is None:
+            found.append(
+                Violation(
+                    "hypothesis-adjudication",
+                    path,
+                    f"adjudication.trial_id ({tid}) 不在 {trials_mod.TRIALS} 中",
+                )
+            )
+        else:
+            if tcard.hypothesis != card.get("id"):
+                found.append(
+                    Violation(
+                        "hypothesis-adjudication",
+                        path,
+                        f"试验卡 {tid} 属于 {tcard.hypothesis}，不是 {card.get('id')}",
+                    )
+                )
+            if tcard.segment not in trials_mod.GUARDED:
+                found.append(
+                    Violation(
+                        "hypothesis-adjudication",
+                        path,
+                        f"试验卡 {tid} 的分段是 {tcard.segment}，不是受保护分段",
+                    )
+                )
+            if tcard.mode != "standard":
+                found.append(
+                    Violation(
+                        "hypothesis-adjudication",
+                        path,
+                        f"试验卡 {tid} 的 mode 为 {tcard.mode}，不能支撑普通规程确认结论",
+                    )
+                )
+            if seg != tcard.segment:
+                found.append(
+                    Violation(
+                        "hypothesis-adjudication",
+                        path,
+                        f"adjudication.segment ({seg!r}) 与试验卡 {tid} ({tcard.segment!r}) 不一致",
+                    )
+                )
+
+    if verdict_word not in _ADJUDICATION_VERDICTS:
+        found.append(
+            Violation(
+                "hypothesis-adjudication",
+                path,
+                f"adjudication.verdict 必须是 {'/'.join(_ADJUDICATION_VERDICTS)} 之一",
+            )
+        )
+    elif status == "confirmed" and verdict_word != "通过":
+        found.append(
+            Violation(
+                "hypothesis-adjudication",
+                path,
+                "status 为 confirmed 时 adjudication.verdict 必须是“通过”",
+            )
+        )
+
+    if not isinstance(commit, str) or not _COMMIT_RE.match(commit):
+        found.append(
+            Violation(
+                "hypothesis-adjudication",
+                path,
+                "adjudication.code_commit 必须是 40 位小写十六进制提交哈希",
+            )
+        )
+    for key in _ADJUDICATION_HASH_KEYS:
+        val = adj.get(key)
+        if not isinstance(val, str) or not _SHA256_RE.match(val):
+            found.append(
+                Violation(
+                    "hypothesis-adjudication",
+                    path,
+                    f"adjudication.{key} 必须是 64 位小写十六进制 SHA-256 指纹",
+                )
+            )
+    return found
+
+
+def _hypothesis(
+    path: str,
+    card: dict,
+    universes: set[str],
+    protocol: dict,
+    ledger_trials_by_id: dict[str, trials_mod.Trial],
+    forbidden_keys: tuple[str, ...],
+) -> list[Violation]:
     found = []
     for key, kind in REQUIRED.items():
         value = card.get(key)
@@ -201,7 +351,11 @@ def _hypothesis(path: str, card: dict, universes: set[str], protocol: dict) -> l
                 "有没有报告过本假说在确认集时段的表现（决策 0014）",
             )
         )
-    return found + _thresholds(path, thresholds, registration, protocol["thresholds"])
+    return (
+        found
+        + _thresholds(path, thresholds, registration, protocol["thresholds"])
+        + _adjudication(path, card, ledger_trials_by_id, forbidden_keys)
+    )
 
 
 def check(repo: Repo, cfg: Governance, paths: list[str]) -> list[Violation]:
@@ -226,6 +380,9 @@ def check(repo: Repo, cfg: Governance, paths: list[str]) -> list[Violation]:
                 problems = _exposure(repo, cfg, path, card)
         found += problems
 
+    trials_text = repo.text(trials_mod.TRIALS) or ""
+    ledger_trials_by_id = {t.id: t for t in trials_mod.parse(trials_text)}
+
     protocol_text = repo.text(PROTOCOL_PATH)
     hypothesis_paths = [p for p in paths if matches(p, (cfg.hypotheses_glob,))]
     if protocol_text is None:
@@ -234,7 +391,14 @@ def check(repo: Repo, cfg: Governance, paths: list[str]) -> list[Violation]:
     for path in hypothesis_paths:
         card, problems = _load(repo, path, "hypothesis-schema")
         if card is not None:
-            problems = _hypothesis(path, card, universes, load_protocol(protocol_text))
+            problems = _hypothesis(
+                path,
+                card,
+                universes,
+                load_protocol(protocol_text),
+                ledger_trials_by_id,
+                cfg.derived_forbidden_keys,
+            )
         found += problems
 
     for path in (p for p in paths if matches(p, cfg.ledger_globs)):

@@ -19,12 +19,10 @@ drop_best_periods = 2                 # 按评估频率去掉收益最好的 2 �
 param_perturbation = 0.20             # 参数上下扰动该幅度，结论符号不变
 min_positive_quarters = 3             # 4 个等长子时期中至少 3 个为正（防单波行情暴利，不提至 4/4 免误杀）
 nominal_fwer_cap = 0.05               # G3 名义族误报率上限（全部体制实测均严格低于此值）
-min_evaluation_periods = 52           # 生产裁决兜底最短样本期数（不随频率缩放；完整日期核对与前向最短长度由后续 E1 与决策 0030 接管，决策 0039）
-max_calendar_gap_days_floor = 14      # 临时基础缺口上限下限（后续 E1 逐日对齐冻结交易日历后取代，决策 0039）
-max_calendar_gap_period_multiplier = 1.5  # 按评估频率伸缩的基础缺口倍数（日/周频 14 天，月频约 45.7 天，决策 0039）
-max_segment_boundary_slack_days_floor = 7  # 有界分段首尾与注册边界基础偏移下限（严禁越出边界；后续由 E1 取代，决策 0039）
-max_segment_boundary_slack_period_multiplier = 1.2  # 有界分段首尾对齐倍数（月频约 36.5 天，决策 0039）
-allowed_return_bases = ["excess_over_risk_free", "self_financing_long_short"]  # 裁决输入必须是超额收益或自融资多空收益（运行器实算绑定由后续 E3 落地，决策 0039）
+min_evaluation_periods = 52           # 生产裁决兜底最短样本期数（须同时逐日/逐期等于冻结交易日历，决策 0039、0043）
+require_exact_trading_calendar = true # 门禁 E1（决策 0043）：有界分段 return_dates 必须逐日/逐期末精确等于研究宇宙冻结交易日历（零缺口、零删日、零首尾松弛）
+max_self_financing_abs_net_exposure = 0.01  # 门禁 E3（决策 0043）：self_financing_long_short 口径须经运行器核验每期 |净敞口| <= 1%
+allowed_return_bases = ["excess_over_risk_free", "self_financing_long_short"]  # 门禁 E3（决策 0043）：超额收益由运行器按宇宙卡唯一无风险利率实算，自融资多空须过 1% 净敞口校验
 
 [effective_trials]
 method = "mc_max_equivalent_bldp"     # 蒙特卡洛最大值等价独立试验数（sqp.research.calibration.effective_trials_from_corr）

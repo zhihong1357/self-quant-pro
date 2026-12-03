@@ -19,7 +19,7 @@ from sqp.checks import run_all
 from sqp.data import binance_api, build, gen1, inventory, profile, u2_base, vision
 from sqp.data.pit import PointInTime
 from sqp.repo import GitError, Repo
-from sqp.research import calibration, run
+from sqp.research import calibration, replay, run
 
 
 def _check(args: argparse.Namespace) -> int:
@@ -284,6 +284,39 @@ def _trial_code_hashes(args: argparse.Namespace) -> int:
         print(f"无法计算 9 文件哈希：{exc}")
         return 2
     print(json.dumps(hashes, indent=2, sort_keys=True))
+    return 0
+
+
+def _trial_replay(args: argparse.Namespace) -> int:
+    root = Path(args.repo).resolve()
+    factory, _ = _store_factory(args)
+    store = factory()
+    expected_commit = args.expected_commit.strip() or None
+    trial_id = (args.trial or "").strip()
+    try:
+        if args.post_run:
+            results = replay.replay_post_run(
+                root, store, trial_id=trial_id, expected_commit=expected_commit
+            )
+            if not results:
+                print("本次运行没有需要进程外重放验真的受保护普通分段试验。")
+                return 0
+        else:
+            if not trial_id:
+                print("缺少试验编号（手动重放必须指定试验编号，例如 T-0008）")
+                return 2
+            results = [replay.replay_trial(root, store, trial_id, expected_commit=expected_commit)]
+    except replay.ReplayMismatchError as exc:
+        print(f"重放失败：{exc}")
+        return 1
+    for res in results:
+        print(
+            f"进程外重放一致：{res.trial_id}（提交 {res.code_commit[:12]}，判定：{res.verdict}）\n"
+            f"  verdict_sha256: {res.verdict_sha256}\n"
+            f"  protocol_sha256: {res.protocol_sha256}\n"
+            f"  returns_sha256: {res.returns_sha256}\n"
+            f"  adjudication_inputs_sha256: {res.adjudication_inputs_sha256}"
+        )
     return 0
 
 
@@ -664,6 +697,32 @@ def main(argv: list[str] | None = None) -> int:
         help="从 refs/remotes/origin/main 读取 9 个文件字节而不是工作区",
     )
     h.set_defaults(func=_trial_code_hashes)
+    rp = trial_sub.add_parser(
+        "replay",
+        help=(
+            "在干净子进程中按记录提交号重放受保护分段裁决，"
+            "由父进程逐字节核对 verdict.json（门禁 E5）"
+        ),
+    )
+    rp.add_argument(
+        "trial",
+        nargs="?",
+        default="",
+        help="试验编号，例如 T-0008（搭配 --post-run 时可留空）",
+    )
+    rp.add_argument("--repo", default=".", help="仓库目录，默认当前目录")
+    rp.add_argument("--local", help="用这个本机目录，而不是谷歌云存储桶")
+    rp.add_argument(
+        "--expected-commit",
+        default="",
+        help="要求试验记录的 code_commit 等于该 40 位提交号（如 GITHUB_SHA）",
+    )
+    rp.add_argument(
+        "--post-run",
+        action="store_true",
+        help="试验工作流后置验真：非受保护分段自动跳过，留空编号时验真本次提交完成的全部受保护试验",
+    )
+    rp.set_defaults(func=_trial_replay)
 
     args = parser.parse_args(argv)
     return args.func(args)

@@ -376,13 +376,18 @@ def encode_result(raw_result: object, *, max_bytes: int = MAX_RESULT_BYTES) -> b
             raise TypeError("研究代码必须返回 Outcome(metrics=dict, sections=dict)")
         if raw_result.verdict is not None and type(raw_result.verdict) is not str:
             raise ValueError("判定只能是内置字符串")
+        if raw_result.adjudication is not None and type(raw_result.adjudication) is not dict:
+            raise TypeError("Outcome.adjudication 必须是内置字典或 None")
+        body: dict[str, Any] = {
+            "metrics": raw_result.metrics,
+            "sections": raw_result.sections,
+            "verdict": raw_result.verdict,
+        }
+        if raw_result.adjudication is not None:
+            body["adjudication"] = raw_result.adjudication
         doc: dict[str, Any] = {
             "kind": "outcome",
-            "payload": {
-                "metrics": raw_result.metrics,
-                "sections": raw_result.sections,
-                "verdict": raw_result.verdict,
-            },
+            "payload": body,
         }
         return dumps_strict(doc, max_bytes=max_bytes)
     if kind is BlindMetrics:
@@ -410,16 +415,26 @@ def decode_result(payload: bytes, *, max_bytes: int = MAX_RESULT_BYTES) -> Outco
     if type(body) is not dict:
         raise ProtocolError("结果帧 payload 必须是对象")
     if kind == "outcome":
-        if set(body) != {"metrics", "sections", "verdict"}:
+        keys = set(body)
+        if not (
+            {"metrics", "sections", "verdict"}
+            <= keys
+            <= {"metrics", "sections", "verdict", "adjudication"}
+        ):
             raise ProtocolError("Outcome 字段集不合法")
         metrics = body["metrics"]
         sections = body["sections"]
         verdict = body["verdict"]
+        adjudication = body.get("adjudication")
         if type(metrics) is not dict or type(sections) is not dict:
             raise ProtocolError("Outcome 的 metrics 与 sections 必须是对象")
         if verdict is not None and type(verdict) is not str:
             raise ProtocolError("Outcome 的 verdict 必须是字符串或 null")
-        return Outcome(metrics=metrics, sections=sections, verdict=verdict)
+        if adjudication is not None and type(adjudication) is not dict:
+            raise ProtocolError("Outcome 的 adjudication 必须是对象或 null")
+        return Outcome(
+            metrics=metrics, sections=sections, verdict=verdict, adjudication=adjudication
+        )
     if kind == "blind_metrics":
         if set(body) != {"values", "quality"}:
             raise ProtocolError("BlindMetrics 字段集不合法")

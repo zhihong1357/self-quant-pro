@@ -1,4 +1,4 @@
-"""Tests for G4 PR #1 production protocol verdict (`verdict.py`, Decisions 0038 & 0039)."""
+"""Tests for production protocol verdict (`verdict.py`, Decisions 0038, 0039, 0041 & 0043)."""
 
 from __future__ import annotations
 
@@ -17,10 +17,36 @@ import pytest
 
 from sqp import config, ledger
 from sqp.checks import code as code_check
-from sqp.research import calibration, engine, studies, verdict
+from sqp.research import calendar, calibration, engine, studies, trials, verdict
+from sqp.storage import ObjectExists, Store
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _REAL_PROTOCOL = _REPO_ROOT / config.PROTOCOL_PATH
+_FAKE_RF_HASH = "a" * 64
+
+
+class _MemoryStore(Store):
+    """Lightweight in-memory Store for fast unit & 2,000-rep FWER regressions."""
+
+    def __init__(self) -> None:
+        self._data: dict[str, bytes] = {}
+
+    def exists(self, key: str) -> bool:
+        return key in self._data
+
+    def get(self, key: str) -> bytes:
+        return self._data[key]
+
+    def put(self, key: str, data: bytes, *, content_type: str = "application/octet-stream") -> None:
+        if key in self._data:
+            raise ObjectExists(key)
+        self._data[key] = data
+
+    def keys(self, prefix: str = "") -> list[str]:
+        return sorted(k for k in self._data if k.startswith(prefix))
+
+    def sizes(self, prefix: str = "") -> dict[str, int]:
+        return {k: len(v) for k, v in self._data.items() if k.startswith(prefix)}
 
 
 def _wilson_upper(k: int, n: int, z: float = 1.959963984540054) -> float:
@@ -31,35 +57,17 @@ def _wilson_upper(k: int, n: int, z: float = 1.959963984540054) -> float:
     return min(1.0, center + half)
 
 
-def _business_dates(start: date, end: date, target_count: int | None = None) -> list[date]:
-    """Generate weekday dates within [start, end] (optionally exact count preserving endpoints)."""
-    days: list[date] = []
-    cur = start
-    while cur <= end:
-        if cur.weekday() < 5:
-            days.append(cur)
-        cur += timedelta(days=1)
-    if target_count is None or len(days) == target_count:
-        return days
-    if target_count > len(days):
-        # Include Saturdays/Sundays cleanly if caller needs more points inside [start, end].
-        all_days: list[date] = []
-        cur = start
-        while cur <= end:
-            all_days.append(cur)
-            cur += timedelta(days=1)
-        days = all_days
-    # Subsample deterministically while preserving exact first and last date.
-    step = (len(days) - 1) / (target_count - 1)
-    return [days[round(i * step)] for i in range(target_count)]
-
-
-def _monthly_dates(start_year: int, end_year: int) -> list[date]:
-    out: list[date] = []
-    for y in range(start_year, end_year + 1):
-        for m in range(1, 13):
-            out.append(date(y, m, 28))
-    return out
+_U2_CONF_DATES = list(
+    calendar.expected_segment_dates("nyse_trading_days", date(2016, 1, 1), date(2023, 12, 31))
+)
+_U2_CONF_MONTHLY = list(
+    calendar.expected_segment_dates(
+        "nyse_trading_days", date(2016, 1, 1), date(2023, 12, 31), "monthly"
+    )
+)
+_U1_EXP_DATES = list(
+    calendar.expected_segment_dates("crypto_utc_daily", date(2019, 12, 1), date(2024, 1, 31))
+)
 
 
 def _write_temp_repo(
@@ -70,6 +78,7 @@ def _write_temp_repo(
     domain: str = "tradfi",
     inherited_by_domain: dict[str, int] | None = None,
     hypothesis_id: str = "H-9001",
+    extra_hypotheses: list[str] | None = None,
     family: str = "tradfi.clean-test",
     status: str = "registered",
     segments_planned: list[str] | None = None,
@@ -107,6 +116,7 @@ def _write_temp_repo(
     else:
         fb = json.dumps(families_burned or [])
         vb = json.dumps(vault_burned or [])
+        cal_id = "crypto_utc_daily" if domain == "crypto" else "nyse_trading_days"
         (root / f"registry/universes/{universe_id}.toml").write_text(
             f'id = "{universe_id}"\n'
             f'name = "Test Universe"\n'
@@ -118,7 +128,11 @@ def _write_temp_repo(
             f"[segments.vault]\nstart = 2024-01-01\nend = 2026-11-30\n"
             f"[segments.forward]\nstart = 2026-12-01\n"
             f"[exposure]\nfamilies_burned = {fb}\nvault_burned = {vb}\n"
-            f"burned_through = {burned_through}\n",
+            f"burned_through = {burned_through}\n"
+            f'[calendar]\nid = "{cal_id}"\n'
+            f'[risk_free]\nseries_id = "us_treasury_3m_cmt"\n'
+            f'dataset = "datasets/us-treasury/ust-par-yield-curve/v1"\n'
+            f'column = "3 Mo"\nday_count = 365.0\nmax_staleness_days = 10\n',
             encoding="utf-8",
         )
 
@@ -137,44 +151,45 @@ def _write_temp_repo(
             encoding="utf-8",
         )
 
-    # Hypothesis card
+    # Hypothesis cards
     segs = segments_planned if segments_planned is not None else ["confirmation"]
-    lines = [
-        f'id = "{hypothesis_id}"',
-        'title = "Synthetic test hypothesis"',
-        f'family = "{family}"',
-        f'universe = "{universe_id}"',
-        f'status = "{status}"',
-        "created = 2026-12-01",
-        'mechanism = "test mechanism"',
-        'predictions = ["positive excess return"]',
-        'falsification = "non-positive return"',
-    ]
-    if status != "draft":
-        lines.extend(
-            [
-                "[registration]",
-                f"registered_at = {registered_at}",
-                f"segments = {json.dumps(segs)}",
-                "min_effect_sharpe = 1.0",
-                'test_plan = "test"',
-                'literature_exposure = "none"',
-            ]
+    for hid in [hypothesis_id, *(extra_hypotheses or [])]:
+        lines = [
+            f'id = "{hid}"',
+            'title = "Synthetic test hypothesis"',
+            f'family = "{family}"',
+            f'universe = "{universe_id}"',
+            f'status = "{status}"',
+            "created = 2026-12-01",
+            'mechanism = "test mechanism"',
+            'predictions = ["positive excess return"]',
+            'falsification = "non-positive return"',
+        ]
+        if status != "draft":
+            lines.extend(
+                [
+                    "[registration]",
+                    f"registered_at = {registered_at}",
+                    f"segments = {json.dumps(segs)}",
+                    "min_effect_sharpe = 1.0",
+                    'test_plan = "test"',
+                    'literature_exposure = "none"',
+                ]
+            )
+            if mechanism_exception is not None:
+                lines.append(f'mechanism_exception = "{mechanism_exception}"')
+            lines.extend(
+                [
+                    "[thresholds]",
+                    f"t_stat = {card_t_stat}",
+                    f"deflated_sharpe = {card_dsr}",
+                    f"pbo = {card_pbo}",
+                    f"cost_multiplier = {card_cost_mult}",
+                ]
+            )
+        (root / f"registry/hypotheses/{hid}.toml").write_text(
+            "\n".join(lines) + "\n", encoding="utf-8"
         )
-        if mechanism_exception is not None:
-            lines.append(f'mechanism_exception = "{mechanism_exception}"')
-        lines.extend(
-            [
-                "[thresholds]",
-                f"t_stat = {card_t_stat}",
-                f"deflated_sharpe = {card_dsr}",
-                f"pbo = {card_pbo}",
-                f"cost_multiplier = {card_cost_mult}",
-            ]
-        )
-    (root / f"registry/hypotheses/{hypothesis_id}.toml").write_text(
-        "\n".join(lines) + "\n", encoding="utf-8"
-    )
 
     # Trials ledger with real hash chain
     entries = (
@@ -199,6 +214,22 @@ def _write_temp_repo(
     return root
 
 
+def _record_peer_completed(repo: Path, store: Store, tid: str, series: list[float] | None) -> None:
+    """Write a valid `ledger/trials/<T>.completed.json` entry into `store` matching git ledger."""
+    parsed = {t.id: t for t in trials.parse((repo / trials.TRIALS).read_text("utf-8"))}
+    card = parsed[tid]
+    doc: dict[str, object] = {
+        "trial": tid,
+        "card_hash": card.record["hash"],
+        "code_commit": "0" * 40,
+        "at": "2026-12-03T00:00:00Z",
+        "adjudicated_at": "2026-12-03T00:00:00.000000Z",
+        "returns_sha256": None if series is None else verdict.canonical_series_sha256(series),
+        "sample_periods": None if series is None else len(series),
+    }
+    store.put(verdict.completed_key(tid), ledger.canonical(doc))
+
+
 def _series_with_target_t_hac(
     *,
     n: int,
@@ -211,13 +242,7 @@ def _series_with_target_t_hac(
     wave_amplitude: float = 0.0,
     wave_cycles: float = 1.3,
 ) -> list[float]:
-    """Build synthetic series with controlled AR(lag) autocorrelation and exact target `t_hac`.
-
-    `target_t_hac` is hit on the production statistic: by default the Gate D effective HAC t
-    with the `max(Bartlett, EWC(12))` long-run variance floor. An optional slow sine wave
-    (`wave_cycles` full cycles over the sample) injects low-frequency drift that Bartlett's
-    20-lag window and lag-1 autocorrelation barely see but EWC captures.
-    """
+    """Build synthetic series with controlled AR(lag) autocorrelation and exact target `t_hac`."""
     rng = random.Random(seed)
     innov = math.sqrt(max(1e-12, 1.0 - phi * phi))
     raw = [rng.gauss(0.0, 1.0) for _ in range(lag)]
@@ -260,11 +285,7 @@ def _generate_lag2_ar_null(n: int, *, phi: float, rng: random.Random) -> list[fl
 def _generate_slow_drift_null(
     n: int, *, weight: float, rng: random.Random, phi: float = 0.99, burn: int = 500
 ) -> list[float]:
-    """Zero-mean slow regime drift: sqrt(1-w)*e_t + sqrt(w)*z_t with z_t = 0.99*z_{t-1} + eta.
-
-    Mirrors the Gate D calibration grid (`slow_drift_0050` = weight 0.005): long-run variance
-    ratio ~ (1-w) + w*(1+phi)/(1-phi) ~ 1.99, most of it beyond Bartlett's 20-lag window.
-    """
+    """Zero-mean slow regime drift: sqrt(1-w)*e_t + sqrt(w)*z_t with z_t = 0.99*z_{t-1} + eta."""
     period_vol = 0.01
     eta_sd = math.sqrt(1.0 - phi * phi)
     z = rng.gauss(0.0, 1.0)
@@ -283,12 +304,15 @@ def _fwer_worker_chunk(args: tuple[int, int, int, str, str]) -> tuple[int, int, 
     """Run deterministic U2 mechanism-tier pure-noise replications via production verdict."""
     start_idx, count, base_seed, noise_kind, temp_repo_str = args
     temp_repo = Path(temp_repo_str)
-    periods = 2012
+    u2_dates = _U2_CONF_DATES
+    periods = len(u2_dates)
+    assert periods == 2012
     ppy = 252.0
     m_trials = 5
     sqrt_rho = math.sqrt(0.50)
     sqrt_1mr = math.sqrt(0.50)
-    u2_dates = _business_dates(date(2016, 1, 4), date(2023, 12, 29), target_count=periods)
+    zero_exp = [0.0] * periods
+    parsed = {t.id: t for t in trials.parse((temp_repo / trials.TRIALS).read_text("utf-8"))}
 
     hits = 0
     mech_applied_count = 0
@@ -351,10 +375,27 @@ def _fwer_worker_chunk(args: tuple[int, int, int, str, str]) -> tuple[int, int, 
 
         cand = family[best_idx]
         peers = [family[j] for j in range(m_trials) if j != best_idx]
+        # Exercise real E2 store-ledger peer multiset binding on every single replication!
+        mem = _MemoryStore()
+        for peer_idx, p_series in enumerate(peers, start=1):
+            ptid = f"T-{peer_idx:04d}"
+            mem.put(
+                verdict.completed_key(ptid),
+                ledger.canonical(
+                    {
+                        "trial": ptid,
+                        "card_hash": parsed[ptid].record["hash"],
+                        "returns_sha256": verdict.canonical_series_sha256(p_series),
+                        "sample_periods": periods,
+                    }
+                ),
+            )
         res = verdict.adjudicate_protocol(
             cand,
+            trial_id="T-0005",
+            store=mem,
             return_dates=u2_dates,
-            hypothesis_id="H-9001",
+            hypothesis_id="H-9005",
             segment="confirmation",
             periods_per_year=ppy,
             return_basis="self_financing_long_short",
@@ -364,6 +405,7 @@ def _fwer_worker_chunk(args: tuple[int, int, int, str, str]) -> tuple[int, int, 
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
             pbo=0.0,
+            net_exposures=zero_exp,
             protocol_path=_REAL_PROTOCOL,
             repo_root=temp_repo,
         )
@@ -391,19 +433,20 @@ def _run_parallel_fwer(
             # Stress-test hardest 0-inherited-trial boundary (stricter than real U2's 10 inherited).
             inherited_by_domain={"tradfi": 0},
             hypothesis_id="H-9001",
+            extra_hypotheses=["H-9002", "H-9003", "H-9004", "H-9005"],
             status="registered",
             mechanism_exception="g4_fwer_regression_mech",
             card_t_stat=2.85,
             ledger_trials=[
                 {
                     "type": "trial",
-                    "hypothesis": "H-9001",
+                    "hypothesis": f"H-900{i}",
                     "study": "fwer_regression",
                     "segment": "confirmation",
                     "params": {},
-                    "note": "regression family",
-                    "tests": 5,
+                    "note": f"regression peer {i}",
                 }
+                for i in range(1, 6)
             ],
         )
         tasks: list[tuple[int, int, int, str, str]] = []
@@ -443,10 +486,8 @@ def test_load_protocol_spec_reads_frozen_file_and_fails_closed(tmp_path: Path) -
     assert spec.min_positive_quarters == 3
     assert spec.nominal_fwer_cap == pytest.approx(0.05)
     assert spec.min_evaluation_periods == 52
-    assert spec.max_calendar_gap_days_floor == 14
-    assert spec.max_calendar_gap_period_multiplier == pytest.approx(1.5)
-    assert spec.max_segment_boundary_slack_days_floor == 7
-    assert spec.max_segment_boundary_slack_period_multiplier == pytest.approx(1.2)
+    assert spec.require_exact_trading_calendar is True
+    assert spec.max_self_financing_abs_net_exposure == pytest.approx(0.01)
     assert spec.allowed_return_bases == ("excess_over_risk_free", "self_financing_long_short")
     assert spec.segments == ("exploration", "confirmation", "vault", "forward")
     assert spec.effective_trials_method == "mc_max_equivalent_bldp"
@@ -456,7 +497,7 @@ def test_load_protocol_spec_reads_frozen_file_and_fails_closed(tmp_path: Path) -
 
     raw_text = _REAL_PROTOCOL.read_text(encoding="utf-8")
 
-    # Non-HAC statistic_basis MUST be refused; so must the pre-Gate-D Bartlett-only basis.
+    # Non-HAC and pre-Gate-D Bartlett-only statistic_basis MUST be refused.
     for replacement in ('"raw"', '"bartlett_hac"'):
         bad_basis = tmp_path / "bad_basis.toml"
         bad_basis.write_text(
@@ -473,6 +514,8 @@ def test_load_protocol_spec_reads_frozen_file_and_fails_closed(tmp_path: Path) -
         ("ewc_long_run_variance_nu = 12", "ewc_long_run_variance_nu"),
         ("mechanism_exception_max_ewc_lrr = 2.0", "mechanism_exception_max_ewc_lrr"),
         ("min_evaluation_periods = 52", "min_evaluation_periods"),
+        ("require_exact_trading_calendar = true", "require_exact_trading_calendar"),
+        ("max_self_financing_abs_net_exposure = 0.01", "max_self_financing_abs_net_exposure"),
         (
             'allowed_return_bases = ["excess_over_risk_free", "self_financing_long_short"]',
             "allowed_return_bases",
@@ -483,7 +526,7 @@ def test_load_protocol_spec_reads_frozen_file_and_fails_closed(tmp_path: Path) -
         with pytest.raises(ValueError, match=key_name):
             verdict.load_protocol_spec(missing_file)
 
-    # Out-of-range Gate D parameters MUST fail closed.
+    # Out-of-range Gate D / Gate E parameters MUST fail closed.
     for needle, bad, key_name in [
         (
             "ewc_long_run_variance_nu = 12",
@@ -501,13 +544,35 @@ def test_load_protocol_spec_reads_frozen_file_and_fails_closed(tmp_path: Path) -
             "mechanism_exception_max_ewc_lrr",
         ),
         ("t_stat_with_mechanism = 2.85", "t_stat_with_mechanism = 3.10", "t_stat_with_mechanism"),
+        (
+            "require_exact_trading_calendar = true",
+            "require_exact_trading_calendar = false",
+            "require_exact_trading_calendar",
+        ),
+        (
+            "max_self_financing_abs_net_exposure = 0.01",
+            "max_self_financing_abs_net_exposure = 0.10",
+            "max_self_financing_abs_net_exposure",
+        ),
     ]:
         bad_file = tmp_path / f"bad_{key_name}.toml"
         bad_file.write_text(raw_text.replace(needle, bad), encoding="utf-8")
         with pytest.raises(ValueError, match=key_name):
             verdict.load_protocol_spec(bad_file)
 
-    # Editing a file in-place (even within the same millisecond) immediately updates spec & hash.
+    # Re-introducing obsolete temporary gap/slack keys MUST be refused (Gate E1).
+    obsolete_file = tmp_path / "obsolete_gap.toml"
+    obsolete_file.write_text(
+        raw_text.replace(
+            "require_exact_trading_calendar = true",
+            "require_exact_trading_calendar = true\nmax_calendar_gap_days_floor = 14",
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="max_calendar_gap_days_floor"):
+        verdict.load_protocol_spec(obsolete_file)
+
+    # Editing a file in-place immediately updates spec & hash.
     live_file = tmp_path / "live_protocol.toml"
     live_file.write_text(raw_text, encoding="utf-8")
     spec1 = verdict.load_protocol_spec(live_file)
@@ -534,6 +599,8 @@ def test_b3_zero_spec_injection_follows_file_and_blocks_prod_overrides(
     assert forbidden_params.isdisjoint(sig.parameters)
     # Critical inputs must have NO default values.
     for required_kw in (
+        "trial_id",
+        "store",
         "return_dates",
         "hypothesis_id",
         "segment",
@@ -548,7 +615,9 @@ def test_b3_zero_spec_injection_follows_file_and_blocks_prod_overrides(
         assert sig.parameters[required_kw].default is inspect.Parameter.empty
 
     raw_text = _REAL_PROTOCOL.read_text(encoding="utf-8")
-    dates = _business_dates(date(2016, 1, 4), date(2023, 12, 29), target_count=1000)
+    dates = _U2_CONF_DATES
+    n = len(dates)
+    zeros = [0.0] * n
 
     repo_default = _write_temp_repo(
         tmp_path / "repo_default",
@@ -556,10 +625,13 @@ def test_b3_zero_spec_injection_follows_file_and_blocks_prod_overrides(
         card_t_stat=3.0,
     )
     series = _series_with_target_t_hac(
-        n=1000, periods_per_year=252.0, phi=0.0, target_t_hac=3.20, seed=101
+        n=n, periods_per_year=252.0, phi=0.0, target_t_hac=3.20, seed=101
     )
+    store = _MemoryStore()
     res_default = verdict.adjudicate_protocol(
         series,
+        trial_id="T-0001",
+        store=store,
         return_dates=dates,
         hypothesis_id="H-9001",
         segment="confirmation",
@@ -570,12 +642,29 @@ def test_b3_zero_spec_injection_follows_file_and_blocks_prod_overrides(
         stressed_cost_returns=series,
         stressed_cost_multiplier=2.0,
         param_perturbation_sign_preserved=True,
+        net_exposures=zeros,
         repo_root=repo_default,
     )
     assert res_default.passed
     assert res_default.verdict == "通过"
     assert res_default.verdict in studies.VERDICTS
-    assert not res_default.uses_official_repo_registry
+    # E5: no self-reported in-process trust booleans; full cryptographic hashes recorded.
+    d = res_default.to_dict()
+    assert "uses_official_repo_protocol" not in d
+    assert "uses_official_repo_registry" not in d
+    for hkey in (
+        "protocol_sha256",
+        "hypothesis_card_sha256",
+        "universe_card_sha256",
+        "inherited_trials_sha256",
+        "trials_ledger_sha256",
+        "returns_sha256",
+        "return_dates_sha256",
+        "stressed_cost_returns_sha256",
+        "net_exposures_sha256",
+        "adjudication_inputs_sha256",
+    ):
+        assert isinstance(d[hkey], str) and len(str(d[hkey])) == 64
 
     # Raise t_stat in protocol.toml to 3.5 (with matching stricter card) -> same series MUST fail!
     stricter_proto = raw_text.replace("t_stat = 3.0", "t_stat = 3.5")
@@ -587,6 +676,8 @@ def test_b3_zero_spec_injection_follows_file_and_blocks_prod_overrides(
     )
     res_strict = verdict.adjudicate_protocol(
         series,
+        trial_id="T-0001",
+        store=store,
         return_dates=dates,
         hypothesis_id="H-9001",
         segment="confirmation",
@@ -597,6 +688,7 @@ def test_b3_zero_spec_injection_follows_file_and_blocks_prod_overrides(
         stressed_cost_returns=series,
         stressed_cost_multiplier=2.0,
         param_perturbation_sign_preserved=True,
+        net_exposures=zeros,
         repo_root=repo_strict,
     )
     assert not res_strict.passed
@@ -610,6 +702,8 @@ def test_b3_zero_spec_injection_follows_file_and_blocks_prod_overrides(
     with pytest.raises(ValueError, match="生产环境不允许覆盖"):
         verdict.adjudicate_protocol(
             series,
+            trial_id="T-0001",
+            store=store,
             return_dates=dates,
             hypothesis_id="H-9001",
             segment="confirmation",
@@ -620,6 +714,7 @@ def test_b3_zero_spec_injection_follows_file_and_blocks_prod_overrides(
             stressed_cost_returns=series,
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
+            net_exposures=zeros,
             repo_root=repo_default,
         )
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
@@ -635,7 +730,6 @@ def test_b3_zero_spec_injection_follows_file_and_blocks_prod_overrides(
     violations = code_check._verdict_override_violations("src/sqp/research/run.py", bad_src)
     assert len(violations) == 3
     assert all(v.rule == "verdict-override" for v in violations)
-    # Test files are allowed to pass temp paths.
     assert code_check._verdict_override_violations("tests/test_verdict.py", bad_src) == []
 
 
@@ -643,17 +737,22 @@ def test_b1_condition_c_lag1_and_high_order_lrr20_block_mechanism_exception(
     tmp_path: Path,
 ) -> None:
     """B1 + Condition C + Gate D: lag-1 > 0.30 OR LRR(20) > 2.0 blocks `t >= 2.85`."""
-    dates = _business_dates(date(2016, 1, 4), date(2023, 12, 29), target_count=1000)
+    dates = _U2_CONF_DATES
+    n = len(dates)
+    zeros = [0.0] * n
     repo = _write_temp_repo(
         tmp_path / "repo_mech",
         inherited_by_domain={"tradfi": 0},
         mechanism_exception="structural_carry_mechanism",
         card_t_stat=2.85,
     )
+    store = _MemoryStore()
 
     def _adj(series: list[float], **extra: object) -> verdict.ProtocolVerdict:
         return verdict.adjudicate_protocol(
             series,
+            trial_id="T-0001",
+            store=store,
             return_dates=dates,
             hypothesis_id="H-9001",
             segment="confirmation",
@@ -664,14 +763,15 @@ def test_b1_condition_c_lag1_and_high_order_lrr20_block_mechanism_exception(
             stressed_cost_returns=series,
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
+            net_exposures=zeros,
             repo_root=repo,
             **extra,
         )
 
     # 1) Mild AR(1) phi=0.15 (lag-1 <= 0.30, LRR(20) <= 2.0, LRR_EWC(12) <= 2.0):
-    #    effective t_hac ≈ 2.92 PASSES the 2.85 mechanism tier; ≈ 2.75 FAILS it.
+    #    effective t_hac ≈ 2.92 PASSES 2.85; ≈ 2.75 FAILS 2.85.
     mild_ar = _series_with_target_t_hac(
-        n=1000, periods_per_year=252.0, phi=0.15, target_t_hac=2.92, seed=202
+        n=n, periods_per_year=252.0, phi=0.15, target_t_hac=2.92, seed=202
     )
     assert verdict.sample_lag1_autocorr(mild_ar) <= 0.30
     assert engine.long_run_ratio(mild_ar, 20) <= 2.0
@@ -685,32 +785,19 @@ def test_b1_condition_c_lag1_and_high_order_lrr20_block_mechanism_exception(
     assert res_mild.evaluation.t_stat_hac == pytest.approx(2.92, abs=1e-6)
 
     mild_ar_low = _series_with_target_t_hac(
-        n=1000, periods_per_year=252.0, phi=0.15, target_t_hac=2.75, seed=202
+        n=n, periods_per_year=252.0, phi=0.15, target_t_hac=2.75, seed=202
     )
     res_mild_low = _adj(mild_ar_low)
     assert res_mild_low.mechanism_exception_applied
     assert not res_mild_low.passed
     assert "t_stat_hac" in res_mild_low.failed_gates
 
-    # 2) Strong lag-1 AR(1) phi=0.45 with t_hac ≈ 2.75 -> DENIED by lag-1 (> 0.30).
+    # 2) Strong lag-1 AR(1) phi=0.45 with t_hac ≈ 2.92 -> DENIED by lag-1 (> 0.30).
     strong_ar1 = _series_with_target_t_hac(
-        n=1000, periods_per_year=252.0, phi=0.45, target_t_hac=2.75, seed=303
+        n=n, periods_per_year=252.0, phi=0.45, target_t_hac=2.92, seed=303
     )
     assert verdict.sample_lag1_autocorr(strong_ar1) > 0.30
-    res_ar1_fail = verdict.adjudicate_protocol(
-        strong_ar1,
-        return_dates=dates,
-        hypothesis_id="H-9001",
-        segment="confirmation",
-        periods_per_year=252.0,
-        return_basis="self_financing_long_short",
-        peer_return_series=(),
-        missing_series_trials=0,
-        stressed_cost_returns=strong_ar1,
-        stressed_cost_multiplier=2.0,
-        param_perturbation_sign_preserved=True,
-        repo_root=repo,
-    )
+    res_ar1_fail = _adj(strong_ar1)
     assert not res_ar1_fail.passed
     assert not res_ar1_fail.mechanism_exception_applied
     assert res_ar1_fail.effective_t_threshold == pytest.approx(3.0)
@@ -719,24 +806,11 @@ def test_b1_condition_c_lag1_and_high_order_lrr20_block_mechanism_exception(
 
     # 3) B1 adversarial lag-2 AR (`x_t = 0.50 * x_{t-2} + e`): lag-1 ≈ 0 <= 0.30, LRR(20) > 2.0!
     lag2_ar = _series_with_target_t_hac(
-        n=1000, periods_per_year=252.0, phi=0.50, target_t_hac=2.75, seed=606, lag=2
+        n=n, periods_per_year=252.0, phi=0.50, target_t_hac=2.92, seed=606, lag=2
     )
     assert abs(verdict.sample_lag1_autocorr(lag2_ar)) < 0.15
     assert engine.long_run_ratio(lag2_ar, 20) > 2.0
-    res_lag2_blocked = verdict.adjudicate_protocol(
-        lag2_ar,
-        return_dates=dates,
-        hypothesis_id="H-9001",
-        segment="confirmation",
-        periods_per_year=252.0,
-        return_basis="self_financing_long_short",
-        peer_return_series=(),
-        missing_series_trials=0,
-        stressed_cost_returns=lag2_ar,
-        stressed_cost_multiplier=2.0,
-        param_perturbation_sign_preserved=True,
-        repo_root=repo,
-    )
+    res_lag2_blocked = _adj(lag2_ar)
     assert not res_lag2_blocked.passed
     assert not res_lag2_blocked.mechanism_exception_applied
     assert res_lag2_blocked.effective_t_threshold == pytest.approx(3.0)
@@ -746,22 +820,9 @@ def test_b1_condition_c_lag1_and_high_order_lrr20_block_mechanism_exception(
 
     # Same lag-2 AR series with t_hac ≈ 3.35 still passes default 3.0 tier!
     lag2_ar_pass = _series_with_target_t_hac(
-        n=1000, periods_per_year=252.0, phi=0.50, target_t_hac=3.35, seed=606, lag=2
+        n=n, periods_per_year=252.0, phi=0.50, target_t_hac=3.35, seed=606, lag=2
     )
-    res_lag2_pass = verdict.adjudicate_protocol(
-        lag2_ar_pass,
-        return_dates=dates,
-        hypothesis_id="H-9001",
-        segment="confirmation",
-        periods_per_year=252.0,
-        return_basis="self_financing_long_short",
-        peer_return_series=(),
-        missing_series_trials=0,
-        stressed_cost_returns=lag2_ar_pass,
-        stressed_cost_multiplier=2.0,
-        param_perturbation_sign_preserved=True,
-        repo_root=repo,
-    )
+    res_lag2_pass = _adj(lag2_ar_pass)
     assert res_lag2_pass.passed
     assert not res_lag2_pass.mechanism_exception_applied
     assert res_lag2_pass.effective_t_threshold == pytest.approx(3.0)
@@ -777,21 +838,7 @@ def test_b1_condition_c_lag1_and_high_order_lrr20_block_mechanism_exception(
         encoding="utf-8",
     )
     if engine.long_run_ratio(mild_ar, 20) > 1.05:
-        res_tight_lrr = verdict.adjudicate_protocol(
-            mild_ar,
-            return_dates=dates,
-            hypothesis_id="H-9001",
-            segment="confirmation",
-            periods_per_year=252.0,
-            return_basis="self_financing_long_short",
-            peer_return_series=(),
-            missing_series_trials=0,
-            stressed_cost_returns=mild_ar,
-            stressed_cost_multiplier=2.0,
-            param_perturbation_sign_preserved=True,
-            protocol_path=tight_lrr_proto,
-            repo_root=repo,
-        )
+        res_tight_lrr = _adj(mild_ar, protocol_path=tight_lrr_proto)
         assert not res_tight_lrr.mechanism_exception_applied
         assert res_tight_lrr.effective_t_threshold == pytest.approx(3.0)
 
@@ -801,15 +848,18 @@ def test_gate_d_slow_drift_invisible_to_bartlett_is_denied_and_deflated_by_ewc(
 ) -> None:
     """Gate D (Decision 0041): slow low-frequency drift with lag-1 <= 0.30 and LRR(20) <= 2.0
     but LRR_EWC(12) > 2.0 MUST be denied the 2.85 tier AND deflated via the EWC floor."""
-    dates = _business_dates(date(2016, 1, 4), date(2023, 12, 29), target_count=1000)
+    dates = _U2_CONF_DATES
+    n = len(dates)
+    zeros = [0.0] * n
     repo = _write_temp_repo(
         tmp_path / "repo_drift",
         inherited_by_domain={"tradfi": 0},
         mechanism_exception="structural_carry_mechanism",
         card_t_stat=2.85,
     )
+    store = _MemoryStore()
     drift = _series_with_target_t_hac(
-        n=1000,
+        n=n,
         periods_per_year=252.0,
         phi=0.0,
         target_t_hac=2.95,
@@ -825,6 +875,8 @@ def test_gate_d_slow_drift_invisible_to_bartlett_is_denied_and_deflated_by_ewc(
 
     res = verdict.adjudicate_protocol(
         drift,
+        trial_id="T-0001",
+        store=store,
         return_dates=dates,
         hypothesis_id="H-9001",
         segment="confirmation",
@@ -835,9 +887,9 @@ def test_gate_d_slow_drift_invisible_to_bartlett_is_denied_and_deflated_by_ewc(
         stressed_cost_returns=drift,
         stressed_cost_multiplier=2.0,
         param_perturbation_sign_preserved=True,
+        net_exposures=zeros,
         repo_root=repo,
     )
-    # Denied: only the EWC criterion fires.
     assert not res.mechanism_exception_applied
     assert res.mechanism_exception_denied_reason is not None
     assert "LRR_EWC(12)" in res.mechanism_exception_denied_reason
@@ -848,7 +900,6 @@ def test_gate_d_slow_drift_invisible_to_bartlett_is_denied_and_deflated_by_ewc(
     assert "t_stat_hac" in res.failed_gates
     assert res.ewc_long_run_ratio == pytest.approx(ewc12)
 
-    # Deflated: the effective variance ratio is the EWC floor, not the Bartlett estimate.
     ev = res.evaluation
     assert ev.ewc_long_run_ratio == pytest.approx(ewc12)
     assert ev.autocorrelation_factor == pytest.approx(max(ev.bartlett_long_run_ratio, ewc12))
@@ -856,7 +907,6 @@ def test_gate_d_slow_drift_invisible_to_bartlett_is_denied_and_deflated_by_ewc(
     bartlett_only = calibration.evaluate_return_series(drift, periods_per_year=252.0, trials=1)
     assert bartlett_only.ewc_long_run_ratio is None
     assert bartlett_only.t_stat_hac > 3.0 > ev.t_stat_hac
-    # Pre-Gate-D Bartlett-only statistic would have passed even the default 3.0 tier.
     assert bartlett_only.t_stat_hac == pytest.approx(
         ev.t_stat_hac * math.sqrt(ev.autocorrelation_factor / ev.bartlett_long_run_ratio)
     )
@@ -866,7 +916,6 @@ def test_gate_d_slow_drift_invisible_to_bartlett_is_denied_and_deflated_by_ewc(
     assert d["ewc_long_run_ratio"] == pytest.approx(ewc12, abs=1e-6)
     assert d["bartlett_long_run_ratio"] == pytest.approx(ev.bartlett_long_run_ratio, abs=1e-6)
 
-    # Loosening the EWC denial bound in protocol.toml (all else equal) flips denial off.
     raw_text = _REAL_PROTOCOL.read_text(encoding="utf-8")
     loose_ewc = tmp_path / "loose_ewc.toml"
     loose_ewc.write_text(
@@ -878,6 +927,8 @@ def test_gate_d_slow_drift_invisible_to_bartlett_is_denied_and_deflated_by_ewc(
     )
     res_loose = verdict.adjudicate_protocol(
         drift,
+        trial_id="T-0001",
+        store=store,
         return_dates=dates,
         hypothesis_id="H-9001",
         segment="confirmation",
@@ -888,6 +939,7 @@ def test_gate_d_slow_drift_invisible_to_bartlett_is_denied_and_deflated_by_ewc(
         stressed_cost_returns=drift,
         stressed_cost_multiplier=2.0,
         param_perturbation_sign_preserved=True,
+        net_exposures=zeros,
         protocol_path=loose_ewc,
         repo_root=repo,
     )
@@ -898,73 +950,88 @@ def test_gate_d_slow_drift_invisible_to_bartlett_is_denied_and_deflated_by_ewc(
 def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_peers(
     tmp_path: Path,
 ) -> None:
-    """Comprehensive verification of B2, S1, S3, S4, S5, and C1."""
-    # 1) Live integration against REAL repo (H-0002, U1, exploration: 7 ledger trials, 9 inherited).
-    u1_exp_dates = _business_dates(date(2019, 12, 1), date(2024, 1, 31), target_count=1000)
+    """Comprehensive verification of B2, S1, S3, S4, S5, C1, plus Gate E1/E2/E3/E5 invariants."""
+    # 1) Live integration against REAL repo (T-0004 / H-0002, U1, exploration: 7 ledger trials).
+    u1_exp_dates = _U1_EXP_DATES
     u1_series = _series_with_target_t_hac(
-        n=1000, periods_per_year=365.0, phi=0.0, target_t_hac=4.20, seed=701
+        n=len(u1_exp_dates), periods_per_year=365.0, phi=0.0, target_t_hac=4.20, seed=701
     )
+    empty_store = _MemoryStore()
     live_res = verdict.adjudicate_protocol(
         u1_series,
+        trial_id="T-0004",
+        store=empty_store,
         return_dates=u1_exp_dates,
         hypothesis_id="H-0002",
         segment="exploration",
         periods_per_year=365.0,
         return_basis="self_financing_long_short",
         peer_return_series=(),
-        missing_series_trials=6,  # 1 + 0 + 6 == 7 (T-0003 tests=4 + T-0004 + T-0005 + T-0006)
+        missing_series_trials=6,  # T-0003(4) + T-0005(1) + T-0006(1) have no completed returns
         stressed_cost_returns=[x - 0.0001 for x in u1_series],
         stressed_cost_multiplier=2.0,
         param_perturbation_sign_preserved=True,
         pbo=0.05,
+        net_exposures=[0.0] * len(u1_exp_dates),
     )
-    assert live_res.uses_official_repo_protocol
-    assert live_res.uses_official_repo_registry
+    assert live_res.calendar_id == "crypto_utc_daily"
+    assert live_res.evaluation_frequency == "daily"
     assert live_res.inherited_trials == 9
     assert live_res.ledger_segment_trials == 7
     assert live_res.effective_trials_total == 9 + live_res.effective_trials_mc + 6
     assert len(live_res.returns_sha256) == 64
 
-    # 2) U2 multi-trial repo (real inherited tradfi=10, ledger=5, PBO, card mult=2.5).
-    u2_dates = _business_dates(date(2016, 1, 4), date(2023, 12, 29), target_count=600)
+    # 2) U2 multi-trial repo (inherited tradfi=10, 5 ledger trials, 3 completed peers + 1 missing).
+    u2_dates = _U2_CONF_DATES
+    n = len(u2_dates)
+    zeros = [0.0] * n
     series = _series_with_target_t_hac(
-        n=600, periods_per_year=252.0, phi=0.0, target_t_hac=4.20, seed=505
+        n=n, periods_per_year=252.0, phi=0.0, target_t_hac=4.50, seed=505
     )
     rng = random.Random(506)
     peer1 = [0.8 * x + 0.6 * rng.gauss(0.0, 1.0) for x in series]
-    peer2 = [rng.gauss(0.0, 1.0) for _ in range(600)]
-    flat_peer = [0.007] * 600  # S5: degenerate constant non-zero peer
+    peer2 = [rng.gauss(0.0, 1.0) for _ in range(n)]
+    flat_peer = [0.007] * n  # S5: degenerate constant non-zero peer
 
     repo_u2 = _write_temp_repo(
         tmp_path / "repo_u2",
         universe_id="U2",
         domain="tradfi",
+        hypothesis_id="H-9001",
+        extra_hypotheses=["H-9002", "H-9003", "H-9004", "H-9005"],
         card_pbo=0.08,
         card_cost_mult=2.5,
         ledger_trials=[
             {
                 "type": "trial",
-                "hypothesis": "H-9001",
+                "hypothesis": f"H-900{i}",
                 "study": "u2_study",
                 "segment": "confirmation",
                 "params": {},
-                "note": "5 trials total",
-                "tests": 5,
+                "note": f"trial {i}",
             }
+            for i in range(1, 6)
         ],
     )
+    store_u2 = _MemoryStore()
+    _record_peer_completed(repo_u2, store_u2, "T-0001", peer1)
+    _record_peer_completed(repo_u2, store_u2, "T-0002", peer2)
+    _record_peer_completed(repo_u2, store_u2, "T-0003", flat_peer)
+    # T-0004 crashed / not completed -> missing_series_trials = 1; T-0005 is candidate!
 
-    # S5 + S1 + C1: degenerate peer auto-demoted to missing (+1), peer order invariant, returns SHA.
     res_a = verdict.adjudicate_protocol(
         series,
+        trial_id="T-0005",
+        store=store_u2,
         return_dates=u2_dates,
-        hypothesis_id="H-9001",
+        hypothesis_id="H-9005",
         segment="confirmation",
         periods_per_year=252.0,
         return_basis="excess_over_risk_free",
         risk_free_series_id="us_treasury_3m_cmt",
+        rf_inputs_sha256=_FAKE_RF_HASH,
         peer_return_series=[peer1, peer2, flat_peer],
-        missing_series_trials=1,  # 1 + 3 + 1 == 5
+        missing_series_trials=1,
         stressed_cost_returns=[x - 0.0001 for x in series],
         stressed_cost_multiplier=2.5,
         param_perturbation_sign_preserved=True,
@@ -973,12 +1040,15 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
     )
     res_b = verdict.adjudicate_protocol(
         [(-0.0 if x == 0.0 else x) for x in series],
+        trial_id="T-0005",
+        store=store_u2,
         return_dates=u2_dates,
-        hypothesis_id="H-9001",
+        hypothesis_id="H-9005",
         segment="confirmation",
         periods_per_year=252.0,
         return_basis="excess_over_risk_free",
         risk_free_series_id="us_treasury_3m_cmt",
+        rf_inputs_sha256=_FAKE_RF_HASH,
         peer_return_series=[flat_peer, peer2, peer1],  # reversed peer order
         missing_series_trials=1,
         stressed_cost_returns=[x - 0.0001 for x in series],
@@ -990,25 +1060,26 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
     assert res_a.passed
     assert res_a.inherited_trials == 10
     assert res_a.degenerate_peer_trials == 1
-    assert res_a.missing_series_trials == 2  # 1 explicit + 1 degenerate peer
+    assert res_a.missing_series_trials == 2  # 1 uncompleted + 1 degenerate peer
     assert res_a.effective_trials_total == 10 + res_a.effective_trials_mc + 2
     assert res_a.to_dict() == res_b.to_dict()
+    assert res_a.to_canonical_bytes() == res_b.to_canonical_bytes()
     assert res_a.returns_sha256 == res_b.returns_sha256
     assert res_a.derived_mc_seed == res_b.derived_mc_seed
-    payload = json.loads(json.dumps(res_a.to_dict(), ensure_ascii=False))
-    assert payload["risk_free_series_id"] == "us_treasury_3m_cmt"
-    assert payload["returns_sha256"] == res_a.returns_sha256
 
     # C-1: 1-ULP perturbation changes returns_sha256 but keeps protocol-only mc_seed identical!
     series_1ulp = [math.nextafter(series[0], math.inf), *series[1:]]
     res_1ulp = verdict.adjudicate_protocol(
         series_1ulp,
+        trial_id="T-0005",
+        store=store_u2,
         return_dates=u2_dates,
-        hypothesis_id="H-9001",
+        hypothesis_id="H-9005",
         segment="confirmation",
         periods_per_year=252.0,
         return_basis="excess_over_risk_free",
         risk_free_series_id="us_treasury_3m_cmt",
+        rf_inputs_sha256=_FAKE_RF_HASH,
         peer_return_series=[peer1, peer2, flat_peer],
         missing_series_trials=1,
         stressed_cost_returns=[x - 0.0001 for x in series_1ulp],
@@ -1021,13 +1092,15 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
     assert res_1ulp.derived_mc_seed == res_a.derived_mc_seed
     assert res_1ulp.effective_trials_mc == res_a.effective_trials_mc
 
-    # B2 abuse checks:
+    # B2 & E2 abuse checks:
     # (a) Omitting peers so count != ledger (5) -> MUST fail closed!
     with pytest.raises(ValueError, match="账本不一致"):
         verdict.adjudicate_protocol(
             series,
+            trial_id="T-0005",
+            store=store_u2,
             return_dates=u2_dates,
-            hypothesis_id="H-9001",
+            hypothesis_id="H-9005",
             segment="confirmation",
             periods_per_year=252.0,
             return_basis="self_financing_long_short",
@@ -1037,6 +1110,28 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             stressed_cost_multiplier=2.5,
             param_perturbation_sign_preserved=True,
             pbo=0.06,
+            net_exposures=zeros,
+            repo_root=repo_u2,
+        )
+
+    # (a2) E2 duplicate-peer attack: passing 3 copies of candidate instead of real peers -> BLOCKED!
+    with pytest.raises(ValueError, match="多重集"):
+        verdict.adjudicate_protocol(
+            series,
+            trial_id="T-0005",
+            store=store_u2,
+            return_dates=u2_dates,
+            hypothesis_id="H-9005",
+            segment="confirmation",
+            periods_per_year=252.0,
+            return_basis="self_financing_long_short",
+            peer_return_series=[series, series, series],
+            missing_series_trials=1,
+            stressed_cost_returns=series,
+            stressed_cost_multiplier=2.5,
+            param_perturbation_sign_preserved=True,
+            pbo=0.06,
+            net_exposures=zeros,
             repo_root=repo_u2,
         )
 
@@ -1044,8 +1139,10 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
     with pytest.raises(ValueError, match="回测过拟合概率 pbo"):
         verdict.adjudicate_protocol(
             series,
+            trial_id="T-0005",
+            store=store_u2,
             return_dates=u2_dates,
-            hypothesis_id="H-9001",
+            hypothesis_id="H-9005",
             segment="confirmation",
             periods_per_year=252.0,
             return_basis="self_financing_long_short",
@@ -1055,6 +1152,7 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             stressed_cost_multiplier=2.5,
             param_perturbation_sign_preserved=True,
             pbo=None,
+            net_exposures=zeros,
             repo_root=repo_u2,
         )
 
@@ -1062,8 +1160,10 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
     with pytest.raises(ValueError, match="stressed_cost_multiplier"):
         verdict.adjudicate_protocol(
             series,
+            trial_id="T-0005",
+            store=store_u2,
             return_dates=u2_dates,
-            hypothesis_id="H-9001",
+            hypothesis_id="H-9005",
             segment="confirmation",
             periods_per_year=252.0,
             return_basis="self_financing_long_short",
@@ -1073,34 +1173,40 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
             pbo=0.06,
+            net_exposures=zeros,
             repo_root=repo_u2,
         )
 
     # (d) Failing robustness gates: 2.5x cost negative, PBO > card 0.08, perturbation flip.
     res_rob_fail = verdict.adjudicate_protocol(
         series,
+        trial_id="T-0005",
+        store=store_u2,
         return_dates=u2_dates,
-        hypothesis_id="H-9001",
+        hypothesis_id="H-9005",
         segment="confirmation",
         periods_per_year=252.0,
         return_basis="self_financing_long_short",
         peer_return_series=[peer1, peer2, flat_peer],
         missing_series_trials=1,
-        stressed_cost_returns=[-0.001] * 600,
+        stressed_cost_returns=[-0.001] * n,
         stressed_cost_multiplier=2.5,
         param_perturbation_sign_preserved=False,
-        pbo=0.09,  # <= protocol 0.10, but > card 0.08!
+        pbo=0.09,
+        net_exposures=zeros,
         repo_root=repo_u2,
     )
     assert not res_rob_fail.passed
     assert set(res_rob_fail.failed_gates) >= {"cost_multiplier", "param_perturbation", "pbo"}
 
-    # (e) S4: raw_total_return and missing risk_free_series_id MUST fail closed!
+    # (e) S4 + E3: raw_total_return, wrong risk_free_series_id, missing rf hash, >1% net exposure.
     with pytest.raises(ValueError, match="return_basis"):
         verdict.adjudicate_protocol(
             series,
+            trial_id="T-0005",
+            store=store_u2,
             return_dates=u2_dates,
-            hypothesis_id="H-9001",
+            hypothesis_id="H-9005",
             segment="confirmation",
             periods_per_year=252.0,
             return_basis="raw_total_return",
@@ -1115,11 +1221,15 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
     with pytest.raises(ValueError, match="risk_free_series_id"):
         verdict.adjudicate_protocol(
             series,
+            trial_id="T-0005",
+            store=store_u2,
             return_dates=u2_dates,
-            hypothesis_id="H-9001",
+            hypothesis_id="H-9005",
             segment="confirmation",
             periods_per_year=252.0,
             return_basis="excess_over_risk_free",
+            risk_free_series_id="arbitrary_made_up_rf",
+            rf_inputs_sha256=_FAKE_RF_HASH,
             peer_return_series=[peer1, peer2, flat_peer],
             missing_series_trials=1,
             stressed_cost_returns=series,
@@ -1128,12 +1238,55 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             pbo=0.06,
             repo_root=repo_u2,
         )
+    with pytest.raises(ValueError, match="rf_inputs_sha256"):
+        verdict.adjudicate_protocol(
+            series,
+            trial_id="T-0005",
+            store=store_u2,
+            return_dates=u2_dates,
+            hypothesis_id="H-9005",
+            segment="confirmation",
+            periods_per_year=252.0,
+            return_basis="excess_over_risk_free",
+            risk_free_series_id="us_treasury_3m_cmt",
+            rf_inputs_sha256=None,
+            peer_return_series=[peer1, peer2, flat_peer],
+            missing_series_trials=1,
+            stressed_cost_returns=series,
+            stressed_cost_multiplier=2.5,
+            param_perturbation_sign_preserved=True,
+            pbo=0.06,
+            repo_root=repo_u2,
+        )
+    bad_net = [*zeros[:-1], 0.015]  # 1.5% > 1.0% ceiling!
+    with pytest.raises(ValueError, match="最大绝对净敞口"):
+        verdict.adjudicate_protocol(
+            series,
+            trial_id="T-0005",
+            store=store_u2,
+            return_dates=u2_dates,
+            hypothesis_id="H-9005",
+            segment="confirmation",
+            periods_per_year=252.0,
+            return_basis="self_financing_long_short",
+            peer_return_series=[peer1, peer2, flat_peer],
+            missing_series_trials=1,
+            stressed_cost_returns=series,
+            stressed_cost_multiplier=2.5,
+            param_perturbation_sign_preserved=True,
+            pbo=0.06,
+            net_exposures=bad_net,
+            repo_root=repo_u2,
+        )
 
-    # (f) S3: window coverage, min periods, boundaries, interior gap, naive dt, monthly!
+    # (f) E1 exact trading calendar: drop 1 day, boundary shift, naive dt, monthly end dates!
     repo_single = _write_temp_repo(tmp_path / "repo_single", inherited_by_domain={"tradfi": 0})
+    single_store = _MemoryStore()
     with pytest.raises(ValueError, match="最短要求"):
         verdict.adjudicate_protocol(
             series[:20],
+            trial_id="T-0001",
+            store=single_store,
             return_dates=u2_dates[:20],
             hypothesis_id="H-9001",
             segment="confirmation",
@@ -1144,30 +1297,36 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             stressed_cost_returns=series[:20],
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
+            net_exposures=zeros[:20],
             repo_root=repo_single,
         )
-    # Cherry-picked sub-slice 2018..2020 of 2016..2023 confirmation segment -> refused!
-    sub_dates = _business_dates(date(2018, 1, 2), date(2020, 12, 31), target_count=600)
-    with pytest.raises(ValueError, match="未完整覆盖"):
+    # Dropping a SINGLE worst day (1 day out of 2,012) MUST be blocked by Gate E1!
+    dropped_one = [*u2_dates[:500], *u2_dates[501:]]
+    with pytest.raises(ValueError, match="冻结交易日历不完全一致"):
         verdict.adjudicate_protocol(
-            series,
-            return_dates=sub_dates,
+            series[:-1],
+            trial_id="T-0001",
+            store=single_store,
+            return_dates=dropped_one,
             hypothesis_id="H-9001",
             segment="confirmation",
             periods_per_year=252.0,
             return_basis="self_financing_long_short",
             peer_return_series=(),
             missing_series_trials=0,
-            stressed_cost_returns=series,
+            stressed_cost_returns=series[:-1],
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
+            net_exposures=zeros[:-1],
             repo_root=repo_single,
         )
-    # Out-of-segment leakage (starts in 2015) -> refused!
-    leak_dates = [date(2015, 12, 30), *u2_dates[1:]]
-    with pytest.raises(ValueError, match="越出了"):
+    # Out-of-segment leakage (replacing first day with 2015-12-31) -> refused!
+    leak_dates = [date(2015, 12, 31), *u2_dates[1:]]
+    with pytest.raises(ValueError, match="冻结交易日历不完全一致"):
         verdict.adjudicate_protocol(
             series,
+            trial_id="T-0001",
+            store=single_store,
             return_dates=leak_dates,
             hypothesis_id="H-9001",
             segment="confirmation",
@@ -1178,13 +1337,16 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             stressed_cost_returns=series,
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
+            net_exposures=zeros,
             repo_root=repo_single,
         )
-    # Naive datetime refused; UTC datetime accepted.
+    # Naive datetime refused; UTC datetime on exact trading calendar accepted.
     naive_dts = [datetime(d.year, d.month, d.day) for d in u2_dates]
     with pytest.raises(ValueError, match="时区"):
         verdict.adjudicate_protocol(
             series,
+            trial_id="T-0001",
+            store=single_store,
             return_dates=naive_dts,
             hypothesis_id="H-9001",
             segment="confirmation",
@@ -1195,11 +1357,14 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             stressed_cost_returns=series,
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
+            net_exposures=zeros,
             repo_root=repo_single,
         )
     utc_dts = [datetime(d.year, d.month, d.day, 21, 0, tzinfo=UTC) for d in u2_dates]
     assert verdict.adjudicate_protocol(
         series,
+        trial_id="T-0001",
+        store=single_store,
         return_dates=utc_dts,
         hypothesis_id="H-9001",
         segment="confirmation",
@@ -1210,34 +1375,19 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
         stressed_cost_returns=series,
         stressed_cost_multiplier=2.0,
         param_perturbation_sign_preserved=True,
+        net_exposures=zeros,
         repo_root=repo_single,
     ).passed
 
-    # Interior gap > 14 days on daily cadence refused!
-    gapped_dates = [d for d in u2_dates if not (date(2019, 3, 1) <= d <= date(2019, 3, 25))]
-    with pytest.raises(ValueError, match="缺口达"):
-        verdict.adjudicate_protocol(
-            series[: len(gapped_dates)],
-            return_dates=gapped_dates,
-            hypothesis_id="H-9001",
-            segment="confirmation",
-            periods_per_year=252.0,
-            return_basis="self_financing_long_short",
-            peer_return_series=(),
-            missing_series_trials=0,
-            stressed_cost_returns=series[: len(gapped_dates)],
-            stressed_cost_multiplier=2.0,
-            param_perturbation_sign_preserved=True,
-            repo_root=repo_single,
-        )
-
-    # Monthly cadence (96 months across 2016..2023) works cleanly; skipping 1 full month fails!
-    m_dates = _monthly_dates(2016, 2023)
+    # Exact monthly cadence (96 month-end NYSE trading dates) passes; skipping 1 month fails!
+    m_dates = _U2_CONF_MONTHLY
     m_series = _series_with_target_t_hac(
         n=len(m_dates), periods_per_year=12.0, phi=0.0, target_t_hac=3.60, seed=808
     )
     assert verdict.adjudicate_protocol(
         m_series,
+        trial_id="T-0001",
+        store=single_store,
         return_dates=m_dates,
         hypothesis_id="H-9001",
         segment="confirmation",
@@ -1248,12 +1398,15 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
         stressed_cost_returns=m_series,
         stressed_cost_multiplier=2.0,
         param_perturbation_sign_preserved=True,
+        net_exposures=[0.0] * len(m_dates),
         repo_root=repo_single,
     ).passed
     m_dates_skip = [*m_dates[:20], *m_dates[21:]]
-    with pytest.raises(ValueError, match="缺口达"):
+    with pytest.raises(ValueError, match="冻结交易日历不完全一致"):
         verdict.adjudicate_protocol(
             m_series[: len(m_dates_skip)],
+            trial_id="T-0001",
+            store=single_store,
             return_dates=m_dates_skip,
             hypothesis_id="H-9001",
             segment="confirmation",
@@ -1264,6 +1417,7 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             stressed_cost_returns=m_series[: len(m_dates_skip)],
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
+            net_exposures=[0.0] * len(m_dates_skip),
             repo_root=repo_single,
         )
 
@@ -1272,6 +1426,8 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
     with pytest.raises(ValueError, match="registered 或 confirmed"):
         verdict.adjudicate_protocol(
             series,
+            trial_id="T-0001",
+            store=single_store,
             return_dates=u2_dates,
             hypothesis_id="H-9001",
             segment="confirmation",
@@ -1282,6 +1438,7 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             stressed_cost_returns=series,
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
+            net_exposures=zeros,
             repo_root=repo_draft,
         )
 
@@ -1293,6 +1450,8 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
     with pytest.raises(ValueError, match="families_burned"):
         verdict.adjudicate_protocol(
             series,
+            trial_id="T-0001",
+            store=single_store,
             return_dates=u2_dates,
             hypothesis_id="H-9001",
             segment="confirmation",
@@ -1303,13 +1462,15 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             stressed_cost_returns=series,
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
+            net_exposures=zeros,
             repo_root=repo_burned,
         )
 
-    # Constant non-zero IEEE-754 float roundoff candidate MUST fail closed.
     for const_val in (0.0, 0.01, 0.007):
         flat = verdict.adjudicate_protocol(
-            [const_val] * len(u2_dates),
+            [const_val] * n,
+            trial_id="T-0001",
+            store=single_store,
             return_dates=u2_dates,
             hypothesis_id="H-9001",
             segment="confirmation",
@@ -1317,22 +1478,25 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             return_basis="self_financing_long_short",
             peer_return_series=(),
             missing_series_trials=0,
-            stressed_cost_returns=[const_val] * len(u2_dates),
+            stressed_cost_returns=[const_val] * n,
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
+            net_exposures=zeros,
             repo_root=repo_single,
         )
         assert not flat.passed
         assert flat.effective_trials_total == 1
         assert "t_stat_hac" in flat.failed_gates
 
-    # (h) Corrupted ledger hash chain & missing hypothesis trial in ledger MUST fail closed.
+    # (h) Corrupted ledger hash chain & missing trial in ledger MUST fail closed.
     repo_bad_chain = _write_temp_repo(tmp_path / "repo_bad_chain")
     lpath = repo_bad_chain / "registry/ledger/trials.jsonl"
     lpath.write_text(lpath.read_text("utf-8").replace("test trial", "tampered"), encoding="utf-8")
     with pytest.raises(ValueError, match="哈希链损坏"):
         verdict.adjudicate_protocol(
             series,
+            trial_id="T-0001",
+            store=single_store,
             return_dates=u2_dates,
             hypothesis_id="H-9001",
             segment="confirmation",
@@ -1343,6 +1507,7 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             stressed_cost_returns=series,
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
+            net_exposures=zeros,
             repo_root=repo_bad_chain,
         )
 
@@ -1350,6 +1515,8 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
     with pytest.raises(ValueError, match="不存在"):
         verdict.adjudicate_protocol(
             series,
+            trial_id="T-0001",
+            store=single_store,
             return_dates=u2_dates,
             hypothesis_id="H-9001",
             segment="confirmation",
@@ -1360,6 +1527,7 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             stressed_cost_returns=series,
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
+            net_exposures=zeros,
             repo_root=repo_no_trial,
         )
 
@@ -1387,6 +1555,8 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
     with pytest.raises(ValueError, match="前向裁决规则尚未由决策定义"):
         verdict.adjudicate_protocol(
             fwd_series,
+            trial_id="T-0001",
+            store=single_store,
             return_dates=fwd_dates,
             hypothesis_id="H-9001",
             segment="forward",
@@ -1397,6 +1567,7 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             stressed_cost_returns=fwd_series,
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
+            net_exposures=[0.0] * 60,
             repo_root=repo_fwd,
         )
 
@@ -1411,6 +1582,8 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
         with pytest.raises(ValueError, match=match):
             verdict.adjudicate_protocol(
                 series,
+                trial_id="T-0001",
+                store=single_store,
                 return_dates=u2_dates,
                 hypothesis_id="H-9001",
                 segment="confirmation",
@@ -1421,6 +1594,7 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
                 stressed_cost_returns=series,
                 stressed_cost_multiplier=2.0,
                 param_perturbation_sign_preserved=True,
+                net_exposures=zeros,
                 repo_root=bad_repo,
             )
 
@@ -1432,9 +1606,6 @@ def test_production_verdict_worst_case_fwer_regression_2000_reps() -> None:
         total_reps=2000, base_seed=20261202, noise_kind="ar1_pos"
     )
     assert n_total == 2000
-    # Most ar1_pos(0.25) reps genuinely exercise the t >= 2.85 mechanism tier. True LRR is
-    # (1+0.25)/(1-0.25) = 1.67, so the noisy EWC(12) estimate exceeds 2.0 in roughly a quarter
-    # of reps (Gate D, Decision 0041) and those are correctly denied.
     assert mech_applied / n_total > 0.60
 
     wilson_hi = _wilson_upper(hits, n_total)
@@ -1452,7 +1623,6 @@ def test_production_verdict_high_order_autocorr_fwer_regression_2000_reps() -> N
         total_reps=2000, base_seed=20261203, noise_kind="lag2_ar_050"
     )
     assert n_total == 2000
-    # LRR(20) > 2.0 MUST block mechanism downgrade on >90% of lag-2 AR(0.50) replications.
     assert mech_denied / n_total > 0.90
 
     wilson_hi = _wilson_upper(hits, n_total)
@@ -1464,12 +1634,7 @@ def test_production_verdict_high_order_autocorr_fwer_regression_2000_reps() -> N
 
 
 def test_production_verdict_slow_drift_fwer_regression_2000_reps() -> None:
-    """Gate D (Decision 0041): 2,000-rep U2 `slow_drift 0.50%` mechanism-tier regression.
-
-    Pure-noise families with 0.5% variance share in a phi = 0.99 regime drift (true long-run
-    variance ratio ~ 1.99, mostly beyond Bartlett's 20-lag window). Pre-Gate-D production
-    measured ~11.6% here; the EWC(12) floor + 2.85 tier must keep the 95% Wilson upper < 5%.
-    """
+    """Gate D (Decision 0041): 2,000-rep U2 `slow_drift 0.50%` mechanism-tier regression."""
     spec = verdict.load_protocol_spec()
     hits, _, _, n_total = _run_parallel_fwer(
         total_reps=2000, base_seed=20261204, noise_kind="slow_drift_050"

@@ -40,7 +40,12 @@ VERDICTS = ("通过", "不通过", "一致", "不一致")
 class Outcome:
     metrics: dict  # name -> number, string, bool or None; stays in the private bucket
     sections: dict  # every name in SECTIONS -> text; "不适用：…" is a valid text
-    verdict: str | None = None  # one of VERDICTS, printed in the public log
+    verdict: str | None = (
+        None  # one of VERDICTS, printed in the public log (forbidden on guarded standard segments)
+    )
+    adjudication: dict | None = (
+        None  # Gate E: return series & robustness inputs for runner adjudication
+    )
 
 
 @dataclass(frozen=True, repr=False)
