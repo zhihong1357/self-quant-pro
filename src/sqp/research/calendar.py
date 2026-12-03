@@ -1,4 +1,4 @@
-"""Frozen trading calendars and point-in-time risk-free series loader (Gate E1 & E3, Decision 0042).
+"""Frozen trading calendars and point-in-time risk-free series loader (Gate E1 & E3, Decision 0043).
 
 Eliminates the temporary 14-day gap and 7-day boundary slack heuristics from Decision 0039:
 every bounded segment evaluation must match its universe's exact frozen trading calendar
@@ -238,7 +238,7 @@ class RiskFreeResult:
 def parse_universe_calendar(universe_card: dict) -> str:
     cal = universe_card.get("calendar")
     if not isinstance(cal, dict):
-        raise ValueError("研究宇宙卡缺少冻结的 [calendar] 小节（门禁 E1，决策 0042）")
+        raise ValueError("研究宇宙卡缺少冻结的 [calendar] 小节（门禁 E1，决策 0043）")
     cal_id = cal.get("id")
     if not isinstance(cal_id, str) or cal_id.strip() not in ALLOWED_CALENDAR_IDS:
         allowed = "/".join(sorted(ALLOWED_CALENDAR_IDS))
@@ -249,7 +249,7 @@ def parse_universe_calendar(universe_card: dict) -> str:
 def parse_universe_risk_free(universe_card: dict) -> RiskFreeConfig:
     rf = universe_card.get("risk_free")
     if not isinstance(rf, dict):
-        raise ValueError("研究宇宙卡缺少冻结的 [risk_free] 小节（门禁 E3，决策 0042）")
+        raise ValueError("研究宇宙卡缺少冻结的 [risk_free] 小节（门禁 E3，决策 0043）")
     series_id = rf.get("series_id")
     dataset = rf.get("dataset")
     column = rf.get("column")

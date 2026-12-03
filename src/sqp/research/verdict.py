@@ -1,4 +1,4 @@
-"""Single production protocol adjudication entrypoint (Decisions 0038, 0039, 0041, 0042).
+"""Single production protocol adjudication entrypoint (Decisions 0038, 0039, 0041, 0043).
 
 Every threshold, effective-trials setting, strong-autocorrelation boundary (lag-1, Bartlett
 LRR(20), and Gate D EWC(nu) floor), exact trading calendar requirement, and self-financing
@@ -11,7 +11,7 @@ Gate D (Decision 0041, owner-approved Option A):
   Lazarus-Lewis-Stock-Watson (2018) equal-weighted cosine estimator (`nu = 12`), and the
   mechanism tier (`t >= 2.85`) is additionally denied whenever `LRR_EWC(12) > 2.0`.
 
-Gate E (Decision 0042):
+Gate E (Decision 0043):
 - E1: Bounded segments MUST match the universe's exact frozen trading calendar (`calendar.py`,
   element-for-element for `daily`, `weekly`, or `monthly` period-end trading dates) — zero
   deleted days, zero interior gaps, zero boundary slack.
@@ -288,7 +288,7 @@ def load_protocol_spec(path: Path | None = None) -> ProtocolSpec:
     if min_eval_periods < 4:
         raise ValueError("min_evaluation_periods 至少为 4")
     if not require_exact_cal:
-        raise ValueError("require_exact_trading_calendar 必须为 true（门禁 E1，决策 0042）")
+        raise ValueError("require_exact_trading_calendar 必须为 true（门禁 E1，决策 0043）")
     if not (0.0 < max_net_exp <= 0.05):
         raise ValueError("max_self_financing_abs_net_exposure 必须在 (0, 0.05] 之间")
 
@@ -300,7 +300,7 @@ def load_protocol_spec(path: Path | None = None) -> ProtocolSpec:
         "max_segment_boundary_slack_period_multiplier",
     ):
         if obsolete in th:
-            raise ValueError(f"临时松弛参数 {obsolete} 已由门禁 E1（决策 0042）废止，禁止保留")
+            raise ValueError(f"临时松弛参数 {obsolete} 已由门禁 E1（决策 0043）废止，禁止保留")
 
     method = _require_str(eff, "method", "effective_trials")
     if method != "mc_max_equivalent_bldp":

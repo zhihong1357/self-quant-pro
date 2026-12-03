@@ -457,7 +457,7 @@ def test_a_card_that_cannot_run_is_refused_without_blocking_the_rest(repo, lake,
 
 
 def test_a_forward_card_cannot_read_the_confirmation_segment(repo, lake, studies):
-    # Gate E4 / M2 (Decisions 0039 & 0042): forward standard cards fail closed before starting
+    # Gate E4 / M2 (Decisions 0039 & 0043): forward standard cards fail closed before starting
     # until Decision 0030 forward rules land (leaving started.json & confirmation untouched).
     register(repo, trial(hypothesis="H-0004", segment="forward", params={"mode": "confirmation"}))
     with pytest.raises(run.TrialRefused, match="前向裁决规则尚未由决策定义"):

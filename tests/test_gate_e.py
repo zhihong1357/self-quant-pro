@@ -1,4 +1,4 @@
-"""End-to-end & adversarial tests for Gate E (E1-E5 + out-of-process replay, Decision 0042)."""
+"""End-to-end & adversarial tests for Gate E (E1-E5 + out-of-process replay, Decision 0043)."""
 
 from __future__ import annotations
 
@@ -133,7 +133,7 @@ def run(pit, params):
             "return_dates": dates,
             "returns": rets,
             "stressed_cost_returns": [r - 0.0001 for r in rets],
-            "stressed_cost_multiplier": 2.0,
+            "stressed_cost_multiplier": params.get("cost_mult", 2.0),
             "param_perturbation_sign_preserved": True,
             "net_exposures": [params.get("net_exp", 0.002)] * n,
         }
@@ -195,7 +195,7 @@ def _build_full_git_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tup
         ),
         encoding="utf-8",
     )
-    for hid in ("H-9001", "H-9002", "H-9003"):
+    for hid in ("H-9001", "H-9002", "H-9003", "H-9004"):
         (repo / f"registry/hypotheses/{hid}.toml").write_text(
             f'id = "{hid}"\n'
             f'title = "Gate E test {hid}"\n'
@@ -586,12 +586,135 @@ def test_e2_e3_e4_e5_runner_adjudication_and_out_of_process_commit_replay(
     assert rf_key_18_r2 in live_rf.part_hashes and rf_key_18 not in live_rf.part_hashes
     assert live_rf.returns[2] == pytest.approx(0.06 / 365.0, rel=1e-12)
 
+    # (f) R1: parent process on current `main` NEVER trusts a lying child's `{"ok": true}` or
+    #     forged bytes; parent independently compares raw bytes & hashes against store!
+    orig_spawn = replay._spawn_recompute_child
+    monkeypatch.setattr(
+        replay,
+        "_spawn_recompute_child",
+        lambda *a, **kw: ledger.canonical(dict(vdoc2, passed=True, verdict="通过")),
+    )
+    with pytest.raises(replay.ReplayMismatchError, match="逐字节不一致"):
+        replay.replay_trial(repo, store, "T-0002")
+    monkeypatch.setattr(replay, "_spawn_recompute_child", orig_spawn)
+
+    # Also prove `_spawn_recompute_child` itself rejects a legacy `{"ok": true}` payload!
+    orig_sub_run = subprocess.run
+
+    def _fake_ok_only_run(cmd, *a, **kw):
+        if isinstance(cmd, list) and "-I" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout='{"ok": true, "trial_id": "T-0002"}', stderr=""
+            )
+        return orig_sub_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(replay.subprocess, "run", _fake_ok_only_run)
+    with pytest.raises(replay.ReplayMismatchError, match="verdict_bytes_b64"):
+        replay.replay_trial(repo, store, "T-0002")
+    monkeypatch.setattr(replay.subprocess, "run", orig_sub_run)
+
+    # (g) R2: reject any `code_commit` NOT an ancestor of `origin/main`, and enforce
+    #     `expected_commit` match!
+    with pytest.raises(replay.ReplayMismatchError, match="要求核验的提交"):
+        replay.replay_trial(repo, store, "T-0002", expected_commit="0" * 40)
+
+    # Create a side-branch commit NOT reachable from `refs/remotes/origin/main`.
+    _git(repo, "checkout", "-qb", "rogue-side-branch")
+    (repo / "ROGUE.txt").write_text("unmerged\n", encoding="utf-8")
+    _git(repo, "add", "ROGUE.txt")
+    _git(repo, "commit", "-qm", "rogue unmerged commit")
+    rogue_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+    rogue_comp2 = dict(comp2, code_commit=rogue_sha)
+    c2_path.write_bytes(ledger.canonical(rogue_comp2))
+    with pytest.raises(replay.ReplayMismatchError, match="不是 origin/main 的祖先提交"):
+        replay.replay_trial(repo, store, "T-0002")
+    c2_path.write_bytes(orig_c2)
+
+    # (h) R3: `--post-run` workflow hook handles single guarded card, empty-trial batch mode
+    #     (replaying all guarded standard trials at `expected_commit`), and skips exploration!
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9003",
+            "study": "gate_e_study",
+            "segment": "exploration",
+            "params": {
+                "mode": "sf_ok",
+                "dates": u2_dates_iso,
+                "seed": 33,
+                "drift": 0.0,
+                "vol": 0.01,
+            },
+            "note": "T-0003 exploration trial should be skipped by --post-run",
+        },
+    )
+    _merge(repo, "register T-0003 exploration")
+
+    rc_single = cli.main(
+        [
+            "trial",
+            "replay",
+            "--post-run",
+            "--expected-commit",
+            commit1,
+            "--repo",
+            str(repo),
+            "--local",
+            str(store.root),
+            "--",
+            "T-0002",
+        ]
+    )
+    out_single = capsys.readouterr().out
+    assert rc_single == 0 and "进程外重放一致：T-0002" in out_single
+
+    rc_batch = cli.main(
+        [
+            "trial",
+            "replay",
+            "--post-run",
+            "--expected-commit",
+            commit1,
+            "--repo",
+            str(repo),
+            "--local",
+            str(store.root),
+            "--",
+            "",
+        ]
+    )
+    out_batch = capsys.readouterr().out
+    assert rc_batch == 0
+    assert "进程外重放一致：T-0001" in out_batch
+    assert "进程外重放一致：T-0002" in out_batch
+
+    rc_skip = cli.main(
+        [
+            "trial",
+            "replay",
+            "--post-run",
+            "--expected-commit",
+            commit1,
+            "--repo",
+            str(repo),
+            "--local",
+            str(store.root),
+            "--",
+            "T-0003",
+        ]
+    )
+    out_skip = capsys.readouterr().out
+    assert rc_skip == 0
+    assert "没有需要进程外重放验真" in out_skip
+
 
 def test_e4_runner_blocks_study_self_reported_verdict_and_bad_adjudication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """E4 + E3 runner rejection tests: self-reported verdict, missing adjudication, >1% net exp,
-    and study pre-subtracted excess returns MUST all fail closed and count in failed.json."""
+    """E4 + E3 + R4 runner rejection tests: self-reported verdict, >1% net exp,
+    pre-subtracted excess returns, and `stressed_cost_multiplier < protocol` fail closed."""
     repo, pkg = _build_full_git_repo(tmp_path, monkeypatch)
     store = LocalStore(tmp_path / "lake_bad")
     u2_dates_iso = [
@@ -636,6 +759,20 @@ def test_e4_runner_blocks_study_self_reported_verdict_and_bad_adjudication(
                 "pbo": 0.01,
             },
             "最大绝对净敞口",
+        ),
+        (
+            "H-9004",
+            {
+                "mode": "sf_ok",
+                "dates": u2_dates_iso,
+                "seed": 4,
+                "drift": 0.002,
+                "vol": 0.01,
+                "net_exp": 0.002,
+                "cost_mult": 1.5,  # 1.5 < 2.0 protocol floor (R4)!
+                "pbo": 0.01,
+            },
+            "低于规程/假说卡要求的成本加倍倍数",
         ),
     ]
     for hid, params, _ in cases:
@@ -754,6 +891,15 @@ def test_e4_sqp_check_enforces_confirmed_adjudication_fingerprints(sandbox) -> N
         confirmed_bare + valid_adj.replace('trial_id = "T-0001"', 'trial_id = "T-9999"'),
     )
     assert "hypothesis-adjudication" in sandbox.rules(base)
+
+
+def test_e5_trial_workflow_runs_automatic_post_run_replay() -> None:
+    """Gate E5 / R3: `.github/workflows/trial.yml` must fetch full history & run replay."""
+    wf = (ROOT / ".github/workflows/trial.yml").read_text(encoding="utf-8")
+    assert "fetch-depth: 0" in wf
+    assert (
+        'uv run sqp trial replay --post-run --expected-commit "$EXPECTED_COMMIT" -- "$TRIAL"' in wf
+    )
 
 
 def test_e4_ipc_outcome_adjudication_roundtrip_and_type_guards() -> None:

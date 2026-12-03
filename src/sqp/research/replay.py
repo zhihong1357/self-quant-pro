@@ -1,26 +1,26 @@
 """Guarded-trial adjudication preparation and out-of-process replay verification (Gate E).
 
-Implements two tightly coupled Gate E components (Decision 0042, Model B Round-14 §4.2):
+Implements two tightly coupled Gate E components (Decision 0043, Model B Round-14 §4.2 & Round-15):
 1. Shared deterministic helpers used by BOTH `run.py` and `replay.py` to:
    - parse and validate a study's guarded-segment `Outcome.adjudication` payload;
    - compute excess returns strictly on the runner side from checksum-verified frozen
      risk-free Parquet datasets (E3);
    - load all prior same-`(universe, segment)` peer return series from `store` and verify
      every series SHA-256 against `ledger/trials/<T>.completed.json` (E2).
-2. Out-of-process replay verification (`replay_trial` + `python -I -B -m sqp.research.replay`):
+2. Out-of-process replay verification (`replay_trial` + `sqp trial replay`):
+   - verifies `code_commit` provenance on `refs/remotes/origin/main` (R2) and optional
+     `expected_commit` before exporting;
    - exports the exact recorded `code_commit` via `git archive` into a clean temporary
-     directory (containing that commit's exact `src/`, `config/`, and `registry/`);
-   - spawns a brand-new isolated interpreter (`env -i ... python -I -B -m sqp.research.replay`)
-     with ZERO shared parent memory and ZERO `protocol_path` / `repo_root` overrides;
-   - reloads candidate & peer `returns.json` and frozen RF Parquet parts from `store`,
-     verifies every SHA-256 against `ledger/trials/*.completed.json`, recomputes excess
-     returns from scratch, re-invokes `verdict.adjudicate_protocol`, and asserts
-     bit-for-bit equality with `derived/trials/<T>/verdict.json` and `completed.json`.
+     directory and spawns an isolated child (`env -i ... python -I -B`) that ONLY recomputes
+     canonical `verdict.json` bytes with ZERO overrides;
+   - the parent process (on current `main`) personally reads `verdict.json`, `completed.json`,
+     and `returns.json` from `store` and asserts bit-for-bit equality and all SHA-256 matches (R1).
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -38,7 +38,9 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-from sqp import config, ledger, storage
+from sqp import ledger, storage
+from sqp.data.pit import MAIN as ORIGIN_MAIN_REF
+from sqp.data.pit import _on_main
 from sqp.research import calendar, trials, verdict
 from sqp.storage import LocalStore, Store
 
@@ -48,6 +50,7 @@ _PASSTHROUGH_CLOUD_ENV = (
     "GOOGLE_APPLICATION_CREDENTIALS",
     "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
     "GOOGLE_GHA_CREDS_PATH",
+    "GOOGLE_CLOUD_PROJECT",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
     "ACTIONS_ID_TOKEN_REQUEST_URL",
     "SSL_CERT_FILE",
@@ -464,28 +467,24 @@ def load_store_peers_for_adjudication(
     return peers, missing_count, sorted(included_ids)
 
 
-def _verify_in_current_process(store: Store, tid: str) -> ReplayResult:
-    """Execute full E2/E3/E5 replay verification inside a clean isolated process."""
+def _recompute_in_current_process(store: Store, tid: str) -> bytes:
+    """Recompute canonical `verdict.json` bytes inside an isolated child at `code_commit` (R1).
+
+    The child NEVER reads stored `verdict.json` and NEVER issues a self-reported pass verdict:
+    it only reloads inputs from `store`, runs `adjudicate_protocol` with zero overrides, and
+    emits the exact recomputed canonical verdict bytes for the trusted parent process to verify.
+    """
     if not trials.TRIAL_ID.match(tid):
         raise ReplayMismatchError(f"试验编号格式不对：{tid!r}")
     root = verdict.official_repo_root()
     ckey = verdict.completed_key(tid)
     rkey = verdict.returns_key(tid)
-    vkey = verdict.verdict_key(tid)
 
-    for key, label in ((ckey, "completed.json"), (rkey, "returns.json"), (vkey, "verdict.json")):
+    for key, label in ((ckey, "completed.json"), (rkey, "returns.json")):
         if not store.exists(key):
             raise ReplayMismatchError(f"存储缺少受保护试验 {tid} 的 {label}（{key}）")
 
     comp = json.loads(store.get(ckey).decode("utf-8"))
-    stored_verdict_bytes = store.get(vkey)
-    stored_verdict_sha = hashlib.sha256(stored_verdict_bytes).hexdigest()
-    if comp.get("verdict_sha256") != stored_verdict_sha:
-        raise ReplayMismatchError(
-            f"verdict.json 字节哈希 ({stored_verdict_sha[:12]}) "
-            f"与 completed.json 记录 ({str(comp.get('verdict_sha256'))[:12]}) 不一致"
-        )
-
     code_commit = comp.get("code_commit")
     if not isinstance(code_commit, str) or not _COMMIT_RE.match(code_commit):
         raise ReplayMismatchError(f"completed.json 缺少合法 40 位 code_commit：{code_commit!r}")
@@ -673,30 +672,46 @@ def _verify_in_current_process(store: Store, tid: str) -> ReplayResult:
         net_exposures=net_exps,
         code_commit=code_commit,
     )
-    replayed_bytes = replayed.to_canonical_bytes()
-    replayed_sha = hashlib.sha256(replayed_bytes).hexdigest()
+    return replayed.to_canonical_bytes()
 
-    if replayed_bytes != stored_verdict_bytes:
-        raise ReplayMismatchError(
-            f"进程外重放 verdict.json 逐字节不一致："
-            f"重放 {replayed_sha[:12]} != 存档 {stored_verdict_sha[:12]}"
+
+def _verify_commit_on_main(
+    repo_root: Path,
+    code_commit: str,
+    *,
+    expected_commit: str | None = None,
+) -> None:
+    """Gate E5 / R2: ensure `code_commit` is an ancestor of `refs/remotes/origin/main`."""
+    if expected_commit is not None:
+        exp = expected_commit.strip().lower()
+        if not _COMMIT_RE.match(exp):
+            raise ReplayMismatchError(f"expected_commit 格式非法：{expected_commit!r}")
+        if code_commit != exp:
+            raise ReplayMismatchError(
+                f"试验记录的 code_commit ({code_commit[:12]}) "
+                f"与要求核验的提交 ({exp[:12]}) 不一致（门禁 E5 / R2）"
+            )
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "merge-base",
+                "--is-ancestor",
+                code_commit,
+                ORIGIN_MAIN_REF,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-    if replayed.protocol_sha256 != comp.get("protocol_sha256"):
-        raise ReplayMismatchError("重放 protocol_sha256 与 completed.json 不一致")
-    if replayed.adjudication_inputs_sha256 != comp.get("adjudication_inputs_sha256"):
-        raise ReplayMismatchError("重放 adjudication_inputs_sha256 与 completed.json 不一致")
-    if replayed.verdict != comp.get("verdict"):
-        raise ReplayMismatchError("重放 verdict 与 completed.json 不一致")
-
-    return ReplayResult(
-        trial_id=tid,
-        code_commit=code_commit,
-        verdict=replayed.verdict,
-        verdict_sha256=replayed_sha,
-        protocol_sha256=replayed.protocol_sha256,
-        returns_sha256=replayed.returns_sha256,
-        adjudication_inputs_sha256=replayed.adjudication_inputs_sha256,
-    )
+    except FileNotFoundError as exc:
+        raise ReplayMismatchError("缺少 git 命令，无法核验 code_commit 来源") from exc
+    if proc.returncode != 0:
+        raise ReplayMismatchError(
+            f"提交 {code_commit[:12]} 不是 origin/main 的祖先提交，拒绝导出与重放（门禁 E5 / R2）"
+        )
 
 
 def _export_commit_tree(repo_root: Path, commit: str, dest: Path) -> None:
@@ -713,98 +728,253 @@ def _export_commit_tree(repo_root: Path, commit: str, dest: Path) -> None:
         tf.extractall(dest, filter="data")
 
 
+def _spawn_recompute_child(
+    work_dir: Path,
+    store: Store,
+    tid: str,
+    *,
+    timeout_seconds: float,
+) -> bytes:
+    """Spawn isolated `env -i python -I -B` child and return its raw recomputed verdict bytes."""
+    src_dir = work_dir / "src"
+    if not (src_dir / "sqp/research/replay.py").is_file():
+        raise ReplayMismatchError("导出提交中缺少 src/sqp/research/replay.py，无法进程外重放")
+
+    child_env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "HOME": str(work_dir),
+        "TMPDIR": str(work_dir),
+    }
+    # `-I` ignores PYTHONPATH and cwd, so prepend the archived commit's `src/` explicitly
+    # before importing any `sqp` module and verify `verdict.__file__` resolves inside it.
+    bootstrap = (
+        "import sys; from pathlib import Path; "
+        "src = Path(sys.argv[1]).resolve(); "
+        "sys.path.insert(0, str(src)); "
+        "from sqp.research import replay, verdict; "
+        "assert Path(verdict.__file__).resolve().is_relative_to(src), 'wrong sqp import'; "
+        "raise SystemExit(replay._main(sys.argv[2:]))"
+    )
+    cmd = [
+        sys.executable,
+        "-I",
+        "-B",
+        "-c",
+        bootstrap,
+        str(src_dir),
+        "--trial",
+        tid,
+        "--expected-root",
+        str(work_dir.resolve()),
+    ]
+    if isinstance(store, LocalStore):
+        cmd.extend(["--local", str(store.root.resolve())])
+    else:
+        for key in _PASSTHROUGH_CLOUD_ENV:
+            if val := os.environ.get(key):
+                child_env[key] = val
+
+    proc = subprocess.run(
+        cmd,
+        cwd=str(work_dir),
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=timeout_seconds,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise ReplayMismatchError(f"进程外重放失败（退出码 {proc.returncode}）：{err}")
+    try:
+        payload = json.loads(proc.stdout.strip())
+    except json.JSONDecodeError as exc:
+        raise ReplayMismatchError("进程外重放输出不是合法 JSON") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("verdict_bytes_b64"), str):
+        raise ReplayMismatchError("进程外重放子进程未返回 verdict_bytes_b64 原文（门禁 E5 / R1）")
+    try:
+        return base64.b64decode(payload["verdict_bytes_b64"].encode("ascii"), validate=True)
+    except Exception as exc:
+        raise ReplayMismatchError("进程外重放返回的 verdict_bytes_b64 编码非法") from exc
+
+
 def replay_trial(
     repo_root: Path,
     store: Store,
     tid: str,
     *,
+    expected_commit: str | None = None,
     timeout_seconds: float = 120.0,
 ) -> ReplayResult:
-    """Verify a guarded trial by spawning a clean out-of-process replay at `code_commit`."""
+    """Verify a guarded trial out-of-process: child recomputes, current-main parent verifies."""
     if not trials.TRIAL_ID.match(tid):
         raise ReplayMismatchError(f"试验编号格式不对：{tid!r}")
     ckey = verdict.completed_key(tid)
-    if not store.exists(ckey):
-        raise ReplayMismatchError(f"存储中找不到已完成的试验账本 {ckey}")
+    rkey = verdict.returns_key(tid)
+    vkey = verdict.verdict_key(tid)
+    for key, label in ((ckey, "completed.json"), (rkey, "returns.json"), (vkey, "verdict.json")):
+        if not store.exists(key):
+            raise ReplayMismatchError(f"存储缺少受保护试验 {tid} 的 {label}（{key}）")
+
+    # Parent (trusted current main) reads stored ledger/verdict/returns directly from store (R1).
     comp = json.loads(store.get(ckey).decode("utf-8"))
+    if not isinstance(comp, dict) or comp.get("trial") != tid:
+        raise ReplayMismatchError(f"存储账本 {ckey} 格式非法或 trial 与 {tid} 不一致")
     code_commit = comp.get("code_commit")
     if not isinstance(code_commit, str) or not _COMMIT_RE.match(code_commit):
         raise ReplayMismatchError(f"存储账本 {ckey} 缺少合法 40 位 code_commit")
 
+    # R2: verify `code_commit` is an ancestor of `origin/main` (and matches expected_commit).
+    _verify_commit_on_main(repo_root, code_commit, expected_commit=expected_commit)
+
+    stored_verdict_bytes = store.get(vkey)
+    stored_verdict_sha = hashlib.sha256(stored_verdict_bytes).hexdigest()
+    if comp.get("verdict_sha256") != stored_verdict_sha:
+        raise ReplayMismatchError(
+            f"verdict.json 字节哈希 ({stored_verdict_sha[:12]}) "
+            f"与 completed.json 记录 ({str(comp.get('verdict_sha256'))[:12]}) 不一致"
+        )
+
+    rdoc = json.loads(store.get(rkey).decode("utf-8"))
+    dates = _parse_iso_dates(rdoc.get("return_dates"))
+    vals = _parse_float_list(rdoc.get("returns"), f"{tid}.returns", len(dates))
+    stressed_vals = _parse_float_list(
+        rdoc.get("stressed_cost_returns"), f"{tid}.stressed_cost_returns", len(dates)
+    )
+    actual_ret_sha = verdict.canonical_series_sha256(vals)
+    actual_dates_sha = verdict.canonical_dates_sha256(dates)
+    actual_stressed_sha = verdict.canonical_series_sha256(stressed_vals)
+    if actual_ret_sha != comp.get("returns_sha256"):
+        rec_sha = str(comp.get("returns_sha256"))[:12]
+        raise ReplayMismatchError(
+            f"returns.json 收益哈希 ({actual_ret_sha[:12]}) 与账本记录 ({rec_sha}) 不一致"
+        )
+    if actual_dates_sha != comp.get("return_dates_sha256"):
+        raise ReplayMismatchError("returns.json 日期哈希与账本记录不一致")
+    if actual_stressed_sha != comp.get("stressed_cost_returns_sha256"):
+        raise ReplayMismatchError("returns.json 压力成本收益哈希与账本记录不一致")
+
     work_dir = Path(tempfile.mkdtemp(prefix="sqp-replay-"))
     try:
         _export_commit_tree(repo_root, code_commit, work_dir)
-        src_dir = work_dir / "src"
-        if not (src_dir / "sqp/research/replay.py").is_file():
-            raise ReplayMismatchError(
-                f"提交 {code_commit[:12]} 中缺少 src/sqp/research/replay.py，无法进程外重放"
-            )
-
-        child_env: dict[str, str] = {
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
-            "HOME": str(work_dir),
-            "TMPDIR": str(work_dir),
-        }
-        # `-I` ignores PYTHONPATH and cwd, so prepend the archived commit's `src/` explicitly
-        # before importing any `sqp` module and verify `verdict.__file__` resolves inside it.
-        bootstrap = (
-            "import sys; from pathlib import Path; "
-            "src = Path(sys.argv[1]).resolve(); "
-            "sys.path.insert(0, str(src)); "
-            "from sqp.research import replay, verdict; "
-            "assert Path(verdict.__file__).resolve().is_relative_to(src), 'wrong sqp import'; "
-            "raise SystemExit(replay._main(sys.argv[2:]))"
-        )
-        cmd = [
-            sys.executable,
-            "-I",
-            "-B",
-            "-c",
-            bootstrap,
-            str(src_dir),
-            "--trial",
-            tid,
-            "--expected-root",
-            str(work_dir.resolve()),
-        ]
-        if isinstance(store, LocalStore):
-            cmd.extend(["--local", str(store.root.resolve())])
-        else:
-            for key in _PASSTHROUGH_CLOUD_ENV:
-                if val := os.environ.get(key):
-                    child_env[key] = val
-
-        proc = subprocess.run(
-            cmd,
-            cwd=str(work_dir),
-            env=child_env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-        )
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()
-            raise ReplayMismatchError(f"进程外重放失败（退出码 {proc.returncode}）：{err}")
-        try:
-            payload = json.loads(proc.stdout.strip())
-        except json.JSONDecodeError as exc:
-            raise ReplayMismatchError("进程外重放输出不是合法 JSON") from exc
-        if not isinstance(payload, dict) or payload.get("ok") is not True:
-            raise ReplayMismatchError("进程外重放未返回成功确认")
-        return ReplayResult(
-            trial_id=str(payload["trial_id"]),
-            code_commit=str(payload["code_commit"]),
-            verdict=str(payload["verdict"]),
-            verdict_sha256=str(payload["verdict_sha256"]),
-            protocol_sha256=str(payload["protocol_sha256"]),
-            returns_sha256=str(payload["returns_sha256"]),
-            adjudication_inputs_sha256=str(payload["adjudication_inputs_sha256"]),
+        replayed_bytes = _spawn_recompute_child(
+            work_dir, store, tid, timeout_seconds=timeout_seconds
         )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
+
+    # R1: parent itself checks exact byte equality and every SHA-256 against `completed.json`.
+    replayed_sha = hashlib.sha256(replayed_bytes).hexdigest()
+    if replayed_bytes != stored_verdict_bytes:
+        raise ReplayMismatchError(
+            f"进程外重放 verdict.json 逐字节不一致："
+            f"重放 {replayed_sha[:12]} != 存档 {stored_verdict_sha[:12]}"
+        )
+    try:
+        replayed_doc = json.loads(replayed_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ReplayMismatchError("进程外重放裁决原文不是合法 UTF-8 JSON") from exc
+    if not isinstance(replayed_doc, dict):
+        raise ReplayMismatchError("进程外重放裁决原文顶层必须是 JSON 对象")
+
+    if replayed_sha != comp.get("verdict_sha256"):
+        raise ReplayMismatchError("重放 verdict_sha256 与 completed.json 不一致")
+    if replayed_doc.get("trial_id") != tid or replayed_doc.get("code_commit") != code_commit:
+        raise ReplayMismatchError("重放裁决的 trial_id 或 code_commit 与账本不一致")
+    if replayed_doc.get("verdict") != comp.get("verdict"):
+        raise ReplayMismatchError("重放 verdict 与 completed.json 不一致")
+    for field in (
+        "protocol_sha256",
+        "returns_sha256",
+        "return_dates_sha256",
+        "stressed_cost_returns_sha256",
+        "adjudication_inputs_sha256",
+        "rf_inputs_sha256",
+        "net_exposures_sha256",
+        "peer_returns_sha256",
+    ):
+        if replayed_doc.get(field) != comp.get(field):
+            raise ReplayMismatchError(f"重放 {field} 与 completed.json 不一致（门禁 E5 / R1）")
+    if replayed_doc.get("returns_sha256") != actual_ret_sha:
+        raise ReplayMismatchError("重放 returns_sha256 与 returns.json 实算哈希不一致")
+
+    return ReplayResult(
+        trial_id=tid,
+        code_commit=code_commit,
+        verdict=str(replayed_doc["verdict"]),
+        verdict_sha256=replayed_sha,
+        protocol_sha256=str(replayed_doc["protocol_sha256"]),
+        returns_sha256=str(replayed_doc["returns_sha256"]),
+        adjudication_inputs_sha256=str(replayed_doc["adjudication_inputs_sha256"]),
+    )
+
+
+def replay_post_run(
+    repo_root: Path,
+    store: Store,
+    *,
+    trial_id: str = "",
+    expected_commit: str | None = None,
+    timeout_seconds: float = 120.0,
+) -> list[ReplayResult]:
+    """Workflow post-run hook (Gate E5 / R3): auto-replay guarded standard trials on `main`."""
+    ledger_text = _on_main(repo_root, trials.TRIALS)
+    if ledger_text is None:
+        raise ReplayMismatchError("无法从 origin/main 读取试验账本 registry/ledger/trials.jsonl")
+    if broken := ledger.verify(ledger_text):
+        raise ReplayMismatchError("origin/main 试验账本哈希链损坏：" + "；".join(broken))
+    cards = trials.parse(ledger_text)
+    exp_norm = expected_commit.strip().lower() if expected_commit else None
+    if exp_norm is not None and not _COMMIT_RE.match(exp_norm):
+        raise ReplayMismatchError(f"expected_commit 格式非法：{expected_commit!r}")
+
+    if trial_id:
+        card = next((c for c in cards if c.id == trial_id), None)
+        if card is None:
+            raise ReplayMismatchError(f"origin/main 试验账本中不存在试验卡 {trial_id}")
+        if card.mode != "standard" or card.segment not in trials.GUARDED:
+            return []
+        return [
+            replay_trial(
+                repo_root,
+                store,
+                trial_id,
+                expected_commit=exp_norm,
+                timeout_seconds=timeout_seconds,
+            )
+        ]
+
+    targets: list[str] = []
+    for card in cards:
+        if card.mode != "standard" or card.segment not in trials.GUARDED:
+            continue
+        ckey = verdict.completed_key(card.id)
+        if store.exists(ckey):
+            comp = json.loads(store.get(ckey).decode("utf-8"))
+            if exp_norm is None or comp.get("code_commit") == exp_norm:
+                targets.append(card.id)
+        elif exp_norm is not None:
+            skey = f"ledger/trials/{card.id}.started.json"
+            fkey = f"ledger/trials/{card.id}.failed.json"
+            if store.exists(skey) and not store.exists(fkey):
+                st = json.loads(store.get(skey).decode("utf-8"))
+                if st.get("code_commit") == exp_norm:
+                    raise ReplayMismatchError(
+                        f"受保护试验 {card.id} 在本次提交 {exp_norm[:12]} 已开始但缺少 "
+                        "completed.json，拒绝放行（门禁 E5 / R3）"
+                    )
+    return [
+        replay_trial(
+            repo_root,
+            store,
+            tid,
+            expected_commit=exp_norm,
+            timeout_seconds=timeout_seconds,
+        )
+        for tid in targets
+    ]
 
 
 def _main(argv: Sequence[str] | None = None) -> int:
@@ -827,26 +997,15 @@ def _main(argv: Sequence[str] | None = None) -> int:
     if args.local:
         store: Store = LocalStore(Path(args.local))
     else:
-        cfg = config.load_storage(
-            (verdict.official_repo_root() / config.STORAGE_PATH).read_text(encoding="utf-8")
-        )
-        store = storage.GcsStore(cfg.bucket)
+        cfg = storage.load_config(verdict.official_repo_root())
+        store = storage.GcsStore(cfg["bucket"], cfg["project_id"])
 
     try:
-        res = _verify_in_current_process(store, args.trial)
+        replayed_bytes = _recompute_in_current_process(store, args.trial)
     except Exception as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
-    out = {
-        "ok": True,
-        "trial_id": res.trial_id,
-        "code_commit": res.code_commit,
-        "verdict": res.verdict,
-        "verdict_sha256": res.verdict_sha256,
-        "protocol_sha256": res.protocol_sha256,
-        "returns_sha256": res.returns_sha256,
-        "adjudication_inputs_sha256": res.adjudication_inputs_sha256,
-    }
+    out = {"verdict_bytes_b64": base64.b64encode(replayed_bytes).decode("ascii")}
     print(json.dumps(out, ensure_ascii=False, sort_keys=True))
     return 0
 

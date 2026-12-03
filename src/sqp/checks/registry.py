@@ -180,7 +180,7 @@ def _adjudication(
             Violation(
                 "hypothesis-adjudication",
                 path,
-                "状态为 confirmed 时必须附完整的 [adjudication] 裁决指纹记录（门禁 E4，决策 0042）",
+                "状态为 confirmed 时必须附完整的 [adjudication] 裁决指纹记录（门禁 E4，决策 0043）",
             )
         ]
     if adj is None:

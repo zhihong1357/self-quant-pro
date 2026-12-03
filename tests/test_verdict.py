@@ -1,4 +1,4 @@
-"""Tests for production protocol verdict (`verdict.py`, Decisions 0038, 0039, 0041 & 0042)."""
+"""Tests for production protocol verdict (`verdict.py`, Decisions 0038, 0039, 0041 & 0043)."""
 
 from __future__ import annotations
 

@@ -2,22 +2,19 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
-## 2026-12-03（PR #45，叠在 PR #44 上，决策 0042，G4 门禁 E）· Antigravity · 闭合运行器边界全链路输入绑定（E1–E5）与进程外提交重放裁决（替代 E6）
+## 2026-12-03（PR #45 终稿，决策 0043，G4 门禁 E）· Antigravity · 合入最新 `main`（PR #44/0041 + PR #43/0042），补齐模型 B 第 15 轮 R1–R4 与顺延改号 0043
 
 **进展**
-- 按模型 B 第 13 轮 §4 E 与第 14 轮 §4.1–§4.3 全部要求，在 PR #44（门禁 D）之上独立开出 **PR #45（门禁 E，零新增第三方依赖，不塞入决策 0030 前向规则）**：
-  1. **冻结配置与宇宙卡解锁（[决策 0042](decisions/0042-gate-e-runner-binding-and-replay.md)）**：
-     - `config/protocol.toml`（SHA-256：`2c9faced1d3e6347d25a5e7542abb9290f056de5e26a937298a62e101284785e`）：删除 4 个临时缺口/边界松弛参数，冻结 `require_exact_trading_calendar = true` 与 `max_self_financing_abs_net_exposure = 0.01`；
-     - `registry/universes/U1.toml`（SHA-256：`0af0a247bfba29f97fe509c41eb7425fc873bb6d919d1135909c3f37c287dc50`）与 `registry/universes/U2.toml`（SHA-256：`8c1255aadc2ad6a461e064dff1becb0ea746c46b5a6cd38e121c9cd22e089abf`）：零改动分段与暴露，仅新增冻结 `[calendar]` 与唯一 `[risk_free]`（`us_treasury_3m_cmt`）。
-  2. **E1 冻结交易日历（`src/sqp/research/calendar.py` & `verdict.py`）**：固化 `crypto_utc_daily` 与 `nyse_trading_days`（含 1993–2025 全部 11 个非常规全天休市日，U2 确认段 2016–2023 精确 2,012 个交易日），强制有界分段 `return_dates` 逐元素等于冻结日历（日/周/月三频，零删日零缺口零松弛）。
-  3. **E2 存储账本序列哈希多重集绑定**：`adjudicate_protocol` 必传 `trial_id` 与 `store`，重算候选与全部同 `(universe, segment)` 同族序列 SHA-256 并与 `trials.jsonl` + `ledger/trials/<T>.completed.json` 多重集硬比对，彻底堵死同族副本替换、省略或篡改。
-  4. **E3 运行器实算超额收益与 ≤ 1% 净敞口核验**：`excess_over_risk_free` 禁止研究代码提交预扣 `returns`，必须提交 `total_returns` 由运行器从校验和验真的财政部 3M Parquet 实算并记 `rf_inputs_sha256`；`self_financing_long_short` 强制校验每期 `|net_exposure| ≤ 1%`。
-  5. **E4 `run.py` 唯一裁决入口与 `sqp check` 指纹规则**：`run.py` 对受保护普通分段前置关闭 `forward`、严禁研究代码自报 `verdict`、零覆盖强制调用 `adjudicate_protocol` 并写入 `returns.json` 与 `verdict.json`；`checks/registry.py` + `checks/history.py` 强制 `status = "confirmed"` 假说卡附完整非数值 `[adjudication]` 指纹记录。
-  6. **E5 全输入内容哈希与进程外提交重放（`src/sqp/research/replay.py` & `sqp trial replay <T>`）**：移除进程内自报信任布尔，完整记录全部输入文件与序列哈希及总指纹 `adjudication_inputs_sha256`；`sqp trial replay <T>` 用 `git archive` 导出记录提交，在干净 `env -i python -I -B` 子进程中重核全部存储序列与无风险利率并断言 `verdict.json` 逐字节一致（按第 14 轮 §4.2 替代 E6），并在决策 0042 明示 §4.3 信任边界。
+- **前置已全闭**：**PR #44（决策 0041，门禁 D）** 与 **PR #43（决策 0042，门禁 B′）** 均已按合并提交合入 `main`（`3ae02f5`），门禁 D 与门禁 B′ 正式关闭。模型 B 第 15 轮确认 PR #45 的 **E1（与 `exchange_calendars` 4.13.4 逐日核对 8,539 天 0 差异）、E2、E3、E4 全部一次闭合**，仅要求合并前补齐 E5 的 **R1–R3**、补写 **R4** 完整信任边界并改号为 `0043`。
+- 已将 PR #45 基准切换为 `main` 并通过纯合并提交 `git merge origin/main` 合入最新主分支，一次性完成全部 R1–R4、修复 GCS 重放配置读取并顺延改号为 **[决策 0043](decisions/0043-gate-e-runner-binding-and-replay.md)**：
+  1. **R1（当前 `main` 父进程亲自比对，不信任子进程自报）**：`src/sqp/research/replay.py` 隔离导出提交子进程改为只重算并输出规范 `verdict.json` 原文字节（`verdict_bytes_b64`，不再读取存档 `verdict.json`、不再输出 `"ok": true`）；由当前 `main` 上的父进程亲自读取存储 `verdict.json`、`completed.json`、`returns.json`，逐字节断言一致并亲自核对全部 SHA-256（`verdict_sha256`、`returns_sha256`、`adjudication_inputs_sha256`、`protocol_sha256` 等）。同时修复子进程 GCS 模式误调 `config.load_storage` 的隐患，改为 `storage.load_config(...)` + `GcsStore(bucket, project_id)`。
+  2. **R2（核验 `code_commit` 属于 `origin/main` 历史）**：导出提交树前强制执行 `git merge-base --is-ancestor <code_commit> refs/remotes/origin/main`，并新增 `--expected-commit` 供工作流绑定 `GITHUB_SHA`；非 `origin/main` 祖先提交立即拒绝。
+  3. **R3（工作流自动执行重放验真）**：解锁并更新 `.github/workflows/trial.yml`（SHA-256：`77f265201d7e90969eb7b3e15f038b4c2225af13591d663c139151737d7cba45`），为 checkout 加 `fetch-depth: 0`，并在“跑试验”后紧接新增自动步骤 `uv run sqp trial replay --post-run --expected-commit "$EXPECTED_COMMIT" -- "$TRIAL"`（受保护普通分段单卡/定时批量均自动重放，不一致即令工作流失败；非受保护分段自动跳过）。
+  4. **R4（完整信任边界 + `stressed_cost_multiplier` 核对）**：在决策 0043 第 7 条逐项补齐研究代码当前自报的全部裁决输入（主收益、压力成本与倍数、参数扰动、PBO、净敞口、卡内多臂序列）及后续演进计划；确认 `verdict.py` 已硬校验 `stressed_cost_multiplier >= max(规程下限, 假说卡下限)` 并在 `test_gate_e.py` 补充端到端拒收测试。
+  5. **4 份解锁冻结文件最终 SHA-256**：`config/protocol.toml`（`afc33893...`）、`registry/universes/U1.toml`（`4d1a5115...`）、`registry/universes/U2.toml`（`bb013004...`）、`.github/workflows/trial.yml`（`77f26520...`），零改动任何宇宙分段或暴露声明，对门禁 D（`0041`）与门禁 B′（`0042`）零改动。
 
 **下一步**
-- 与 **PR #43（门禁 B′）**、**PR #44（门禁 D）** 一同打入 **第 15 轮统一独立审查包**交模型 B 复核；待模型 B 签字放行后再按合并提交顺序逐一合入（如 PR #43 先合入占用 0041，则 PR #44 / PR #45 按合并提交顺延改号为 0042 / 0043）。
-- 门禁 B′、D、E 全部合并前，继续严守零下载 U2 ETF 日线价格与不出真实受保护分段裁决两条红线。
+- 提交 **第 16 轮小复审包** 交模型 B 复核 R1–R4 与改号 `0043`；签字放行后所有者以 `Create a merge commit` 合并 PR #45，正式关闭 **门禁 E**，此后全面展开 G4 真实盈利主线（U2 ETF 数据源采购下载 + 统一模型 + 双端成本与小资金容量曲线）。
 
 ## 2026-12-03（PR #43，决策 0042，G4 门禁 B′）· Antigravity · 关闭 U2 下载日线前硬门禁 B′-1 至 B′-5（零下载 ETF 价格前提下补齐 64 族官方历史指数全名与 4 项代码加固）
 
