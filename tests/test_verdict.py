@@ -207,13 +207,27 @@ def _series_with_target_t_hac(
     target_t_hac: float,
     seed: int,
     lag: int = 1,
+    ewc_nu: int | None = 12,
+    wave_amplitude: float = 0.0,
+    wave_cycles: float = 1.3,
 ) -> list[float]:
-    """Build synthetic series with controlled AR(lag) autocorrelation and exact target `t_hac`."""
+    """Build synthetic series with controlled AR(lag) autocorrelation and exact target `t_hac`.
+
+    `target_t_hac` is hit on the production statistic: by default the Gate D effective HAC t
+    with the `max(Bartlett, EWC(12))` long-run variance floor. An optional slow sine wave
+    (`wave_cycles` full cycles over the sample) injects low-frequency drift that Bartlett's
+    20-lag window and lag-1 autocorrelation barely see but EWC captures.
+    """
     rng = random.Random(seed)
     innov = math.sqrt(max(1e-12, 1.0 - phi * phi))
     raw = [rng.gauss(0.0, 1.0) for _ in range(lag)]
     for i in range(lag, n):
         raw.append(phi * raw[i - lag] + innov * rng.gauss(0.0, 1.0))
+    if wave_amplitude:
+        raw = [
+            v + wave_amplitude * math.sin(2.0 * math.pi * wave_cycles * t / n)
+            for t, v in enumerate(raw)
+        ]
     m = sum(raw) / n
     centered = [v - m for v in raw]
     sd = math.sqrt(sum(c * c for c in centered) / (n - 1))
@@ -223,7 +237,9 @@ def _series_with_target_t_hac(
     for _ in range(45):
         mid = 0.5 * (lo + hi)
         cand = [b + mid for b in base]
-        ev = calibration.evaluate_return_series(cand, periods_per_year=periods_per_year, trials=1)
+        ev = calibration.evaluate_return_series(
+            cand, periods_per_year=periods_per_year, trials=1, ewc_nu=ewc_nu
+        )
         if ev.t_stat_hac < target_t_hac:
             lo = mid
         else:
@@ -238,6 +254,28 @@ def _generate_lag2_ar_null(n: int, *, phi: float, rng: random.Random) -> list[fl
     out = [rng.gauss(0.0, period_vol), rng.gauss(0.0, period_vol)]
     for i in range(2, n):
         out.append(phi * out[i - 2] + rng.gauss(0.0, innov))
+    return out
+
+
+def _generate_slow_drift_null(
+    n: int, *, weight: float, rng: random.Random, phi: float = 0.99, burn: int = 500
+) -> list[float]:
+    """Zero-mean slow regime drift: sqrt(1-w)*e_t + sqrt(w)*z_t with z_t = 0.99*z_{t-1} + eta.
+
+    Mirrors the Gate D calibration grid (`slow_drift_0050` = weight 0.005): long-run variance
+    ratio ~ (1-w) + w*(1+phi)/(1-phi) ~ 1.99, most of it beyond Bartlett's 20-lag window.
+    """
+    period_vol = 0.01
+    eta_sd = math.sqrt(1.0 - phi * phi)
+    z = rng.gauss(0.0, 1.0)
+    for _ in range(burn):
+        z = phi * z + rng.gauss(0.0, eta_sd)
+    a = math.sqrt(1.0 - weight)
+    b = math.sqrt(weight)
+    out: list[float] = []
+    for _ in range(n):
+        z = phi * z + rng.gauss(0.0, eta_sd)
+        out.append((a * rng.gauss(0.0, 1.0) + b * z) * period_vol)
     return out
 
 
@@ -280,6 +318,19 @@ def _fwer_worker_chunk(args: tuple[int, int, int, str, str]) -> tuple[int, int, 
                     for c, u in zip(
                         common,
                         _generate_lag2_ar_null(periods, phi=0.50, rng=rng),
+                        strict=True,
+                    )
+                ]
+                for _ in range(m_trials)
+            ]
+        elif noise_kind == "slow_drift_050":
+            common = _generate_slow_drift_null(periods, weight=0.005, rng=rng)
+            family = [
+                [
+                    sqrt_rho * c + sqrt_1mr * u
+                    for c, u in zip(
+                        common,
+                        _generate_slow_drift_null(periods, weight=0.005, rng=rng),
                         strict=True,
                     )
                 ]
@@ -342,7 +393,7 @@ def _run_parallel_fwer(
             hypothesis_id="H-9001",
             status="registered",
             mechanism_exception="g4_fwer_regression_mech",
-            card_t_stat=2.5,
+            card_t_stat=2.85,
             ledger_trials=[
                 {
                     "type": "trial",
@@ -379,12 +430,14 @@ def _run_parallel_fwer(
 
 def test_load_protocol_spec_reads_frozen_file_and_fails_closed(tmp_path: Path) -> None:
     spec = verdict.load_protocol_spec()
-    assert spec.statistic_basis == "bartlett_hac"
+    assert spec.statistic_basis == "bartlett_ewc_floor_hac"
     assert spec.t_stat == pytest.approx(3.0)
-    assert spec.t_stat_with_mechanism == pytest.approx(2.5)
+    assert spec.t_stat_with_mechanism == pytest.approx(2.85)
     assert spec.mechanism_exception_max_lag1_autocorr == pytest.approx(0.30)
     assert spec.mechanism_exception_max_long_run_ratio == pytest.approx(2.0)
     assert spec.mechanism_exception_lrr_bartlett_lags == 20
+    assert spec.ewc_long_run_variance_nu == 12
+    assert spec.mechanism_exception_max_ewc_lrr == pytest.approx(2.0)
     assert spec.deflated_sharpe == pytest.approx(0.95)
     assert spec.drop_best_periods == 2
     assert spec.min_positive_quarters == 3
@@ -403,17 +456,22 @@ def test_load_protocol_spec_reads_frozen_file_and_fails_closed(tmp_path: Path) -
 
     raw_text = _REAL_PROTOCOL.read_text(encoding="utf-8")
 
-    # Non-HAC statistic_basis MUST be refused.
-    bad_basis = tmp_path / "bad_basis.toml"
-    bad_basis.write_text(raw_text.replace('"bartlett_hac"', '"raw"'), encoding="utf-8")
-    with pytest.raises(ValueError, match="bartlett_hac"):
-        verdict.load_protocol_spec(bad_basis)
+    # Non-HAC statistic_basis MUST be refused; so must the pre-Gate-D Bartlett-only basis.
+    for replacement in ('"raw"', '"bartlett_hac"'):
+        bad_basis = tmp_path / "bad_basis.toml"
+        bad_basis.write_text(
+            raw_text.replace('"bartlett_ewc_floor_hac"', replacement), encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="bartlett_ewc_floor_hac"):
+            verdict.load_protocol_spec(bad_basis)
 
     # Missing required keys MUST fail closed (no silent hardcoded fallback).
     for needle, key_name in [
         ("mechanism_exception_max_lag1_autocorr = 0.30", "mechanism_exception_max_lag1_autocorr"),
         ("mechanism_exception_max_long_run_ratio = 2.0", "mechanism_exception_max_long_run_ratio"),
         ("mechanism_exception_lrr_bartlett_lags = 20", "mechanism_exception_lrr_bartlett_lags"),
+        ("ewc_long_run_variance_nu = 12", "ewc_long_run_variance_nu"),
+        ("mechanism_exception_max_ewc_lrr = 2.0", "mechanism_exception_max_ewc_lrr"),
         ("min_evaluation_periods = 52", "min_evaluation_periods"),
         (
             'allowed_return_bases = ["excess_over_risk_free", "self_financing_long_short"]',
@@ -424,6 +482,30 @@ def test_load_protocol_spec_reads_frozen_file_and_fails_closed(tmp_path: Path) -
         missing_file.write_text(raw_text.replace(needle, ""), encoding="utf-8")
         with pytest.raises(ValueError, match=key_name):
             verdict.load_protocol_spec(missing_file)
+
+    # Out-of-range Gate D parameters MUST fail closed.
+    for needle, bad, key_name in [
+        (
+            "ewc_long_run_variance_nu = 12",
+            "ewc_long_run_variance_nu = 3",
+            "ewc_long_run_variance_nu",
+        ),
+        (
+            "ewc_long_run_variance_nu = 12",
+            "ewc_long_run_variance_nu = 12.0",
+            "ewc_long_run_variance_nu",
+        ),
+        (
+            "mechanism_exception_max_ewc_lrr = 2.0",
+            "mechanism_exception_max_ewc_lrr = 1.0",
+            "mechanism_exception_max_ewc_lrr",
+        ),
+        ("t_stat_with_mechanism = 2.85", "t_stat_with_mechanism = 3.10", "t_stat_with_mechanism"),
+    ]:
+        bad_file = tmp_path / f"bad_{key_name}.toml"
+        bad_file.write_text(raw_text.replace(needle, bad), encoding="utf-8")
+        with pytest.raises(ValueError, match=key_name):
+            verdict.load_protocol_spec(bad_file)
 
     # Editing a file in-place (even within the same millisecond) immediately updates spec & hash.
     live_file = tmp_path / "live_protocol.toml"
@@ -560,39 +642,55 @@ def test_b3_zero_spec_injection_follows_file_and_blocks_prod_overrides(
 def test_b1_condition_c_lag1_and_high_order_lrr20_block_mechanism_exception(
     tmp_path: Path,
 ) -> None:
-    """B1 + Condition C: lag-1 > 0.30 OR Bartlett LRR(20) > 2.0 blocks `t >= 2.5`."""
+    """B1 + Condition C + Gate D: lag-1 > 0.30 OR LRR(20) > 2.0 blocks `t >= 2.85`."""
     dates = _business_dates(date(2016, 1, 4), date(2023, 12, 29), target_count=1000)
     repo = _write_temp_repo(
         tmp_path / "repo_mech",
         inherited_by_domain={"tradfi": 0},
         mechanism_exception="structural_carry_mechanism",
-        card_t_stat=2.5,
+        card_t_stat=2.85,
     )
 
-    # 1) Mild AR(1) phi=0.15 (lag-1 <= 0.30 and LRR(20) <= 2.0) with t_hac ≈ 2.75 -> PASSES 2.5.
+    def _adj(series: list[float], **extra: object) -> verdict.ProtocolVerdict:
+        return verdict.adjudicate_protocol(
+            series,
+            return_dates=dates,
+            hypothesis_id="H-9001",
+            segment="confirmation",
+            periods_per_year=252.0,
+            return_basis="self_financing_long_short",
+            peer_return_series=(),
+            missing_series_trials=0,
+            stressed_cost_returns=series,
+            stressed_cost_multiplier=2.0,
+            param_perturbation_sign_preserved=True,
+            repo_root=repo,
+            **extra,
+        )
+
+    # 1) Mild AR(1) phi=0.15 (lag-1 <= 0.30, LRR(20) <= 2.0, LRR_EWC(12) <= 2.0):
+    #    effective t_hac ≈ 2.92 PASSES the 2.85 mechanism tier; ≈ 2.75 FAILS it.
     mild_ar = _series_with_target_t_hac(
-        n=1000, periods_per_year=252.0, phi=0.15, target_t_hac=2.75, seed=202
+        n=1000, periods_per_year=252.0, phi=0.15, target_t_hac=2.92, seed=202
     )
     assert verdict.sample_lag1_autocorr(mild_ar) <= 0.30
     assert engine.long_run_ratio(mild_ar, 20) <= 2.0
-    res_mild = verdict.adjudicate_protocol(
-        mild_ar,
-        return_dates=dates,
-        hypothesis_id="H-9001",
-        segment="confirmation",
-        periods_per_year=252.0,
-        return_basis="self_financing_long_short",
-        peer_return_series=(),
-        missing_series_trials=0,
-        stressed_cost_returns=mild_ar,
-        stressed_cost_multiplier=2.0,
-        param_perturbation_sign_preserved=True,
-        repo_root=repo,
-    )
+    assert engine.ewc_long_run_ratio(mild_ar, 12) <= 2.0
+    res_mild = _adj(mild_ar)
     assert res_mild.passed
     assert res_mild.mechanism_exception_applied
-    assert res_mild.effective_t_threshold == pytest.approx(2.5)
+    assert res_mild.effective_t_threshold == pytest.approx(2.85)
     assert res_mild.long_run_ratio_check_lags == 20
+    assert res_mild.ewc_long_run_variance_nu == 12
+    assert res_mild.evaluation.t_stat_hac == pytest.approx(2.92, abs=1e-6)
+
+    mild_ar_low = _series_with_target_t_hac(
+        n=1000, periods_per_year=252.0, phi=0.15, target_t_hac=2.75, seed=202
+    )
+    res_mild_low = _adj(mild_ar_low)
+    assert res_mild_low.mechanism_exception_applied
+    assert not res_mild_low.passed
+    assert "t_stat_hac" in res_mild_low.failed_gates
 
     # 2) Strong lag-1 AR(1) phi=0.45 with t_hac ≈ 2.75 -> DENIED by lag-1 (> 0.30).
     strong_ar1 = _series_with_target_t_hac(
@@ -696,6 +794,105 @@ def test_b1_condition_c_lag1_and_high_order_lrr20_block_mechanism_exception(
         )
         assert not res_tight_lrr.mechanism_exception_applied
         assert res_tight_lrr.effective_t_threshold == pytest.approx(3.0)
+
+
+def test_gate_d_slow_drift_invisible_to_bartlett_is_denied_and_deflated_by_ewc(
+    tmp_path: Path,
+) -> None:
+    """Gate D (Decision 0041): slow low-frequency drift with lag-1 <= 0.30 and LRR(20) <= 2.0
+    but LRR_EWC(12) > 2.0 MUST be denied the 2.85 tier AND deflated via the EWC floor."""
+    dates = _business_dates(date(2016, 1, 4), date(2023, 12, 29), target_count=1000)
+    repo = _write_temp_repo(
+        tmp_path / "repo_drift",
+        inherited_by_domain={"tradfi": 0},
+        mechanism_exception="structural_carry_mechanism",
+        card_t_stat=2.85,
+    )
+    drift = _series_with_target_t_hac(
+        n=1000,
+        periods_per_year=252.0,
+        phi=0.0,
+        target_t_hac=2.95,
+        seed=4242,
+        wave_amplitude=0.30,
+    )
+    lag1 = verdict.sample_lag1_autocorr(drift)
+    lrr20 = engine.long_run_ratio(drift, 20)
+    ewc12 = engine.ewc_long_run_ratio(drift, 12)
+    assert lag1 <= 0.30
+    assert lrr20 <= 2.0
+    assert ewc12 > 2.0
+
+    res = verdict.adjudicate_protocol(
+        drift,
+        return_dates=dates,
+        hypothesis_id="H-9001",
+        segment="confirmation",
+        periods_per_year=252.0,
+        return_basis="self_financing_long_short",
+        peer_return_series=(),
+        missing_series_trials=0,
+        stressed_cost_returns=drift,
+        stressed_cost_multiplier=2.0,
+        param_perturbation_sign_preserved=True,
+        repo_root=repo,
+    )
+    # Denied: only the EWC criterion fires.
+    assert not res.mechanism_exception_applied
+    assert res.mechanism_exception_denied_reason is not None
+    assert "LRR_EWC(12)" in res.mechanism_exception_denied_reason
+    assert "滞后 1 阶" not in res.mechanism_exception_denied_reason
+    assert "LRR(20)" not in res.mechanism_exception_denied_reason
+    assert res.effective_t_threshold == pytest.approx(3.0)
+    assert not res.passed
+    assert "t_stat_hac" in res.failed_gates
+    assert res.ewc_long_run_ratio == pytest.approx(ewc12)
+
+    # Deflated: the effective variance ratio is the EWC floor, not the Bartlett estimate.
+    ev = res.evaluation
+    assert ev.ewc_long_run_ratio == pytest.approx(ewc12)
+    assert ev.autocorrelation_factor == pytest.approx(max(ev.bartlett_long_run_ratio, ewc12))
+    assert ev.autocorrelation_factor > ev.bartlett_long_run_ratio
+    bartlett_only = calibration.evaluate_return_series(drift, periods_per_year=252.0, trials=1)
+    assert bartlett_only.ewc_long_run_ratio is None
+    assert bartlett_only.t_stat_hac > 3.0 > ev.t_stat_hac
+    # Pre-Gate-D Bartlett-only statistic would have passed even the default 3.0 tier.
+    assert bartlett_only.t_stat_hac == pytest.approx(
+        ev.t_stat_hac * math.sqrt(ev.autocorrelation_factor / ev.bartlett_long_run_ratio)
+    )
+
+    d = res.to_dict()
+    assert d["ewc_long_run_variance_nu"] == 12
+    assert d["ewc_long_run_ratio"] == pytest.approx(ewc12, abs=1e-6)
+    assert d["bartlett_long_run_ratio"] == pytest.approx(ev.bartlett_long_run_ratio, abs=1e-6)
+
+    # Loosening the EWC denial bound in protocol.toml (all else equal) flips denial off.
+    raw_text = _REAL_PROTOCOL.read_text(encoding="utf-8")
+    loose_ewc = tmp_path / "loose_ewc.toml"
+    loose_ewc.write_text(
+        raw_text.replace(
+            "mechanism_exception_max_ewc_lrr = 2.0",
+            f"mechanism_exception_max_ewc_lrr = {ewc12 + 1}",
+        ),
+        encoding="utf-8",
+    )
+    res_loose = verdict.adjudicate_protocol(
+        drift,
+        return_dates=dates,
+        hypothesis_id="H-9001",
+        segment="confirmation",
+        periods_per_year=252.0,
+        return_basis="self_financing_long_short",
+        peer_return_series=(),
+        missing_series_trials=0,
+        stressed_cost_returns=drift,
+        stressed_cost_multiplier=2.0,
+        param_perturbation_sign_preserved=True,
+        protocol_path=loose_ewc,
+        repo_root=repo,
+    )
+    assert res_loose.mechanism_exception_applied
+    assert res_loose.effective_t_threshold == pytest.approx(2.85)
 
 
 def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_peers(
@@ -1235,8 +1432,10 @@ def test_production_verdict_worst_case_fwer_regression_2000_reps() -> None:
         total_reps=2000, base_seed=20261202, noise_kind="ar1_pos"
     )
     assert n_total == 2000
-    # Over 90% of ar1_pos(0.25) reps genuinely exercise the t >= 2.5 mechanism tier.
-    assert mech_applied / n_total > 0.90
+    # Most ar1_pos(0.25) reps genuinely exercise the t >= 2.85 mechanism tier. True LRR is
+    # (1+0.25)/(1-0.25) = 1.67, so the noisy EWC(12) estimate exceeds 2.0 in roughly a quarter
+    # of reps (Gate D, Decision 0041) and those are correctly denied.
+    assert mech_applied / n_total > 0.60
 
     wilson_hi = _wilson_upper(hits, n_total)
     assert wilson_hi < spec.nominal_fwer_cap, (
@@ -1259,6 +1458,27 @@ def test_production_verdict_high_order_autocorr_fwer_regression_2000_reps() -> N
     wilson_hi = _wilson_upper(hits, n_total)
     assert wilson_hi < spec.nominal_fwer_cap, (
         f"生产裁决函数在隔日自相关对抗格（lag-2 AR 0.50）纯噪声 FWER 超标："
+        f"{hits}/{n_total} = {hits / n_total:.2%}，95% Wilson 上界 {wilson_hi:.2%} "
+        f">= 名义上限 {spec.nominal_fwer_cap:.2%}"
+    )
+
+
+def test_production_verdict_slow_drift_fwer_regression_2000_reps() -> None:
+    """Gate D (Decision 0041): 2,000-rep U2 `slow_drift 0.50%` mechanism-tier regression.
+
+    Pure-noise families with 0.5% variance share in a phi = 0.99 regime drift (true long-run
+    variance ratio ~ 1.99, mostly beyond Bartlett's 20-lag window). Pre-Gate-D production
+    measured ~11.6% here; the EWC(12) floor + 2.85 tier must keep the 95% Wilson upper < 5%.
+    """
+    spec = verdict.load_protocol_spec()
+    hits, _, _, n_total = _run_parallel_fwer(
+        total_reps=2000, base_seed=20261204, noise_kind="slow_drift_050"
+    )
+    assert n_total == 2000
+
+    wilson_hi = _wilson_upper(hits, n_total)
+    assert wilson_hi < spec.nominal_fwer_cap, (
+        f"生产裁决函数在慢变体制漂移格（slow_drift 0.50%）纯噪声 FWER 超标："
         f"{hits}/{n_total} = {hits / n_total:.2%}，95% Wilson 上界 {wilson_hi:.2%} "
         f">= 名义上限 {spec.nominal_fwer_cap:.2%}"
     )

@@ -69,12 +69,16 @@ def test_thresholds_cannot_be_loosened(sandbox):
 
 
 def test_mechanism_exception_needs_a_reason(sandbox):
-    loosened = REGISTERED.replace("t_stat = 3.0", "t_stat = 2.5")
+    loosened = REGISTERED.replace("t_stat = 3.0", "t_stat = 2.85")
     setup(sandbox, loosened)
     assert "hypothesis-schema" in sandbox.rules()
     reason = 'test_plan = "冻结的检验方案"\nmechanism_exception = "做市商对冲有明确的公开机制"'
     setup(sandbox, loosened.replace('test_plan = "冻结的检验方案"', reason))
     assert sandbox.rules() == set()
+    # Gate D (Decision 0041): the pre-Gate-D 2.5 floor now fails even with a mechanism reason.
+    too_loose = REGISTERED.replace("t_stat = 3.0", "t_stat = 2.5")
+    setup(sandbox, too_loose.replace('test_plan = "冻结的检验方案"', reason))
+    assert "hypothesis-schema" in sandbox.rules()
 
 
 def test_registered_card_is_frozen_except_status(sandbox):
