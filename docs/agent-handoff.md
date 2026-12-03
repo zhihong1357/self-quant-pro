@@ -19,6 +19,22 @@
 - 与 **PR #43（门禁 B′）**、**PR #44（门禁 D）** 一同打入 **第 15 轮统一独立审查包**交模型 B 复核；待模型 B 签字放行后再按合并提交顺序逐一合入（如 PR #43 先合入占用 0041，则 PR #44 / PR #45 按合并提交顺延改号为 0042 / 0043）。
 - 门禁 B′、D、E 全部合并前，继续严守零下载 U2 ETF 日线价格与不出真实受保护分段裁决两条红线。
 
+## 2026-12-03（PR #43，决策 0042，G4 门禁 B′）· Antigravity · 关闭 U2 下载日线前硬门禁 B′-1 至 B′-5（零下载 ETF 价格前提下补齐 64 族官方历史指数全名与 4 项代码加固）
+
+**进展**
+- **PR #41（决策 0039）与 PR #42（决策 0040）均已合入 `main`（`664346f`）**，决策 0038 条件 A、B、C 全部正式关闭；GitHub Actions `gate / rules`（`pull_request_target`）策略已永久修复并通过。
+- 在**仍未下载任何 U2 ETF 日线价格数据**的前提下，逐项闭合模型 B 第 14 轮 §3.2 确立的全部五项门禁 B′：
+  1. **B′-1（`config/u2_slots.toml` v2，新 SHA-256：`5eb612f4c4adb5c7c868f56122b164442f54631c7dfd6a3ab6a64091d6f80e78`）**：按 [决策 0042](decisions/0042-u2-slot-historical-names-and-b-prime.md) 解锁更新，为既有 64 族补齐 1993 年以来经 SEC 文件与指数商公告证实的官方历史名称（Lehman / Barclays Capital / Barclays / Bloomberg Barclays / Merrill Lynch / BofA Merrill Lynch / ICE BofAML / Salomon / Citigroup / GS $ InvesTop / iBoxx $ / London P.M. Fix / DJ-AIG / GSCI / Deutsche Bank Liquid Commodity Index / CRB / Dow Jones Wilshire / S&P-BARRA / S&P-Citigroup / NAREIT / VNQ 2018 过渡指数等），**零新增族（仍精确 64 族）、零挪槽位（仍精确 12 槽）**；
+  2. **B′-2（`src/sqp/data/u2_slots.py`）**：`normalize_benchmark_index_name()` 在 NFKC **之前**剔除 `®`、`™`、`℠`（防止 `™`/`℠` 展开成字面 `tm`/`sm`）；
+  3. **B′-3**：生产默认 `allow_direct_family_id=False`，缺省 `benchmark_index_name` 一律报错失败即停，彻底封死仅填 `benchmark_family` 绕过 S5 精确名称表的路径；
+  4. **B′-4**：`config/u2_slots.toml` 新增并强校验 `inception_date_basis = "first_us_exchange_trading_day"`（如 SPY `1993-01-29`）；`select_slot_leaders()` 的起点早于上市日校验收窄至 `ever_slot_syms`，1990 年封闭式基金等不合格品种不再误中断选品；
+  5. **B′-5**：新增 `_validate_interval_continuity()`，强制每只产品在有效交易日历内连续覆盖无缺口（支持跨周末/法定假日相邻交易日首尾相接），任何 1 天缺口、起点缺口或提前终止均直接报错失败即停。
+- `tests/test_u2_slots.py` 新增 B′-1 至 B′-5 全覆盖回归测试（含模型 B 第 14 轮全部 18+ 历史名称、商标符号、绕过攻击、1990 封闭式基金与 SPY 1 天缺口攻击）。
+
+**下一步**
+- 与同轮 **PR #44（门禁 D：所有者已拍板的选项 A `EWC ν = 12` + `t_mech = 2.85`）** 及 **PR #45（门禁 E：E1–E5 + E5 进程外重放裁决）** 合并打包交模型 B 第 15 轮独立复核。
+- 本 PR 合并前继续严格遵守红线：**不下载任何 U2 ETF 日线价格数据**。
+
 ## 2026-12-03（PR #44，决策 0041，G4 门禁 D）· Antigravity · 落地所有者选定方案 A：`EWC ν=12` 低频长期方差下限 + `t_stat_with_mechanism = 2.85` + 慢变 0.50% 2,000 轮 CI 回归
 
 **进展**

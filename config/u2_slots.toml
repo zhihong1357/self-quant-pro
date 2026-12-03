@@ -5,12 +5,12 @@
 # 严禁手挑或写死幸存者代码清单。
 
 universe = "U2"
-version = 1
+version = 2
 frozen_before_etf_download = true
-decision = "docs/decisions/0040-u2-12-slot-membership-freeze.md"
+decision = "docs/decisions/0042-u2-slot-historical-names-and-b-prime.md"
 
 [eligibility]
-# 决策 0034 第 3.1 节 & 模型 B 第 12 轮 B2(a)/(b)：可机械判定的合格产品边界
+# 决策 0034 第 3.1 节、模型 B 第 12 轮 B2(a)/(b) & 第 14 轮门禁 B′：可机械判定的合格产品边界
 # 含 NYSE_AMERICAN（原 AMEX / NYSE Alternext / NYSE MKT，覆盖 1993–2009 年 SPY 等早期 ETF 上市地）
 allowed_exchanges = ["NYSE_ARCA", "NASDAQ", "CBOE_BZX", "NYSE", "NYSE_AMERICAN"]
 allowed_structures = ["etf", "physical_bullion_trust", "commodity_futures_pool"]
@@ -23,6 +23,8 @@ allow_single_stock = false
 allow_crypto = false                    # 加密 ETF 归属 U1，防止风险重复暴露
 # 美债久期唯一测量口径（静态、看数据前可机械确定）：目标指数到期区间中点；20+ 年/长久期统一取 25.0
 maturity_basis = "target_index_range_midpoint_or_25_for_20plus"
+# 上市日唯一口径（B′-4）：在美国交易所的首个交易日（如 SPY 为 1993-01-29，而非信托成立日 1993-01-22）
+inception_date_basis = "first_us_exchange_trading_day"
 
 [eligibility.exchange_aliases]
 AMEX = "NYSE_AMERICAN"
@@ -255,47 +257,99 @@ benchmark_families = [
 ]
 # 显式排除：纯抵押型 REITs（mREITs）与非美房地产 ETF
 
-# --- 基准指数族确切全名映射表（模型 B 第 12 轮 S5：只允许规范化后精确匹配，严禁子串/模糊匹配）---
+# --- 基准指数族确切全名映射表（S5 + 门禁 B′-1：只允许规范化后精确匹配，严禁子串/模糊匹配）---
+# 仅收录经 SEC 文件或指数商公开公告证实的 1993 年以来官方改名记录（决策 0042 逐条附证据），
+# 不新增基准族，不调整 12 槽位归属。商标符号（®/™/℠）由代码规范化统一剔除（B′-2）。
 [benchmark_index_names]
 # 1. us_large_cap_equity
-sp_500 = ["S&P 500 Index", "S&P 500", "Standard & Poor's 500 Index"]
+sp_500 = [
+  "S&P 500 Index",
+  "S&P 500",
+  "Standard & Poor's 500 Index",
+  "Standard & Poor's 500",
+  "Standard & Poor's 500 Composite Stock Price Index",
+  "S&P 500 Composite Stock Price Index",
+]
 russell_1000 = ["Russell 1000 Index", "Russell 1000"]
-crsp_us_large_cap = ["CRSP US Large Cap Index"]
-crsp_us_total_market = ["CRSP US Total Market Index"]
+crsp_us_large_cap = ["CRSP US Large Cap Index", "CRSP U.S. Large Cap Index"]
+crsp_us_total_market = ["CRSP US Total Market Index", "CRSP U.S. Total Market Index"]
 dow_jones_us_large_cap = [
   "Dow Jones U.S. Large-Cap Total Stock Market Index",
   "Dow Jones US Large-Cap Total Stock Market Index",
+  "Dow Jones Wilshire U.S. Large-Cap Index",
+  "Dow Jones Wilshire US Large-Cap Index",
+  "Dow Jones Wilshire Large-Cap Index",
 ]
-msci_usa = ["MSCI USA Index"]
+msci_usa = ["MSCI USA Index", "Morgan Stanley Capital International USA Index"]
 msci_usa_large_cap = ["MSCI USA Large Cap Index"]
 russell_3000 = ["Russell 3000 Index", "Russell 3000"]
-sp_1500 = ["S&P Composite 1500 Index", "S&P 1500 Index"]
+sp_1500 = [
+  "S&P Composite 1500 Index",
+  "S&P 1500 Index",
+  "Standard & Poor's Composite 1500 Index",
+  "Standard & Poor's 1500 Index",
+  "S&P SuperComposite 1500 Index",
+  "Standard & Poor's SuperComposite 1500 Index",
+]
 
 # 2. us_small_value_equity
 russell_2000 = ["Russell 2000 Index", "Russell 2000"]
 russell_2000_value = ["Russell 2000 Value Index"]
-sp_600 = ["S&P SmallCap 600 Index", "S&P 600 Index"]
-sp_600_value = ["S&P SmallCap 600 Value Index", "S&P 600 Value Index"]
-crsp_us_small_cap = ["CRSP US Small Cap Index"]
-crsp_us_small_cap_value = ["CRSP US Small Cap Value Index"]
+sp_600 = [
+  "S&P SmallCap 600 Index",
+  "S&P 600 Index",
+  "Standard & Poor's SmallCap 600 Index",
+  "Standard & Poor's 600 Index",
+]
+sp_600_value = [
+  "S&P SmallCap 600 Value Index",
+  "S&P 600 Value Index",
+  "Standard & Poor's SmallCap 600 Value Index",
+  "S&P SmallCap 600/BARRA Value Index",
+  "S&P/Citigroup SmallCap 600 Value Index",
+]
+crsp_us_small_cap = ["CRSP US Small Cap Index", "CRSP U.S. Small Cap Index"]
+crsp_us_small_cap_value = ["CRSP US Small Cap Value Index", "CRSP U.S. Small Cap Value Index"]
 dow_jones_us_small_cap = [
   "Dow Jones U.S. Small-Cap Total Stock Market Index",
   "Dow Jones US Small-Cap Total Stock Market Index",
+  "Dow Jones Wilshire U.S. Small-Cap Index",
+  "Dow Jones Wilshire US Small-Cap Index",
+  "Dow Jones Wilshire Small-Cap Index",
 ]
 msci_usa_small_cap = ["MSCI USA Small Cap Index"]
 msci_usa_small_cap_value = ["MSCI USA Small Cap Value Index"]
 
 # 3. developed_ex_us_equity
-msci_eafe = ["MSCI EAFE Index", "MSCI EAFE"]
-ftse_developed_ex_us = ["FTSE Developed ex US Index", "FTSE Developed ex-US Index"]
+msci_eafe = [
+  "MSCI EAFE Index",
+  "MSCI EAFE",
+  "Morgan Stanley Capital International EAFE Index",
+]
+ftse_developed_ex_us = [
+  "FTSE Developed ex US Index",
+  "FTSE Developed ex-US Index",
+  "FTSE Developed ex U.S. Index",
+  "FTSE Developed ex-U.S. Index",
+]
 ftse_developed_all_cap_ex_us = [
   "FTSE Developed All Cap ex US Index",
   "FTSE Developed All Cap ex-US Index",
+  "FTSE Developed All Cap ex U.S. Index",
+  "FTSE Developed All Cap ex-U.S. Index",
 ]
-msci_world_ex_usa = ["MSCI World ex USA Index", "MSCI World ex-USA Index"]
+msci_world_ex_usa = [
+  "MSCI World ex USA Index",
+  "MSCI World ex-USA Index",
+  "Morgan Stanley Capital International World ex USA Index",
+]
 sp_developed_ex_us_bmi = [
   "S&P Developed Ex-U.S. BMI Index",
   "S&P Developed Ex-US BMI Index",
+  "S&P Developed Ex-U.S. BMI",
+  "S&P/Citigroup World ex-U.S. BMI",
+  "S&P/Citigroup World ex-U.S. BMI Index",
+  "S&P/Citigroup BMI World ex-U.S. Index",
 ]
 dow_jones_developed_ex_us = [
   "Dow Jones Developed Markets ex-U.S. Index",
@@ -303,32 +357,79 @@ dow_jones_developed_ex_us = [
 ]
 
 # 4. emerging_market_equity
-msci_emerging_markets = ["MSCI Emerging Markets Index", "MSCI EM Index"]
+msci_emerging_markets = [
+  "MSCI Emerging Markets Index",
+  "MSCI EM Index",
+  "Morgan Stanley Capital International Emerging Markets Index",
+]
 msci_emerging_markets_imi = [
   "MSCI Emerging Markets Investable Market Index",
   "MSCI Emerging Markets IMI Index",
+  "MSCI Emerging Markets IMI",
 ]
-ftse_emerging = ["FTSE Emerging Index"]
+ftse_emerging = ["FTSE Emerging Index", "FTSE Emerging Markets Index"]
 ftse_emerging_all_cap = [
   "FTSE Emerging Markets All Cap China A Inclusion Index",
   "FTSE Emerging All Cap Index",
+  "FTSE Emerging Markets All Cap Index",
 ]
-sp_emerging_bmi = ["S&P Emerging BMI Index"]
+sp_emerging_bmi = [
+  "S&P Emerging BMI Index",
+  "S&P Emerging BMI",
+  "S&P/Citigroup Emerging Markets BMI",
+  "S&P/Citigroup Emerging Markets BMI Index",
+  "S&P/Citigroup BMI Emerging Markets Index",
+]
 
 # 5. us_short_treasury_cash (1-3y)
 ice_us_treasury_1_3y = [
   "ICE U.S. Treasury 1-3 Year Index",
   "ICE US Treasury 1-3 Year Index",
   "ICE U.S. Treasury 1-3 Year Bond Index",
+  "ICE US Treasury 1-3 Year Bond Index",
+  "ICE BofA 1-3 Year US Treasury Index",
+  "ICE BofA 1-3 Year U.S. Treasury Index",
+  "ICE BofAML 1-3 Year US Treasury Index",
+  "ICE BofAML 1-3 Year U.S. Treasury Index",
+  "BofA Merrill Lynch 1-3 Year US Treasury Index",
+  "BofA Merrill Lynch 1-3 Year U.S. Treasury Index",
+  "The BofA Merrill Lynch 1-3 Year US Treasury Index",
+  "The BofA Merrill Lynch 1-3 Year U.S. Treasury Index",
+  "Bank of America Merrill Lynch 1-3 Year US Treasury Index",
+  "Bank of America Merrill Lynch 1-3 Year U.S. Treasury Index",
+  "Merrill Lynch 1-3 Year US Treasury Index",
+  "Merrill Lynch 1-3 Year U.S. Treasury Index",
 ]
 bloomberg_us_treasury_1_3y = [
   "Bloomberg U.S. Treasury 1-3 Year Index",
   "Bloomberg US Treasury 1-3 Year Index",
+  "Bloomberg U.S. 1-3 Year Treasury Bond Index",
+  "Bloomberg US 1-3 Year Treasury Bond Index",
   "Bloomberg Barclays U.S. Treasury 1-3 Year Index",
+  "Bloomberg Barclays US Treasury 1-3 Year Index",
+  "Bloomberg Barclays U.S. 1-3 Year Treasury Bond Index",
+  "Bloomberg Barclays US 1-3 Year Treasury Bond Index",
+  "Barclays U.S. 1-3 Year Treasury Bond Index",
+  "Barclays US 1-3 Year Treasury Bond Index",
+  "Barclays U.S. Treasury 1-3 Year Index",
+  "Barclays US Treasury 1-3 Year Index",
+  "Barclays Capital U.S. 1-3 Year Treasury Bond Index",
+  "Barclays Capital US 1-3 Year Treasury Bond Index",
+  "Barclays Capital 1-3 Year U.S. Treasury Index",
+  "Barclays Capital U.S. Treasury 1-3 Year Index",
+  "Lehman Brothers 1-3 Year U.S. Treasury Index",
+  "Lehman Brothers 1-3 Year Treasury Index",
+  "Lehman Brothers U.S. 1-3 Year Treasury Bond Index",
 ]
 ftse_us_treasury_1_3y = [
   "FTSE US Treasury 1-3 Years Select Index",
   "FTSE US Treasury 1-3 Year Index",
+  "FTSE U.S. Treasury 1-3 Year Index",
+  "Citigroup US Treasury 1-3 Years Select Index",
+  "Citigroup US Treasury 1-3 Year Index",
+  "Citigroup U.S. Treasury 1-3 Year Index",
+  "Salomon Smith Barney U.S. Treasury 1-3 Year Index",
+  "Salomon Brothers U.S. Treasury 1-3 Year Index",
 ]
 
 # 6. us_intermediate_treasury (3-10y)
@@ -336,30 +437,108 @@ ice_us_treasury_3_7y = [
   "ICE U.S. Treasury 3-7 Year Index",
   "ICE US Treasury 3-7 Year Index",
   "ICE U.S. Treasury 3-7 Year Bond Index",
+  "ICE US Treasury 3-7 Year Bond Index",
+  "ICE BofA 3-7 Year US Treasury Index",
+  "ICE BofA 3-7 Year U.S. Treasury Index",
+  "ICE BofAML 3-7 Year US Treasury Index",
+  "ICE BofAML 3-7 Year U.S. Treasury Index",
+  "BofA Merrill Lynch 3-7 Year US Treasury Index",
+  "BofA Merrill Lynch 3-7 Year U.S. Treasury Index",
+  "The BofA Merrill Lynch 3-7 Year US Treasury Index",
+  "The BofA Merrill Lynch 3-7 Year U.S. Treasury Index",
+  "Bank of America Merrill Lynch 3-7 Year US Treasury Index",
+  "Bank of America Merrill Lynch 3-7 Year U.S. Treasury Index",
+  "Merrill Lynch 3-7 Year US Treasury Index",
+  "Merrill Lynch 3-7 Year U.S. Treasury Index",
 ]
 ice_us_treasury_7_10y = [
   "ICE U.S. Treasury 7-10 Year Index",
   "ICE US Treasury 7-10 Year Index",
   "ICE U.S. Treasury 7-10 Year Bond Index",
+  "ICE US Treasury 7-10 Year Bond Index",
+  "ICE BofA 7-10 Year US Treasury Index",
+  "ICE BofA 7-10 Year U.S. Treasury Index",
+  "ICE BofAML 7-10 Year US Treasury Index",
+  "ICE BofAML 7-10 Year U.S. Treasury Index",
+  "BofA Merrill Lynch 7-10 Year US Treasury Index",
+  "BofA Merrill Lynch 7-10 Year U.S. Treasury Index",
+  "The BofA Merrill Lynch 7-10 Year US Treasury Index",
+  "The BofA Merrill Lynch 7-10 Year U.S. Treasury Index",
+  "Bank of America Merrill Lynch 7-10 Year US Treasury Index",
+  "Bank of America Merrill Lynch 7-10 Year U.S. Treasury Index",
+  "Merrill Lynch 7-10 Year US Treasury Index",
+  "Merrill Lynch 7-10 Year U.S. Treasury Index",
 ]
 bloomberg_us_treasury_3_7y = [
   "Bloomberg U.S. Treasury 3-7 Year Index",
   "Bloomberg US Treasury 3-7 Year Index",
+  "Bloomberg U.S. 3-7 Year Treasury Bond Index",
+  "Bloomberg US 3-7 Year Treasury Bond Index",
   "Bloomberg Barclays U.S. Treasury 3-7 Year Index",
+  "Bloomberg Barclays US Treasury 3-7 Year Index",
+  "Bloomberg Barclays U.S. 3-7 Year Treasury Bond Index",
+  "Bloomberg Barclays US 3-7 Year Treasury Bond Index",
+  "Barclays U.S. 3-7 Year Treasury Bond Index",
+  "Barclays US 3-7 Year Treasury Bond Index",
+  "Barclays U.S. Treasury 3-7 Year Index",
+  "Barclays US Treasury 3-7 Year Index",
+  "Barclays Capital U.S. 3-7 Year Treasury Bond Index",
+  "Barclays Capital US 3-7 Year Treasury Bond Index",
+  "Barclays Capital 3-7 Year U.S. Treasury Index",
+  "Barclays Capital U.S. Treasury 3-7 Year Index",
+  "Lehman Brothers 3-7 Year U.S. Treasury Index",
+  "Lehman Brothers 3-7 Year Treasury Index",
+  "Lehman Brothers U.S. 3-7 Year Treasury Bond Index",
 ]
 bloomberg_us_treasury_3_10y = [
   "Bloomberg U.S. Treasury 3-10 Year Index",
   "Bloomberg US Treasury 3-10 Year Index",
+  "Bloomberg U.S. 3-10 Year Treasury Bond Index",
+  "Bloomberg US 3-10 Year Treasury Bond Index",
   "Bloomberg Barclays U.S. Treasury 3-10 Year Index",
+  "Bloomberg Barclays US Treasury 3-10 Year Index",
+  "Bloomberg Barclays U.S. 3-10 Year Treasury Bond Index",
+  "Bloomberg Barclays US 3-10 Year Treasury Bond Index",
+  "Barclays U.S. 3-10 Year Treasury Bond Index",
+  "Barclays US 3-10 Year Treasury Bond Index",
+  "Barclays U.S. Treasury 3-10 Year Index",
+  "Barclays US Treasury 3-10 Year Index",
+  "Barclays Capital U.S. 3-10 Year Treasury Bond Index",
+  "Barclays Capital US 3-10 Year Treasury Bond Index",
+  "Barclays Capital U.S. Treasury 3-10 Year Index",
+  "Lehman Brothers 3-10 Year U.S. Treasury Index",
+  "Lehman Brothers U.S. 3-10 Year Treasury Bond Index",
 ]
 bloomberg_us_treasury_7_10y = [
   "Bloomberg U.S. Treasury 7-10 Year Index",
   "Bloomberg US Treasury 7-10 Year Index",
+  "Bloomberg U.S. 7-10 Year Treasury Bond Index",
+  "Bloomberg US 7-10 Year Treasury Bond Index",
   "Bloomberg Barclays U.S. Treasury 7-10 Year Index",
+  "Bloomberg Barclays US Treasury 7-10 Year Index",
+  "Bloomberg Barclays U.S. 7-10 Year Treasury Bond Index",
+  "Bloomberg Barclays US 7-10 Year Treasury Bond Index",
+  "Barclays U.S. 7-10 Year Treasury Bond Index",
+  "Barclays US 7-10 Year Treasury Bond Index",
+  "Barclays U.S. Treasury 7-10 Year Index",
+  "Barclays US Treasury 7-10 Year Index",
+  "Barclays Capital U.S. 7-10 Year Treasury Bond Index",
+  "Barclays Capital US 7-10 Year Treasury Bond Index",
+  "Barclays Capital 7-10 Year U.S. Treasury Index",
+  "Barclays Capital U.S. Treasury 7-10 Year Index",
+  "Lehman Brothers 7-10 Year U.S. Treasury Index",
+  "Lehman Brothers 7-10 Year Treasury Index",
+  "Lehman Brothers U.S. 7-10 Year Treasury Bond Index",
 ]
 ftse_us_treasury_3_10y = [
   "FTSE US Treasury 3-10 Years Select Index",
   "FTSE US Treasury 3-10 Year Index",
+  "FTSE U.S. Treasury 3-10 Year Index",
+  "Citigroup US Treasury 3-10 Years Select Index",
+  "Citigroup US Treasury 3-10 Year Index",
+  "Citigroup U.S. Treasury 3-10 Year Index",
+  "Salomon Smith Barney U.S. Treasury 3-10 Year Index",
+  "Salomon Brothers U.S. Treasury 3-10 Year Index",
 ]
 
 # 7. us_long_treasury (10+y)
@@ -367,78 +546,245 @@ ice_us_treasury_10_20y = [
   "ICE U.S. Treasury 10-20 Year Index",
   "ICE US Treasury 10-20 Year Index",
   "ICE U.S. Treasury 10-20 Year Bond Index",
+  "ICE US Treasury 10-20 Year Bond Index",
+  "ICE BofA 10-20 Year US Treasury Index",
+  "ICE BofA 10-20 Year U.S. Treasury Index",
+  "ICE BofAML 10-20 Year US Treasury Index",
+  "ICE BofAML 10-20 Year U.S. Treasury Index",
 ]
 ice_us_treasury_20_plus_y = [
   "ICE U.S. Treasury 20+ Year Index",
   "ICE US Treasury 20+ Year Index",
   "ICE U.S. Treasury 20+ Year Bond Index",
+  "ICE US Treasury 20+ Year Bond Index",
+  "ICE BofA 20+ Year US Treasury Index",
+  "ICE BofA 20+ Year U.S. Treasury Index",
+  "ICE BofAML 20+ Year US Treasury Index",
+  "ICE BofAML 20+ Year U.S. Treasury Index",
 ]
 bloomberg_us_treasury_long = [
   "Bloomberg U.S. Long Treasury Index",
   "Bloomberg US Long Treasury Index",
+  "Bloomberg U.S. Long Treasury Bond Index",
   "Bloomberg Barclays U.S. Long Treasury Index",
+  "Bloomberg Barclays US Long Treasury Index",
+  "Bloomberg Barclays U.S. Long Treasury Bond Index",
+  "Barclays U.S. Long Treasury Index",
+  "Barclays US Long Treasury Index",
+  "Barclays U.S. Long Treasury Bond Index",
+  "Barclays Capital U.S. Long Treasury Index",
+  "Barclays Capital U.S. Long Treasury Bond Index",
+  "Lehman Brothers U.S. Long Treasury Index",
+  "Lehman Brothers Long U.S. Treasury Index",
+  # Pre-2016 iShares TLH tracked Lehman/Barclays 10-20y long Treasury (same 10+y Bloomberg long family)
+  "Bloomberg U.S. 10-20 Year Treasury Bond Index",
+  "Bloomberg US 10-20 Year Treasury Bond Index",
+  "Bloomberg Barclays U.S. 10-20 Year Treasury Bond Index",
+  "Bloomberg Barclays US 10-20 Year Treasury Bond Index",
+  "Barclays U.S. 10-20 Year Treasury Bond Index",
+  "Barclays US 10-20 Year Treasury Bond Index",
+  "Barclays Capital U.S. 10-20 Year Treasury Bond Index",
+  "Barclays Capital US 10-20 Year Treasury Bond Index",
+  "Barclays Capital 10-20 Year U.S. Treasury Index",
+  "Lehman Brothers 10-20 Year U.S. Treasury Index",
+  "Lehman Brothers 10-20 Year Treasury Index",
+  "Lehman Brothers U.S. 10-20 Year Treasury Bond Index",
 ]
 bloomberg_us_treasury_20_plus_y = [
   "Bloomberg U.S. Treasury 20+ Year Index",
   "Bloomberg US Treasury 20+ Year Index",
+  "Bloomberg U.S. 20+ Year Treasury Bond Index",
+  "Bloomberg US 20+ Year Treasury Bond Index",
   "Bloomberg Barclays U.S. Treasury 20+ Year Index",
+  "Bloomberg Barclays US Treasury 20+ Year Index",
+  "Bloomberg Barclays U.S. 20+ Year Treasury Bond Index",
+  "Bloomberg Barclays US 20+ Year Treasury Bond Index",
+  "Barclays U.S. 20+ Year Treasury Bond Index",
+  "Barclays US 20+ Year Treasury Bond Index",
+  "Barclays U.S. Treasury 20+ Year Index",
+  "Barclays US Treasury 20+ Year Index",
+  "Barclays Capital U.S. 20+ Year Treasury Bond Index",
+  "Barclays Capital US 20+ Year Treasury Bond Index",
+  "Barclays Capital 20+ Year U.S. Treasury Index",
+  "Barclays Capital U.S. Treasury 20+ Year Index",
+  "Lehman Brothers 20+ Year U.S. Treasury Index",
+  "Lehman Brothers 20+ Year Treasury Index",
+  "Lehman Brothers U.S. 20+ Year Treasury Bond Index",
 ]
 ftse_us_treasury_long = [
   "FTSE US Treasury 10+ Years Select Index",
   "FTSE US Treasury Long Index",
+  "FTSE U.S. Treasury 10+ Years Index",
+  "Citigroup US Treasury 10+ Years Select Index",
+  "Citigroup US Treasury Long Index",
+  "Citigroup U.S. Treasury 10+ Years Index",
+  "Salomon Smith Barney U.S. Long Treasury Index",
+  "Salomon Brothers U.S. Long Treasury Index",
 ]
 
 # 8. us_tips (all-maturity)
 bloomberg_us_tips = [
   "Bloomberg U.S. Treasury Inflation Protected Securities (TIPS) Index",
+  "Bloomberg U.S. Treasury Inflation Protected Securities (TIPS) Index (Series-L)",
   "Bloomberg US Treasury Inflation-Linked Bond Index",
+  "Bloomberg U.S. TIPS Index",
   "Bloomberg Barclays U.S. Treasury Inflation Protected Securities (TIPS) Index",
+  "Bloomberg Barclays U.S. Treasury Inflation Protected Securities (TIPS) Index (Series-L)",
+  "Bloomberg Barclays US Treasury Inflation-Linked Bond Index",
+  "Bloomberg Barclays U.S. TIPS Index",
+  "Barclays U.S. Treasury Inflation Protected Securities (TIPS) Index",
+  "Barclays U.S. Treasury Inflation Protected Securities (TIPS) Index (Series-L)",
+  "Barclays US Treasury Inflation-Linked Bond Index",
+  "Barclays U.S. TIPS Index",
+  "Barclays Capital U.S. Treasury Inflation Protected Securities (TIPS) Index",
+  "Barclays Capital U.S. Treasury Inflation Protected Securities (TIPS) Index (Series-L)",
+  "Barclays Capital US Treasury Inflation-Linked Bond Index",
+  "Barclays Capital U.S. TIPS Index",
+  "Lehman Brothers U.S. Treasury Inflation Notes Index",
+  "Lehman Brothers U.S. TIPS Index",
+  "Lehman Brothers US TIPS Index",
 ]
 ice_us_inflation_linked_treasury = [
   "ICE U.S. Treasury Inflation Linked Bond Index",
   "ICE US Treasury Inflation Linked Bond Index",
   "ICE BofA US Inflation-Linked Treasury Index",
+  "ICE BofA U.S. Inflation-Linked Treasury Index",
+  "ICE BofAML US Inflation-Linked Treasury Index",
+  "ICE BofAML U.S. Inflation-Linked Treasury Index",
+  "BofA Merrill Lynch US Inflation-Linked Treasury Index",
+  "BofA Merrill Lynch U.S. Inflation-Linked Treasury Index",
+  "The BofA Merrill Lynch US Inflation-Linked Treasury Index",
+  "The BofA Merrill Lynch U.S. Inflation-Linked Treasury Index",
+  "Bank of America Merrill Lynch US Inflation-Linked Treasury Index",
+  "Merrill Lynch US Inflation-Linked Treasury Index",
+  "Merrill Lynch U.S. Inflation-Linked Treasury Index",
 ]
 ftse_us_tips = [
   "FTSE US Inflation-Linked Securities Index",
   "FTSE US TIPS Index",
+  "Citigroup US Inflation-Linked Securities Index",
+  "Citigroup U.S. Inflation-Linked Securities Index",
+  "Citigroup US TIPS Index",
+  "Salomon Smith Barney US Inflation-Linked Securities Index",
 ]
 
 # 9. us_investment_grade_credit (broad/all-maturity)
 markit_iboxx_usd_liquid_ig = [
   "Markit iBoxx USD Liquid Investment Grade Index",
+  "Markit iBoxx $ Liquid Investment Grade Index",
   "iBoxx USD Liquid Investment Grade Index",
+  "iBoxx $ Liquid Investment Grade Index",
+  "GS $ InvesTop Index",
+  "GS $ InvesTop Corporate Bond Index",
+  "Goldman Sachs $ InvesTop Index",
+  "Goldman Sachs InvesTop Index",
 ]
 bloomberg_us_corporate_ig = [
   "Bloomberg U.S. Corporate Bond Index",
   "Bloomberg US Corporate Bond Index",
+  "Bloomberg U.S. Corporate Index",
+  "Bloomberg US Corporate Index",
   "Bloomberg Barclays U.S. Corporate Bond Index",
+  "Bloomberg Barclays US Corporate Bond Index",
+  "Bloomberg Barclays U.S. Corporate Index",
+  "Barclays U.S. Corporate Bond Index",
+  "Barclays US Corporate Bond Index",
+  "Barclays U.S. Corporate Index",
+  "Barclays U.S. Corporate Investment Grade Index",
+  "Barclays Capital U.S. Corporate Bond Index",
+  "Barclays Capital U.S. Corporate Index",
+  "Barclays Capital U.S. Corporate Investment Grade Index",
+  "Lehman Brothers U.S. Corporate Investment Grade Index",
+  "Lehman Brothers U.S. Corporate Bond Index",
+  "Lehman Brothers U.S. Corporate Index",
 ]
 ice_bofa_us_corporate_ig = [
   "ICE BofA US Corporate Index",
   "ICE BofA U.S. Corporate Index",
+  "ICE BofAML US Corporate Index",
+  "ICE BofAML U.S. Corporate Index",
+  "ICE BofAML US Corporate Master Index",
+  "BofA Merrill Lynch US Corporate Index",
+  "BofA Merrill Lynch U.S. Corporate Index",
+  "BofA Merrill Lynch US Corporate Master Index",
+  "The BofA Merrill Lynch US Corporate Index",
+  "Bank of America Merrill Lynch US Corporate Index",
+  "Merrill Lynch US Corporate Master Index",
+  "Merrill Lynch U.S. Corporate Master Index",
+  "Merrill Lynch US Corporate Index",
+  "Merrill Lynch U.S. Corporate Index",
 ]
 
 # 10. gold
-lbma_gold_price = ["LBMA Gold Price PM", "LBMA Gold Price", "LBMA Gold Price PM USD"]
-london_gold_pm_fix = ["London Gold PM Fix", "London PM Gold Fix"]
-spot_gold_bullion = ["Spot Gold Bullion", "Gold Bullion Spot Price"]
+lbma_gold_price = [
+  "LBMA Gold Price PM",
+  "LBMA Gold Price",
+  "LBMA Gold Price PM USD",
+  "LBMA Gold Price PM (USD)",
+]
+london_gold_pm_fix = [
+  "London Gold PM Fix",
+  "London PM Gold Fix",
+  "London P.M. Fix",
+  "London Gold Fix",
+  "London Gold Market Fixing PM",
+  "London PM Gold Fixing",
+]
+spot_gold_bullion = ["Spot Gold Bullion", "Gold Bullion Spot Price", "Gold Spot Price"]
 
 # 11. broad_commodities
 dbiq_optimum_yield_diversified_commodity = [
   "DBIQ Optimum Yield Diversified Commodity Index Excess Return",
+  "DBIQ Optimum Yield Diversified Commodity Index Total Return",
   "DBIQ Optimum Yield Diversified Commodity Index",
+  "Deutsche Bank Liquid Commodity Index - Optimum Yield Diversified Excess Return",
+  "Deutsche Bank Liquid Commodity Index - Optimum Yield Diversified",
+  "Deutsche Bank Liquid Commodity Index - Optimum Yield Excess Return",
+  "Deutsche Bank Liquid Commodity Index - Optimum Yield",
+  "Deutsche Bank Liquid Commodity Index-Optimum Yield Diversified Excess Return",
+  "Deutsche Bank Liquid Commodity Index-Optimum Yield Diversified",
+  "Deutsche Bank Liquid Commodity Index-Optimum Yield Excess Return",
+  "Deutsche Bank Liquid Commodity Index-Optimum Yield",
 ]
 bloomberg_commodity_index = [
   "Bloomberg Commodity Index",
   "Bloomberg Commodity Index Total Return",
   "Dow Jones-UBS Commodity Index",
+  "Dow Jones-UBS Commodity Index Total Return",
+  "Dow Jones - UBS Commodity Index",
+  "Dow Jones - UBS Commodity Index Total Return",
+  "Dow Jones-AIG Commodity Index",
+  "Dow Jones-AIG Commodity Index Total Return",
+  "Dow Jones - AIG Commodity Index",
+  "Dow Jones - AIG Commodity Index Total Return",
 ]
-sp_gsci = ["S&P GSCI Index", "S&P GSCI Total Return Index", "S&P GSCI"]
-rogers_international_commodity = ["Rogers International Commodity Index"]
+sp_gsci = [
+  "S&P GSCI Index",
+  "S&P GSCI Total Return Index",
+  "S&P GSCI",
+  "Goldman Sachs Commodity Index",
+  "Goldman Sachs Commodity Index Total Return",
+  "Goldman Sachs Commodity Total Return Index",
+  "GSCI",
+  "GSCI Total Return Index",
+]
+rogers_international_commodity = [
+  "Rogers International Commodity Index",
+  "Rogers International Commodity Index Total Return",
+]
 thomson_reuters_crb = [
-  "Thomson Reuters/CoreCommodity CRB Index",
+  "FTSE/CoreCommodity CRB Index",
+  "FTSE/CoreCommodity CRB Total Return Index",
   "Refinitiv/CoreCommodity CRB Index",
+  "Refinitiv/CoreCommodity CRB Total Return Index",
+  "Thomson Reuters/CoreCommodity CRB Index",
+  "Thomson Reuters/CoreCommodity CRB Total Return Index",
+  "Thomson Reuters/Jefferies CRB Index",
+  "Thomson Reuters/Jefferies CRB Total Return Index",
+  "Reuters/Jefferies CRB Index",
+  "Reuters/CRB Index",
+  "Reuters CRB Index",
+  "Commodity Research Bureau Index",
 ]
 summerhaven_dynamic_commodity = [
   "SummerHaven Dynamic Commodity Index",
@@ -450,18 +796,37 @@ dow_jones_us_real_estate = [
   "Dow Jones U.S. Real Estate Index",
   "Dow Jones US Real Estate Index",
   "Dow Jones U.S. Real Estate Capped Index",
+  "Dow Jones US Real Estate Capped Index",
 ]
 dow_jones_us_select_reit = [
   "Dow Jones U.S. Select REIT Index",
   "Dow Jones US Select REIT Index",
+  "Dow Jones U.S. Select Real Estate Investment Trust (REIT) Index",
+  "Dow Jones U.S. Select Real Estate Investment Trust (REIT) Total Return Index",
+  "Dow Jones Wilshire REIT Index",
+  "Dow Jones Wilshire REIT Total Return Index",
 ]
 msci_us_investable_market_real_estate = [
   "MSCI US Investable Market Real Estate 25/50 Index",
+  "MSCI US Investable Market Real Estate 25/50 Transition Index",
   "MSCI US REIT Index",
 ]
 ftse_nareit_all_equity_reits = [
   "FTSE Nareit All Equity REITs Index",
   "FTSE NAREIT Equity REITs Index",
+  "NAREIT Equity REIT Index",
+  "NAREIT Equity REITs Index",
+  "NAREIT All Equity REITs Index",
 ]
-sp_us_reit = ["S&P United States REIT Index", "S&P U.S. REIT Index"]
-wilshire_us_reit = ["Wilshire US REIT Index", "Wilshire U.S. REIT Index"]
+sp_us_reit = [
+  "S&P United States REIT Index",
+  "S&P U.S. REIT Index",
+  "S&P US REIT Index",
+]
+wilshire_us_reit = [
+  "Wilshire US REIT Index",
+  "Wilshire U.S. REIT Index",
+  "Wilshire REIT Index",
+  "FT Wilshire US REIT Index",
+  "FT Wilshire U.S. REIT Index",
+]
