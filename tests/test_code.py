@@ -35,3 +35,17 @@ def test_documents_may_discuss_it(sandbox):
 def test_ordinary_research_words_pass(sandbox):
     sandbox.write("src/r.py", "sort_order = 1\npost_order_traversal(tree)\norder_book = {}\n")
     assert sandbox.rules() == set()
+
+
+def test_verdict_override_blocked_in_production_code(sandbox):
+    sandbox.write(
+        "src/sqp/research/run.py",
+        "from sqp.research.verdict import adjudicate_protocol as judge\n"
+        "judge(x, protocol_path=p)\n"
+        "judge(x, repo_root=r)\n"
+        "judge(x, **opts)\n",
+    )
+    sandbox.write("tests/test_helper.py", "adjudicate_protocol(x, protocol_path=p, repo_root=r)\n")
+    hits = [v for v in sandbox.check() if v.rule == "verdict-override"]
+    assert len(hits) == 3
+    assert {v.path for v in hits} == {"src/sqp/research/run.py"}
