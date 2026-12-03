@@ -321,3 +321,42 @@ def test_latent_polars_cloud_backends_are_not_installed(pkg: str):
 )
 def test_removed_modules_and_attribute_mutations_are_refused(sandbox, source):
     assert violations(sandbox, source)
+
+
+def test_g4_pure_math_modules_allowed_without_reexports(sandbox):
+    good = """from __future__ import annotations
+
+from sqp.research.costs import CryptoCostModel, EtfCostModel, build_capacity_curve
+from sqp.research.gates import apply_no_trade_band, ewma_volatility
+from sqp.research.model import (
+    SleeveSeries,
+    UnifiedModelConfig,
+    combine_sleeves,
+    tsmom_sleeve_returns,
+)
+
+
+def run(pit, params):
+    return {
+        "c": CryptoCostModel,
+        "e": EtfCostModel,
+        "b": build_capacity_curve,
+        "n": apply_no_trade_band,
+        "v": ewma_volatility,
+        "s": SleeveSeries,
+        "u": UnifiedModelConfig,
+        "m": combine_sleeves,
+        "t": tsmom_sleeve_returns,
+    }
+"""
+    assert violations(sandbox, good) == []
+
+    # Re-exported modules inside gates/costs/model MUST still be refused!
+    for bad in (
+        "from sqp.research.costs import math\n",
+        "from sqp.research.costs import calibration\n",
+        "from sqp.research.model import gates\n",
+        "from sqp.research.model import costs\n",
+        "from sqp.research.gates import random\n",
+    ):
+        assert violations(sandbox, bad), f"re-export {bad!r} was not refused"

@@ -2,6 +2,24 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-03（G4 盈利主线第 1 步，决策 0044）· Antigravity · 落地统一组合模型、双端成本/税与容量曲线、信号准入规则及运行器侧 CSCV PBO 下限
+
+**进展**
+- **前置全部闭合**：PR #41（`0039`）、PR #42（`0040`）、PR #44（`0041`，门禁 D）、PR #43（`0042`，门禁 B′）、PR #45（`0043`，门禁 E）均已按合并提交合入 `main`（`b668c97`），全部 6 项前置硬门禁正式清零。
+- 在新分支 `antigravity/g4-unified-model-costs-capacity-admission` 完成 **G4 盈利主线第 1 步**（零新增第三方依赖、零放宽既有 Gate D/E 门槛、`segment == "forward"` 继续保持关闭待另立校准决策）：
+  1. **`src/sqp/research/costs.py`（纯数学，零 I/O）**：双端真实成本、税务与固定本金容量曲线模块——U1 Binance U 本位永续（VIP0 吃单 5 bps 默认 / 挂单 2 bps 敏感性 + 2 bps 半价差 + 平方根冲击 + 5% 日成交额上限）与 U2 IBKR Pro Tiered（`$0.0035/股，最低 $0.35，最高 1%`）/ Fixed（`$0.005/股，最低 $1.00，最高 1%`）、0% vs 30% 非美股息预扣税对比（`compare_etf_tax_regimes`）、0–3M 国库券闲置现金泊车、真实 ETF 不重复扣管理费 / 合成代理显式扣 `0.10%/年`；按 `$1k–$50M` 网格同步算 1 倍基础与 2 倍压力成本并用门禁 D 口径输出**最小可行本金下限、最佳资金区间、最大容量上限**。
+  2. **`src/sqp/research/model.py`（纯数学，零 I/O）**：严格因果（零前视）统一组合模型 `combine_sleeves`（滞后 20 期半衰期 EWMA 逆波动风险预算 + 本金 `< $3,000` 静态上限 ≤ 5 槽 + 滞后组合波动率目标 + 第一层 `3.5σ` 硬回撤减半 + 第二层单策略 Page CUSUM 不可逆退役 + `gates.apply_no_trade_band` 4 个百分点不交易区间与清仓绕过 + 闲置现金泊车 + 直接输出 `PeriodExecution` 给容量曲线）；规范零自由参数 Track S 趋势构件 `tsmom_sleeve_returns`（`21/63/252` 日 O(1) 因果前缀计算）；信号准入 `evaluate_signal_admission`（强绑反角色洗白与冻结对冲四要素，区分 `marginal_contribution` 与决策 0030 `precommitted_pool` 两条路径）。
+  3. **运行器侧 CSCV PBO 下限（响应模型 B 第 15 轮 §4.3 R4）**：在 `src/sqp/research/calibration.py` 新增纯标准库均值中心化分块 `compute_pbo_cscv`，并接入 `src/sqp/research/replay.py`（`prepare_adjudication_inputs` 与 `_recompute_in_current_process`），多臂卡一律强制 `pbo >= runner_cscv_pbo`。
+  4. **规程冻结与边界**：[决策 0044](decisions/0044-g4-unified-model-costs-capacity-and-admission.md) 解锁并向 `config/protocol.toml` 末尾追加 5 节 G4 默认参数（既有门禁 D/E 与 C6 节零改动）；`src/sqp/checks/research.py` `SQP_NAMES` 白名单纳入纯数学零 I/O 的 `sqp.research.gates`、`sqp.research.costs`、`sqp.research.model`；同步更新 `docs/protocol.md`（§7–§8）与 `docs/decisions/README.md`。
+  5. **测试覆盖**：新增 `tests/test_costs_capacity.py` 与 `tests/test_unified_model.py`（含零前视对抗突变测试、双端倒 U 型容量曲线、双层止损、三条准入路径与 CSCV PBO 对抗测试），并在 `tests/test_research_boundary.py` 与 `tests/test_gate_e.py` 补齐边界与多臂 PBO 回归。
+- **并行交付**：已完成 2026 年一手官方核验的 **U2 ETF 商业数据源对比报告**（Norgate Data / Sharadar SFP / Massive(原 Polygon) / EODHD / Databento，含价格、1993 退市覆盖与到期删除条款避坑），提交所有者在方便时拍板，不阻塞下一步零成本研究。
+
+**下一步**
+- 交付 **第 17 轮复审包** 交模型 B 独立复核本 PR，签字放行并由所有者按 `Create a merge commit` 合并进 `main`。
+- 合并后（或直接叠在本 PR 上零成本推进）启动 **G4 盈利主线第 2 步（零元花费）**：
+  1. 运行 U2 百年零成本代理压测（Kenneth French 1926+ 股票 + 美国财政部 1990+ 利率曲线 + `tsmom_sleeve_returns` + 双税制容量曲线，严格标注代理口径、不与真实 ETF 混算）；
+  2. 完成 `H-0009`（`T-0006`）的 `precommitted_pool` 准入与首条真实数据容量曲线/最佳资金区间，冲击 G4 验收。
+
 ## 2026-12-03（PR #45 终稿，决策 0043，G4 门禁 E）· Antigravity · 合入最新 `main`（PR #44/0041 + PR #43/0042），补齐模型 B 第 15 轮 R1–R4 与顺延改号 0043
 
 **进展**

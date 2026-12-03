@@ -921,3 +921,53 @@ def test_e4_ipc_outcome_adjudication_roundtrip_and_type_guards() -> None:
 
     with pytest.raises(TypeError):
         ipc.encode_result(Outcome(metrics={}, sections=full, adjudication=SneakyDict(adj)))
+
+
+def test_r4_runner_cscv_pbo_floor_overrides_underreported_study_pbo(tmp_path) -> None:
+    """Decision 0044 / Model B R4: runner computes CSCV PBO floor for multi-arm cards."""
+    import random
+
+    from sqp.research import calibration
+
+    rng = random.Random(2026)
+    dates = calendar.expected_segment_dates(
+        "crypto_utc_daily", date(2024, 2, 1), date(2024, 4, 20), "daily"
+    )
+    n = len(dates)
+    primary = [rng.gauss(0.0, 0.01) for _ in range(n)]
+    peers = [[rng.gauss(0.0, 0.01) for _ in range(n)] for _ in range(5)]
+    expected_pbo = calibration.compute_pbo_cscv([primary, *peers]).pbo
+    assert expected_pbo > 0.25
+
+    ucard = {
+        "id": "U9",
+        "calendar": {"id": "crypto_utc_daily"},
+        "segments": {"confirmation": {"start": date(2024, 2, 1), "end": date(2024, 4, 20)}},
+    }
+    store = LocalStore(tmp_path / "store")
+
+    # Study tries to report fake pbo = 0.0 -> runner overrides with exact CSCV PBO!
+    adj = {
+        "return_basis": "self_financing_long_short",
+        "evaluation_frequency": "daily",
+        "return_dates": [d.isoformat() for d in dates],
+        "returns": primary,
+        "stressed_cost_returns": primary,
+        "stressed_cost_multiplier": 2.0,
+        "param_perturbation_sign_preserved": True,
+        "pbo": 0.0,
+        "net_exposures": [0.0] * n,
+        "intra_card_peer_returns": peers,
+    }
+    prepared = replay.prepare_adjudication_inputs(
+        adj, store=store, universe_card=ucard, segment="confirmation"
+    )
+    assert prepared.pbo is not None
+    assert abs(prepared.pbo - expected_pbo) < 1e-12
+
+    # Study reporting HIGHER (more conservative) PBO than runner floor keeps the stricter value.
+    adj_strict = dict(adj, pbo=0.99)
+    prepared_strict = replay.prepare_adjudication_inputs(
+        adj_strict, store=store, universe_card=ucard, segment="confirmation"
+    )
+    assert prepared_strict.pbo == 0.99

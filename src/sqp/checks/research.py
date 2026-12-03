@@ -68,6 +68,9 @@ SQP_NAMES: dict[str, frozenset[str] | None] = {
     "sqp.data.pit": frozenset({"PointInTime", "AccessRefused", "IntegrityError", "Segment"}),
     "sqp.stats": None,  # functions and classes only: constants carry no __module__
     "sqp.research.engine": None,  # the cross-sectional engine: pure functions, no I/O
+    "sqp.research.gates": None,  # deterministic EWMA/CUSUM/no-trade-band primitives, no I/O
+    "sqp.research.costs": None,  # pure-math dual-end cost, tax, and capacity-curve engine, no I/O
+    "sqp.research.model": None,  # pure-math unified portfolio, TSMOM & admission engine, no I/O
     PACKAGE: frozenset({"Outcome", "SECTIONS", "BlindMetrics"}),  # the study conventions
 }
 # Built-ins that open files, run strings as code, or reach attributes by name.

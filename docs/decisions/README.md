@@ -47,3 +47,4 @@
 | [0041](0041-gate-d-ewc-variance-floor.md) | 门禁 D：强制 EWC(ν=12) 低频长期方差下限、`LRR_EWC(12) > 2.0` 禁降档与机制降档线微调至 2.85（所有者选定方案 A，更新 `config/protocol.toml`） |
 | [0042](0042-u2-slot-historical-names-and-b-prime.md) | 关闭 U2 下载日线前硬门禁 B′：为 64 族补齐 1993+ 官方历史指数名称（更新 `config/u2_slots.toml`），并落实商标剥离、生产强制指数全名、上市日口径与元数据连续覆盖校验 |
 | [0043](0043-gate-e-runner-binding-and-replay.md) | 门禁 E：运行器边界输入绑定（E1 冻结交易日历、E2 存储账本序列哈希核对、E3 实算超额收益与 ≤1% 净敞口、E4 `run.py` 唯一裁决入口与 `sqp check` 指纹、E5 父进程独立验真 + `origin/main` 祖先核验 + `trial.yml` 自动进程外重放替代 E6，明示完整信任边界） |
+| [0044](0044-g4-unified-model-costs-capacity-and-admission.md) | G4 统一模型、双端成本/税与容量曲线、信号准入规则及运行器侧 CSCV PBO 下限（更新 `config/protocol.toml`，前向裁决仍暂闭待另立校准决策） |
