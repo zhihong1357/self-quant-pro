@@ -2,23 +2,21 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
-## 2026-12-03（G4 盈利主线第 1 步，决策 0044）· Antigravity · 落地统一组合模型、双端成本/税与容量曲线、信号准入规则及运行器侧 CSCV PBO 下限
+## 2026-12-04（PR #46 修订，决策 0044，G4 盈利主线第 1 步）· Antigravity · 修复模型 B 第 17 轮全部阻塞项（B1/B2）及 6 项建议（S1–S5/S7）
 
 **进展**
-- **前置全部闭合**：PR #41（`0039`）、PR #42（`0040`）、PR #44（`0041`，门禁 D）、PR #43（`0042`，门禁 B′）、PR #45（`0043`，门禁 E）均已按合并提交合入 `main`（`b668c97`），全部 6 项前置硬门禁正式清零。
-- 在新分支 `antigravity/g4-unified-model-costs-capacity-admission` 完成 **G4 盈利主线第 1 步**（零新增第三方依赖、零放宽既有 Gate D/E 门槛、`segment == "forward"` 继续保持关闭待另立校准决策）：
-  1. **`src/sqp/research/costs.py`（纯数学，零 I/O）**：双端真实成本、税务与固定本金容量曲线模块——U1 Binance U 本位永续（VIP0 吃单 5 bps 默认 / 挂单 2 bps 敏感性 + 2 bps 半价差 + 平方根冲击 + 5% 日成交额上限）与 U2 IBKR Pro Tiered（`$0.0035/股，最低 $0.35，最高 1%`）/ Fixed（`$0.005/股，最低 $1.00，最高 1%`）、0% vs 30% 非美股息预扣税对比（`compare_etf_tax_regimes`）、0–3M 国库券闲置现金泊车、真实 ETF 不重复扣管理费 / 合成代理显式扣 `0.10%/年`；按 `$1k–$50M` 网格同步算 1 倍基础与 2 倍压力成本并用门禁 D 口径输出**最小可行本金下限、最佳资金区间、最大容量上限**。
-  2. **`src/sqp/research/model.py`（纯数学，零 I/O）**：严格因果（零前视）统一组合模型 `combine_sleeves`（滞后 20 期半衰期 EWMA 逆波动风险预算 + 本金 `< $3,000` 静态上限 ≤ 5 槽 + 滞后组合波动率目标 + 第一层 `3.5σ` 硬回撤减半 + 第二层单策略 Page CUSUM 不可逆退役 + `gates.apply_no_trade_band` 4 个百分点不交易区间与清仓绕过 + 闲置现金泊车 + 直接输出 `PeriodExecution` 给容量曲线）；规范零自由参数 Track S 趋势构件 `tsmom_sleeve_returns`（`21/63/252` 日 O(1) 因果前缀计算）；信号准入 `evaluate_signal_admission`（强绑反角色洗白与冻结对冲四要素，区分 `marginal_contribution` 与决策 0030 `precommitted_pool` 两条路径）。
-  3. **运行器侧 CSCV PBO 下限（响应模型 B 第 15 轮 §4.3 R4）**：在 `src/sqp/research/calibration.py` 新增纯标准库均值中心化分块 `compute_pbo_cscv`，并接入 `src/sqp/research/replay.py`（`prepare_adjudication_inputs` 与 `_recompute_in_current_process`），多臂卡一律强制 `pbo >= runner_cscv_pbo`。
-  4. **规程冻结与边界**：[决策 0044](decisions/0044-g4-unified-model-costs-capacity-and-admission.md) 解锁并向 `config/protocol.toml` 末尾追加 5 节 G4 默认参数（既有门禁 D/E 与 C6 节零改动）；`src/sqp/checks/research.py` `SQP_NAMES` 白名单纳入纯数学零 I/O 的 `sqp.research.gates`、`sqp.research.costs`、`sqp.research.model`；同步更新 `docs/protocol.md`（§7–§8）与 `docs/decisions/README.md`。
-  5. **测试覆盖**：新增 `tests/test_costs_capacity.py` 与 `tests/test_unified_model.py`（含零前视对抗突变测试、双端倒 U 型容量曲线、双层止损、三条准入路径与 CSCV PBO 对抗测试），并在 `tests/test_research_boundary.py` 与 `tests/test_gate_e.py` 补齐边界与多臂 PBO 回归。
-- **并行交付**：已完成 2026 年一手官方核验的 **U2 ETF 商业数据源对比报告**（Norgate Data / Sharadar SFP / Massive(原 Polygon) / EODHD / Databento，含价格、1993 退市覆盖与到期删除条款避坑），提交所有者在方便时拍板，不阻塞下一步零成本研究。
+- **模型 B 第 17 轮复核（`review_result_b17_pr46_g4_unified_model.md`）确认**：因果性与零前视（24 组独立突变测试 0 泄漏）、IBKR 佣金公式、2 倍压力口径、无风险利率不重复计、CSCV PBO 数学（7 组暴力对照 4 位小数一致）、沙箱白名单（12 种逃逸全拒）与既有门禁不退化全部一次通过；提出 2 个阻塞项（**B1/B2**）与 7 项建议（**S1–S7**），下一轮仅做 B1/B2 小复审。所有者同时拍板 **选项 1**（先 `$0` 跑完免费百年代理压测与 `H-0009` 真实容量曲线，确认值得后再决定是否购买商业 U2 ETF 源）。
+- 已在 PR #46（`antigravity/g4-unified-model-costs-capacity-admission`）一次性完成 **B1、B2** 及 **S1、S2、S3、S4、S5、S7**：
+  1. **B1（小账户三口径真实闲置现金模型，消除 +0.4 夏普高估）**：`src/sqp/research/costs.py` 用 `idle_cash_model`（`ibkr_cash` / `tbill_etf` / `tbill_direct` / `none`）替代布尔开关——`ibkr_cash` 严格按 IBKR 前 `$10,000` 0% 息、超出部分 `(BM - 0.50%) * min(1, NAV / $100,000)`；`tbill_etf` 扣 9 bps TER、按所选税率扣税并计换仓佣金；`tbill_direct` 按 `$1,000` 最小面值、0% 预扣税、季度滚动摊销 `max($5, 0.002% * 面值)`。`tsmom_sleeve_returns` 彻底去掉内置 `(1-w)*rf`，由 `combine_sleeves` 将槽内与组合层闲置现金合并走同一 `idle_cash_model`；新增 `build_u2_capacity_suite` 三口径全报，且本金 `< $10,000` 时“最小可行本金”地标强制取三口径最保守值。
+  2. **B2（冻结预承诺白名单硬绑定）**：`config/protocol.toml` 新增 `[admission.precommitted_pool.H-0009]`（`decision_id = "0030"`, `frozen_trial_id = "T-0006"`）；`model.py` 新增 `parse_precommitted_allowlist` 并在 `evaluate_signal_admission(mode="precommitted_pool")` 强制要求传入 `precommitted_allowlist` 且假说号/决策号/冻结试验号三项精确匹配，缺省或不匹配一律拒绝。
+  3. **顺手闭合 S1–S5 与 S7**：**S1**（`replay.py` 活跑与重放均拦截相关性 `> 1 - 1e-6` 的近似克隆卡内臂）；**S2**（`combine_sleeves` 遇无风险利率缺日期直接报错失败即停）；**S3**（`EtfCostModel.ibkr_pro_tiered` 增加 NSCC/DTC `$0.0002/股` 与 `0.25 bps` 转嫁费）；**S4**（`SleeveSeries`/`PeriodExecution` 支持按槽位覆盖股息率）；**S5**（容量地标仅取包含峰值的单一连续可行段，并默认拒绝含低于最小下单额腿的档位）；**S7**（`SleeveSeries` 支持 `funding_returns` 显式透传并明示口径）。
+  4. 同步更新 `config/protocol.toml`（原 133 行仍零改动）、[决策 0044](decisions/0044-g4-unified-model-costs-capacity-and-admission.md)、`docs/protocol.md`（§7–§8），并补齐 B1（`$1k/$3k/$10k/$100k` 四资金点精确验算 + 三口径套件）、B2（白名单匹配与全部拒绝情形）、S1–S5/S7 回归测试。
 
 **下一步**
-- 交付 **第 17 轮复审包** 交模型 B 独立复核本 PR，签字放行并由所有者按 `Create a merge commit` 合并进 `main`。
-- 合并后（或直接叠在本 PR 上零成本推进）启动 **G4 盈利主线第 2 步（零元花费）**：
-  1. 运行 U2 百年零成本代理压测（Kenneth French 1926+ 股票 + 美国财政部 1990+ 利率曲线 + `tsmom_sleeve_returns` + 双税制容量曲线，严格标注代理口径、不与真实 ETF 混算）；
-  2. 完成 `H-0009`（`T-0006`）的 `precommitted_pool` 准入与首条真实数据容量曲线/最佳资金区间，冲击 G4 验收。
+- 交付 **第 18 轮小复审包** 交模型 B 核对 B1/B2 及 S1–S5/S7 改动，签字放行后所有者用 `Create a merge commit` 合并 PR #46。
+- 按所有者已拍板的 **选项 1**，并行/紧接启动 **G4 盈利主线第 2 步（`$0` 成本）**：
+  1. 跑 U2 百年零成本代理压测（Kenneth French 1926+ 股票 + 美国财政部 1990+ 利率曲线 + `tsmom_sleeve_returns` + 双税制 × 三闲置现金口径容量曲线，严格标注代理口径、不与真实 ETF 混算）；
+  2. 完成 `H-0009`（`T-0006`）的冻结白名单 `precommitted_pool` 准入并产出第一条真实数据容量曲线与最佳资金区间，直冲 G4 验收。
 
 ## 2026-12-03（PR #45 终稿，决策 0043，G4 门禁 E）· Antigravity · 合入最新 `main`（PR #44/0041 + PR #43/0042），补齐模型 B 第 15 轮 R1–R4 与顺延改号 0043
 

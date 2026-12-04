@@ -971,3 +971,11 @@ def test_r4_runner_cscv_pbo_floor_overrides_underreported_study_pbo(tmp_path) ->
         adj_strict, store=store, universe_card=ucard, segment="confirmation"
     )
     assert prepared_strict.pbo == 0.99
+
+    # Model B Round-17 S1: forged near-clone arms (`primary - 1e-9`) MUST be rejected!
+    forged_peers = [[v - 1e-9 for v in primary] for _ in range(4)]
+    adj_forged = dict(adj, intra_card_peer_returns=forged_peers)
+    with pytest.raises(ValueError, match="近似克隆同族臂"):
+        replay.prepare_adjudication_inputs(
+            adj_forged, store=store, universe_card=ucard, segment="confirmation"
+        )

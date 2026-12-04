@@ -1,6 +1,7 @@
 """Unified portfolio, canonical Track S TSMOM sleeve, and signal admission engine.
 
-Implements Decision 0009, Decision 0030, and Decision 0044.
+Implements Decision 0009, Decision 0030, and Decision 0044 (including Model B Round-17 B1, B2,
+S2, S4, and S7).
 
 Pure deterministic math with zero I/O and zero new external dependencies (stdlib +
 `sqp.research.gates`, `sqp.research.calibration`, `sqp.research.costs`).
@@ -9,6 +10,14 @@ Strict causality guarantee:
 Every weight, volatility scale, small-capital sleeve cap, Layer 1 portfolio 3.5-sigma
 hard drawdown halving, Layer 2 per-sleeve Page CUSUM kill switch, and TSMOM trend signal
 at period `t` depends ONLY on observations strictly prior to `t` (`0 .. t-1`).
+
+Idle-cash and funding conventions:
+- Neither `tsmom_sleeve_returns` nor `combine_sleeves` ever bakes free risk-free interest into
+  sleeve returns; all idle cash (both sleeve-internal cash from `internal_invested_weights` and
+  outer unallocated portfolio cash) is consolidated into `idle_cash_weight` and priced through
+  the same realistic `costs.EtfCostModel(idle_cash_model=...)` schedule.
+- For U1 perpetual sleeves, funding carry may either be included directly inside `returns` or
+  supplied separately via `SleeveSeries.funding_returns` (never both).
 """
 
 from __future__ import annotations
@@ -61,7 +70,14 @@ def _validate_strictly_ascending_dates(dates: Sequence[date], label: str) -> tup
 
 @dataclass(frozen=True)
 class SleeveSeries:
-    """One Track S or Track A return sleeve entering the G4 unified portfolio model."""
+    """One Track S or Track A return sleeve entering the G4 unified portfolio model.
+
+    For U2 dynamic sleeves (e.g. `TsmomSleeveResult`), `returns` MUST represent risky-asset
+    returns ONLY (without baked-in risk-free interest on idle cash), while `internal_turnovers`
+    and `internal_invested_weights` propagate true turnover and invested weight to the unified
+    idle-cash and tax layer. For U1 perpetual sleeves, funding carry may either be included in
+    `returns` or passed separately via `funding_returns`.
+    """
 
     sleeve_id: str
     track: str
@@ -75,6 +91,8 @@ class SleeveSeries:
     share_price_usd: float = 100.0
     internal_turnovers: tuple[float, ...] | None = None
     internal_invested_weights: tuple[float, ...] | None = None
+    dividend_yield_annual: float | None = None
+    funding_returns: tuple[float, ...] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.sleeve_id, str) or not self.sleeve_id.strip():
@@ -102,7 +120,20 @@ class SleeveSeries:
             if len(self.internal_invested_weights) != len(self.dates):
                 raise ValueError(f"{self.sleeve_id}.internal_invested_weights 长度与 dates 不一致")
             for idx, iw in enumerate(self.internal_invested_weights):
-                _check_non_negative(iw, f"{self.sleeve_id}.internal_invested_weights[{idx}]")
+                v = _check_non_negative(iw, f"{self.sleeve_id}.internal_invested_weights[{idx}]")
+                if v > 1.0 + 1e-12:
+                    raise ValueError(
+                        f"{self.sleeve_id}.internal_invested_weights[{idx}] 不能超过 1.0"
+                    )
+        if self.dividend_yield_annual is not None:
+            _check_non_negative(
+                self.dividend_yield_annual, f"{self.sleeve_id}.dividend_yield_annual"
+            )
+        if self.funding_returns is not None:
+            if len(self.funding_returns) != len(self.dates):
+                raise ValueError(f"{self.sleeve_id}.funding_returns 长度与 dates 不一致")
+            for idx, fr in enumerate(self.funding_returns):
+                _check_finite(fr, f"{self.sleeve_id}.funding_returns[{idx}]")
 
 
 @dataclass(frozen=True)
@@ -123,6 +154,7 @@ class UnifiedModelConfig:
     hard_drawdown_cap_sigma: float = 3.5
     hard_drawdown_risk_scale: float = 0.50
     rebalance_every_n_periods: int = 1
+    idle_cash_model: str = "ibkr_cash"
     ewc_nu: int | None = 12
     trials: int = 1
 
@@ -152,6 +184,10 @@ class UnifiedModelConfig:
             raise ValueError("hard_drawdown_risk_scale 不能大于 1.0")
         if isinstance(self.rebalance_every_n_periods, bool) or self.rebalance_every_n_periods < 1:
             raise ValueError("rebalance_every_n_periods 必须是正整数")
+        if self.idle_cash_model not in costs.VALID_IDLE_CASH_MODELS:
+            raise ValueError(
+                f"idle_cash_model 必须是 {'/'.join(sorted(costs.VALID_IDLE_CASH_MODELS))} 之一"
+            )
         if isinstance(self.trials, bool) or self.trials < 1:
             raise ValueError("trials 必须是正整数")
 
@@ -218,7 +254,6 @@ def _apply_leveraged_band(
 ) -> dict[str, float]:
     """Reuse `gates.apply_no_trade_band` for unlevered (1.0) and leveraged (>1.0) books."""
     scale = max(1.0, max_gross_leverage)
-    # Normalize current drifted weights into [0, 1] sum bound before invoking no-trade band.
     cur_sum = sum(current_weights.values())
     cur_norm_scale = max(scale, cur_sum)
     cur_norm = {k: v / cur_norm_scale for k, v in current_weights.items() if v > 0.0}
@@ -240,6 +275,7 @@ def combine_sleeves(
     risk_free_returns: Mapping[date, float] | None = None,
     one_way_cost_rate: float = 0.0,
     stressed_cost_multiplier: float = 2.0,
+    idle_cash_cost_model: costs.EtfCostModel | None = None,
 ) -> UnifiedModelResult:
     """Combine Track S and Track A sleeves under strictly causal risk budgeting and kill switches.
 
@@ -250,8 +286,12 @@ def combine_sleeves(
     4. Scale to `target_annual_vol` via lagged EWMA portfolio vol (capped at `max_gross_leverage`);
     5. Apply Layer 1 portfolio `3.5*sigma` hard drawdown halving from equity strictly through `t-1`;
     6. Apply rebalance cadence + `gates.apply_no_trade_band` (full exits & kill switches bypass);
-    7. Realize period `t` returns + idle-cash 0-3M Treasury parking, emit `PeriodExecution` for
-       capacity curves, and update drifted weights / equity / causal trackers for `t+1`.
+    7. Realize period `t` risky returns + funding + unified idle-cash return (via realistic
+       `idle_cash_model` applied to BOTH sleeve-internal and portfolio-level idle cash), emit
+       `PeriodExecution` for capacity curves, and update causal trackers for `t+1`.
+
+    Fail-closed RF guard (Model B S2): when `risk_free_returns` is provided, every date in the
+    union timeline MUST be present in `risk_free_returns` (missing dates raise ValueError).
     """
     if not sleeves:
         raise ValueError("sleeves 不能为空")
@@ -259,14 +299,28 @@ def combine_sleeves(
     cost_rate = _check_non_negative(one_way_cost_rate, "one_way_cost_rate")
     stress_mult = _check_positive(stressed_cost_multiplier, "stressed_cost_multiplier")
 
+    cash_model = (
+        idle_cash_cost_model
+        if idle_cash_cost_model is not None
+        else costs.EtfCostModel.ibkr_pro_tiered(idle_cash_model=config.idle_cash_model)
+    )
+
     sleeve_map: dict[str, SleeveSeries] = {}
     for s in sleeves:
         if s.sleeve_id in sleeve_map:
             raise ValueError(f"sleeve_id 重复：{s.sleeve_id!r}")
         sleeve_map[s.sleeve_id] = s
 
-    # Build calendar union and per-sleeve strictly causal precomputed arrays.
+    # Build calendar union and verify RF coverage up front (Model B S2: fail closed).
     timeline = tuple(sorted({d for s in sleeves for d in s.dates}))
+    if risk_free_returns is not None:
+        missing_rf = [d.isoformat() for d in timeline if d not in risk_free_returns]
+        if missing_rf:
+            sample = "、".join(missing_rf[:5])
+            raise ValueError(
+                f"无风险利率序列缺少 {len(missing_rf)} 个日期（如 {sample}），拒绝静默按 0 填充"
+            )
+
     date_to_idx: dict[str, dict[date, int]] = {}
     sleeve_vols: dict[str, list[float | None]] = {}
     sleeve_cusum_scales: dict[str, list[float]] = {}
@@ -289,7 +343,6 @@ def combine_sleeves(
                 min_periods=config.min_vol_periods,
             )
             cres = gates.run_cusum_kill_switch(z_vals, s.cusum_spec)
-            # Lagged scale at sleeve index k uses strictly steps up to k-1 (never sees k!).
             lagged_scales = [1.0] * len(s.returns)
             for k in range(offset + 1, len(s.returns)):
                 lagged_scales[k] = cres.steps[k - 1 - offset].risk_scale
@@ -312,6 +365,7 @@ def combine_sleeves(
     dd_active = False
     dd_threshold = config.hard_drawdown_cap_sigma * config.target_annual_vol
     drifted_weights: dict[str, float] = {}
+    prev_idle_cash = 0.0
 
     gross_list: list[float] = []
     net_total_list: list[float] = []
@@ -409,7 +463,6 @@ def combine_sleeves(
             # Delisted/absent sleeves can never remain held even if full_exit_bypasses_band=False.
             new_weights = {sid: w for sid, w in new_weights.items() if dt in date_to_idx[sid]}
         else:
-            # Hold drifted weights (dropping any sleeve absent today).
             new_weights = {
                 sid: w for sid, w in drifted_weights.items() if dt in date_to_idx[sid] and w > 1e-15
             }
@@ -430,7 +483,6 @@ def combine_sleeves(
             eff_dw = abs(dw_outer) + dw_internal
             if eff_dw > 1e-12:
                 turnover_t += eff_dw
-                # Use lagged daily vol for impact modeling (strictly causal).
                 if k_now is not None and k_now >= 1 and sleeve_vols[sid][k_now - 1] is not None:
                     est_daily_vol = float(sleeve_vols[sid][k_now - 1]) / ann_factor
                 else:
@@ -444,55 +496,94 @@ def combine_sleeves(
                     )
                 )
 
-        # 7. Realize period t returns & idle-cash 0-3M Treasury parking.
+        # 7. Realize period t risky returns, funding, and unified idle-cash return (B1 #2).
         sleeve_contrib = 0.0
+        funding_contrib = 0.0
         unscaled_contrib = 0.0
         for sid, w in new_weights.items():
+            s_obj = sleeve_map[sid]
             k_now = date_to_idx[sid][dt]
-            sleeve_contrib += w * sleeve_map[sid].returns[k_now]
+            sleeve_contrib += w * s_obj.returns[k_now]
+            if s_obj.funding_returns is not None:
+                funding_contrib += w * s_obj.funding_returns[k_now]
         for sid, uw in unscaled_target.items():
+            s_obj = sleeve_map[sid]
             k_now = date_to_idx[sid][dt]
-            unscaled_contrib += uw * sleeve_map[sid].returns[k_now]
+            unscaled_contrib += uw * s_obj.returns[k_now]
+            if s_obj.funding_returns is not None:
+                unscaled_contrib += uw * s_obj.funding_returns[k_now]
 
-        allocated_long = sum(w for sid, w in new_weights.items() if sleeve_map[sid].is_long_only)
-        # Portfolio-level idle cash never double-counts T-bills already inside a dynamic sleeve.
-        idle_cash = max(0.0, 1.0 - allocated_long)
-        # Taxable/TER-bearing exposure reflects actual risky ETF weight inside dynamic sleeves.
+        # Actual risky invested weight (combining outer weight and dynamic sleeve internal weight).
         taxable_invested = 0.0
+        div_weighted_sum = 0.0
+        div_weight_total = 0.0
         for sid, w in new_weights.items():
             s_obj = sleeve_map[sid]
             if not s_obj.is_long_only:
                 continue
             if s_obj.internal_invested_weights is not None:
-                taxable_invested += w * s_obj.internal_invested_weights[date_to_idx[sid][dt]]
+                eff_inv = w * s_obj.internal_invested_weights[date_to_idx[sid][dt]]
             else:
-                taxable_invested += w
+                eff_inv = w
+            taxable_invested += eff_inv
+            if s_obj.dividend_yield_annual is not None and eff_inv > 0.0:
+                div_weighted_sum += eff_inv * s_obj.dividend_yield_annual
+                div_weight_total += eff_inv
+
+        # Unified idle cash = BOTH sleeve-internal cash AND portfolio-level unallocated cash!
+        total_idle_cash = max(0.0, 1.0 - taxable_invested)
+        period_div_yield = div_weighted_sum / div_weight_total if div_weight_total > 1e-12 else None
         rf_t = (
-            0.0
-            if risk_free_returns is None
-            else _check_finite(risk_free_returns.get(dt, 0.0), "rf")
+            0.0 if risk_free_returns is None else _check_finite(risk_free_returns[dt], f"rf[{dt}]")
         )
 
-        gross_t = sleeve_contrib + idle_cash * rf_t
-        net_total_t = gross_t - turnover_t * cost_rate
+        idle_carry_1x, idle_exec_1x = cash_model.idle_cash_period_effect(
+            capital_usd=cap,
+            idle_cash_weight=total_idle_cash,
+            prev_idle_cash_weight=prev_idle_cash,
+            risk_free_return=rf_t,
+            periods_per_year=config.periods_per_year,
+            cost_multiplier=1.0,
+        )
+        idle_carry_st, idle_exec_st = cash_model.idle_cash_period_effect(
+            capital_usd=cap,
+            idle_cash_weight=total_idle_cash,
+            prev_idle_cash_weight=prev_idle_cash,
+            risk_free_return=rf_t,
+            periods_per_year=config.periods_per_year,
+            cost_multiplier=stress_mult,
+        )
+        prev_idle_cash = total_idle_cash
+
+        gross_t = sleeve_contrib + funding_contrib + idle_carry_1x
+        net_total_t = gross_t - turnover_t * cost_rate - idle_exec_1x
         net_excess_t = net_total_t - rf_t
-        stressed_excess_t = (gross_t - turnover_t * cost_rate * stress_mult) - rf_t
+        stressed_total_t = (
+            sleeve_contrib
+            + funding_contrib
+            + idle_carry_st
+            - turnover_t * cost_rate * stress_mult
+            - idle_exec_st
+        )
+        stressed_excess_t = stressed_total_t - rf_t
 
         gross_list.append(gross_t)
         net_total_list.append(net_total_t)
         net_excess_list.append(net_excess_t)
         stressed_excess_list.append(stressed_excess_t)
         turnover_list.append(turnover_t)
-        idle_list.append(idle_cash)
+        idle_list.append(total_idle_cash)
         weights_hist.append(dict(new_weights))
         dd_hist.append(dd_active)
         executions.append(
             costs.PeriodExecution(
                 gross_return=sleeve_contrib,
                 invested_weight=taxable_invested,
-                idle_cash_weight=idle_cash,
+                idle_cash_weight=total_idle_cash,
                 risk_free_return=rf_t,
+                funding_return=funding_contrib,
                 legs=tuple(legs),
+                dividend_yield_annual=period_div_yield,
             )
         )
 
@@ -559,13 +650,20 @@ def combine_sleeves(
 
 @dataclass(frozen=True)
 class TsmomSleeveResult:
-    """Strictly causal canonical Track S time-series momentum sleeve output."""
+    """Strictly causal canonical Track S time-series momentum sleeve output (Model B B1 #2).
+
+    `gross_returns` contains ONLY the risky-asset return (`weight * asset_return`) with ZERO
+    baked-in risk-free interest on idle cash; `idle_cash_weights = (1 - weight)` is passed to
+    `combine_sleeves` / `costs.build_u2_capacity_suite` so all idle cash obeys the exact same
+    realistic `idle_cash_model` (`ibkr_cash`, `tbill_etf`, or `tbill_direct`).
+    """
 
     dates: tuple[date, ...]
     weights: tuple[float, ...]
+    idle_cash_weights: tuple[float, ...]
     turnovers: tuple[float, ...]
     gross_returns: tuple[float, ...]
-    excess_returns: tuple[float, ...]
+    risky_excess_returns: tuple[float, ...]
 
     def to_sleeve_series(
         self,
@@ -576,6 +674,7 @@ class TsmomSleeveResult:
         cusum_spec: gates.CusumSpec | None = None,
         adv_usd: float = 1_000_000_000.0,
         share_price_usd: float = 100.0,
+        dividend_yield_annual: float | None = None,
     ) -> SleeveSeries:
         """Convert into a `SleeveSeries` ready for `combine_sleeves`."""
         return SleeveSeries(
@@ -591,6 +690,7 @@ class TsmomSleeveResult:
             share_price_usd=share_price_usd,
             internal_turnovers=self.turnovers,
             internal_invested_weights=self.weights,
+            dividend_yield_annual=dividend_yield_annual,
         )
 
 
@@ -618,7 +718,8 @@ def tsmom_sleeve_returns(
       strictly through `t - 1` (`0 .. t-1`);
     - Scales by `target_annual_vol / max(vol_floor, ewma_vol[t - 1])`, capped at `max_weight`;
     - Applies `gates.apply_no_trade_band` (full exit to 0.0 bypasses both band and cadence);
-    - Parks idle cash (`1 - weight`) at `risk_free_returns[t]`.
+    - Records pure risky-asset return `weight * asset_returns[t]` (NEVER bakes free RF into idle
+      cash; `idle_cash_weights = 1 - weight` is priced uniformly by `idle_cash_model`).
     """
     clean_dates = _validate_strictly_ascending_dates(dates, "dates")
     n = len(clean_dates)
@@ -650,7 +751,6 @@ def tsmom_sleeve_returns(
     excess_asset = [r - rf for r, rf in zip(rets, rfs, strict=True)]
 
     # Prefix log-wealth of (1 + excess_asset) for O(1) strictly causal lookback checks.
-    # Whenever a window contains an extreme period <= -0.999999, fall back to direct product.
     log_prefix = [0.0] * (n + 1)
     bad_prefix = [0] * (n + 1)
     for i, ex in enumerate(excess_asset):
@@ -671,9 +771,10 @@ def tsmom_sleeve_returns(
 
     cur_w = 0.0
     weights_out: list[float] = []
+    idle_out: list[float] = []
     turnovers_out: list[float] = []
     gross_out: list[float] = []
-    excess_out: list[float] = []
+    risky_excess_out: list[float] = []
 
     for t in range(n):
         if t < warmup:
@@ -713,28 +814,61 @@ def tsmom_sleeve_returns(
             to_t = 0.0
 
         idle = max(0.0, 1.0 - new_w)
-        gross_t = new_w * rets[t] + idle * rfs[t]
-        excess_t = gross_t - rfs[t]
+        risky_ret_t = new_w * rets[t]
+        risky_exc_t = new_w * excess_asset[t]
 
         weights_out.append(new_w)
+        idle_out.append(idle)
         turnovers_out.append(to_t)
-        gross_out.append(gross_t)
-        excess_out.append(excess_t)
+        gross_out.append(risky_ret_t)
+        risky_excess_out.append(risky_exc_t)
 
-        # Drift weight for next period.
-        denom = 1.0 + gross_t
+        # Drift risky weight cleanly (assuming 0% cash return inside the pure-risky sleeve;
+        # portfolio-level cash accrual is handled by `idle_cash_model`).
+        denom = 1.0 + risky_ret_t
         cur_w = max(0.0, min(1.0, new_w * (1.0 + rets[t]) / denom)) if denom > 1e-12 else 0.0
 
     return TsmomSleeveResult(
         dates=clean_dates,
         weights=tuple(weights_out),
+        idle_cash_weights=tuple(idle_out),
         turnovers=tuple(turnovers_out),
         gross_returns=tuple(gross_out),
-        excess_returns=tuple(excess_out),
+        risky_excess_returns=tuple(risky_excess_out),
     )
 
 
-# --- Signal Admission Framework (Protocol §7 & Decision 0030 §3) ---
+# --- Signal Admission Framework (Protocol §7, Decision 0030 §3, Model B B2) ---
+
+
+def parse_precommitted_allowlist(
+    protocol_doc: Mapping[str, object],
+) -> dict[str, tuple[str, str]]:
+    """Parse frozen `config/protocol.toml [admission.precommitted_pool]` allowlist (zero I/O).
+
+    Returns `{hypothesis_id: (decision_id, frozen_trial_id)}` and fails closed on any malformed
+    or missing entry so callers can pass it directly to `evaluate_signal_admission`.
+    """
+    adm = protocol_doc.get("admission")
+    if not isinstance(adm, Mapping):
+        raise ValueError("规程配置缺少 [admission] 节")
+    pool = adm.get("precommitted_pool")
+    if not isinstance(pool, Mapping):
+        raise ValueError("规程配置缺少 [admission.precommitted_pool] 冻结名单")
+    out: dict[str, tuple[str, str]] = {}
+    for hyp_id, entry in pool.items():
+        if not isinstance(hyp_id, str) or not hyp_id.strip():
+            raise ValueError("precommitted_pool 存在非法假说编号")
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"precommitted_pool.{hyp_id} 必须是映射表")
+        dec = entry.get("decision_id")
+        tid = entry.get("frozen_trial_id")
+        if not isinstance(dec, str) or not dec.strip():
+            raise ValueError(f"precommitted_pool.{hyp_id} 缺少非空 decision_id")
+        if not isinstance(tid, str) or not tid.strip():
+            raise ValueError(f"precommitted_pool.{hyp_id} 缺少非空 frozen_trial_id")
+        out[hyp_id.strip()] = (dec.strip(), tid.strip())
+    return out
 
 
 @dataclass(frozen=True)
@@ -801,6 +935,8 @@ def evaluate_signal_admission(
     *,
     existing_family_roles: Mapping[str, str],
     existing_hedge_specs: Mapping[str, gates.HedgeSpec] | None = None,
+    # Required for `mode == "precommitted_pool"` (Model B Round-17 B2):
+    precommitted_allowlist: Mapping[str, tuple[str, str]] | None = None,
     # Inputs for `mode == "marginal_contribution"`:
     dates: Sequence[date] | None = None,
     baseline_excess_returns: Sequence[float] | None = None,
@@ -812,17 +948,17 @@ def evaluate_signal_admission(
     exploration_stressed_cost_positive: bool | None = None,
     exploration_mechanism_consistent: bool | None = None,
 ) -> AdmissionResult:
-    """Evaluate whether a signal enters the G4 unified model (Protocol §7 & Decision 0030).
+    """Evaluate whether a signal enters the G4 unified model (Protocol §7, Decision 0030, B2).
 
     Always enforces anti-role-laundering (`gates.check_role_registration`) first.
     Supports two explicit, non-overlapping admission paths:
     1. `marginal_contribution`: compares baseline vs baseline+candidate on identical dates and
        cost/capital conventions using Gate D (`bartlett_ewc_floor_hac`) metrics (return drivers)
        or frozen `HedgeSpec` crisis-sign & marginal drawdown/Calmar contribution (crisis hedges).
-    2. `precommitted_pool`: Decision 0030 §2-3 unconditional G4 pool admission (e.g. `H-0009`),
-       verifying frozen decision/trial provenance and exploration-stage sanity checks WITHOUT
-       peeking at forward performance; enters as `E1_provisional_pool` pending unified-model
-       forward confirmation.
+    2. `precommitted_pool`: Decision 0030 §2-3 unconditional G4 pool admission (e.g. `H-0009`).
+       REQUIRES `precommitted_allowlist` read from frozen `config/protocol.toml` mapping
+       `hypothesis_id -> (decision_id, frozen_trial_id)`; all three MUST match verbatim or
+       admission is refused. Verifies exploration-stage sanity WITHOUT peeking at forward data.
     """
     role_check = gates.check_role_registration(
         family=spec.family,
@@ -855,17 +991,39 @@ def evaluate_signal_admission(
         )
 
     if spec.mode == "precommitted_pool":
+        if precommitted_allowlist is None:
+            raise ValueError(
+                "precommitted_pool 准入必须提供从冻结规程读取的 precommitted_allowlist（门禁 B2）"
+            )
         failed: list[str] = []
         reasons: list[str] = []
         if spec.role != "return_driver":
             failed.append("precommitted_role")
             reasons.append("预先承诺池准入仅适用于 return_driver 角色")
-        if not spec.precommitted_decision_id or not spec.precommitted_decision_id.strip():
-            failed.append("precommitted_decision_id")
-            reasons.append("缺少预先承诺决策编号（如 0030）")
-        if not spec.frozen_trial_id or not spec.frozen_trial_id.strip():
-            failed.append("frozen_trial_id")
-            reasons.append("缺少冻结规格所绑定的探索集试验编号（如 T-0006）")
+
+        hyp_clean = spec.hypothesis_id.strip()
+        dec_clean = (spec.precommitted_decision_id or "").strip()
+        tid_clean = (spec.frozen_trial_id or "").strip()
+
+        if hyp_clean not in precommitted_allowlist:
+            failed.append("precommitted_allowlist")
+            reasons.append(f"假说 {hyp_clean} 不在冻结预承诺白名单中，拒绝无条件入池")
+        else:
+            expected_pair = precommitted_allowlist[hyp_clean]
+            if not isinstance(expected_pair, tuple) or len(expected_pair) != 2:
+                raise ValueError(
+                    f"precommitted_allowlist[{hyp_clean!r}] 必须是 (decision_id, frozen_trial_id)"
+                )
+            exp_dec, exp_tid = expected_pair[0].strip(), expected_pair[1].strip()
+            if dec_clean != exp_dec:
+                failed.append("precommitted_allowlist")
+                reasons.append(
+                    f"预承诺决策编号不匹配：提交 {dec_clean!r}，冻结名单要求 {exp_dec!r}"
+                )
+            if tid_clean != exp_tid:
+                failed.append("precommitted_allowlist")
+                reasons.append(f"冻结试验编号不匹配：提交 {tid_clean!r}，冻结名单要求 {exp_tid!r}")
+
         if exploration_net_positive is not True:
             failed.append("exploration_net_positive")
             reasons.append("探索集扣成本后净收益须为正")
@@ -884,7 +1042,7 @@ def evaluate_signal_admission(
             hypothesis_id=spec.hypothesis_id,
             family=spec.family,
             role=spec.role,
-            failed_checks=tuple(failed),
+            failed_checks=tuple(dict.fromkeys(failed)),
             reasons=tuple(reasons),
             forward_data_inspected=False,
         )

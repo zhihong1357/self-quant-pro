@@ -144,11 +144,13 @@ max_adv_participation = 0.05          # 单期成交量占比硬上限 5%
 min_trade_notional_usd = 10.0         # 单腿最小名义金额
 
 [costs.u2_ibkr_etf]
-# U2 IBKR Pro 美股 ETF 成本、税与闲置现金泊车口径（决策 0034、0044）
+# U2 IBKR Pro 美股 ETF 成本、税与三口径闲置现金模型（决策 0034、0044、模型 B 第 17 轮 B1/S3）
 default_commission_plan = "ibkr_pro_tiered"
 tiered_per_share_usd = 0.0035         # IBKR Pro Tiered：$0.0035/股，最低 $0.35，最高 1%
 tiered_min_commission_usd = 0.35
-fixed_per_share_usd = 0.005           # IBKR Pro Fixed：$0.005/股，最低 $1.00，最高 1%
+tiered_pass_through_per_share_usd = 0.0002  # NSCC/DTC 清算转嫁费（模型 B S3）
+tiered_pass_through_bps = 0.25        # 交易所/FINRA/监管转嫁费估算（模型 B S3）
+fixed_per_share_usd = 0.005           # IBKR Pro Fixed：$0.005/股，最低 $1.00，最高 1%（含清算）
 fixed_min_commission_usd = 1.00
 max_commission_pct = 0.01
 half_spread_bps = 1.5                 # 流动性美股 ETF 单边半价差
@@ -156,9 +158,20 @@ impact_coeff = 0.15
 max_adv_participation = 0.05
 etf_nav_already_net_of_ter = true     # 真实 ETF 净值已扣管理费，避免重复扣费
 proxy_annual_expense_ratio = 0.0010   # 仅用于无管理费的合成指数代理（10 bps/年）
-default_dividend_yield_annual = 0.014 # 跨资产 ETF 代表股息率 1.4%（30% 税约 0.42%/年）
+default_dividend_yield_annual = 0.014 # 默认股息率（支持按槽位覆盖，如美债 3-4%、黄金 0%，模型 B S4）
 dividend_withholding_tax_regimes = [0.0, 0.30]  # 必报 0%（免税基准）与 30%（非美无协定预扣税）双口径
-park_idle_cash_in_tbills = true       # 闲置现金泊入 0-3M 美国国库券（IRC §871(h) 非美免预扣税）
+# 闲置现金三口径（同时涵盖槽内闲置现金与组合层闲置现金，严禁对小账户免费记 3M 国债全息，模型 B B1）
+default_idle_cash_model = "ibkr_cash"
+idle_cash_models = ["ibkr_cash", "tbill_etf", "tbill_direct"]
+ibkr_cash_zero_tier_usd = 10000.0     # IBKR 美元现金前 $10,000 利息为 0%
+ibkr_cash_spread_annual = 0.0050      # 超出 $10,000 部分按 BM - 0.50% * min(1, NAV / $100,000)
+ibkr_cash_full_rate_nav_usd = 100000.0
+tbill_etf_expense_ratio = 0.0009      # 如 SGOV/BIL 管理费 9 bps/年，分红按所选预扣税口径计征并计换仓佣金
+tbill_etf_half_spread_bps = 0.5
+tbill_direct_min_commission_usd = 5.0 # 直接买美国国库券每单最低 $5（0.002% 面值，每 3 个月滚动摊销，0% 预扣税）
+tbill_direct_fee_rate = 0.00002
+tbill_direct_roll_months = 3.0
+tbill_direct_min_face_usd = 1000.0    # 美债最小面值 $1,000
 
 [capacity]
 # 决策 0009 与规程第 8 节容量曲线网格与三地标定义
@@ -174,9 +187,12 @@ capital_grid_usd = [
   10000000.0,
   50000000.0,
 ]
-optimal_sharpe_retention_ratio = 0.90     # 达到峰值净夏普 90% 以上的区间为最佳资金区间
+optimal_sharpe_retention_ratio = 0.90     # 达到峰值净夏普 90% 以上的连续区间为最佳资金区间
 capacity_ceiling_sharpe_fraction = 0.50   # 净夏普跌破 E2 门槛（或峰值）50% 处定义最小/最大可行边界
 max_participation_breach_fraction = 0.0   # 任一期超 5% 日成交额占比即视为超过容量上限
+enforce_min_trade_notional = true         # 低于交易所最小下单名义金额的腿判为不可行（模型 B S5）
+contiguous_peak_segment_only = true       # 地标仅取包含峰值的连续可行段（模型 B S5）
+small_cap_conservative_idle_threshold_usd = 10000.0  # <$10,000 最小可行本金取三口径闲置现金最保守值（模型 B B1）
 
 [unified_model]
 # G4 统一组合模型默认风控参数（可按决策 0010 由所有者风险上限覆盖 target_annual_vol）
@@ -187,13 +203,18 @@ max_single_sleeve_weight = 0.40
 vol_floor_annual = 0.02
 small_capital_threshold_usd = 3000.0      # 本金低于 $3,000 时限制活跃槽位数，防固定佣金吞噬收益
 small_capital_max_positions = 5
+default_idle_cash_model = "ibkr_cash"
 
 [admission]
-# G4 信号准入规则（规程第 7 节 + 决策 0030 第 3 条）
+# G4 信号准入规则（规程第 7 节 + 决策 0030 第 3 条 + 模型 B 第 17 轮 B2 冻结白名单）
 modes = ["marginal_contribution", "precommitted_pool"]
 return_driver_min_sharpe_improvement = 0.05
 return_driver_min_t_hac_improvement = 0.15
 return_driver_max_drawdown_worsening = 0.03
 require_stressed_cost_positive = true
-precommitted_pool_hypotheses = ["H-0009"]  # 决策 0030 无条件进入 G4 候选池（不看前向表现再决定）
 forward_verdict_remains_closed_pending_calibration = true  # 前向门槛放宽须另立纯噪声校准决策（决策 0030 第 5 条）
+
+[admission.precommitted_pool.H-0009]
+# 仅名单内三项（假说号、决策号、冻结试验号）精确匹配才允许走 precommitted_pool（模型 B B2）
+decision_id = "0030"
+frozen_trial_id = "T-0006"

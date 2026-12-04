@@ -3,11 +3,12 @@
 Pure deterministic math with zero I/O and zero new external dependencies (stdlib +
 `sqp.research.calibration`). Designed for both:
 - U1 (Binance USDT-M perpetuals): taker/maker fees, half-spread, square-root market impact,
-  funding carry, and ADV participation ceiling;
-- U2 (IBKR Pro US-listed ETFs): exact Tiered (`$0.0035/sh`, min `$0.35`, max 1%) and Fixed
-  (`$0.005/sh`, min `$1.00`, max 1%) commission schedules, half-spread, square-root impact,
-  optional index-proxy TER, non-US dividend withholding tax (`0%` vs `30%`), and 0-3M
-  Treasury idle-cash parking.
+  funding carry, minimum trade notional ($10), and 5% ADV participation ceiling;
+- U2 (IBKR Pro US-listed ETFs): exact Tiered (`$0.0035/sh`, min `$0.35`, max 1% + clearing/
+  regulatory pass-through) and Fixed (`$0.005/sh`, min `$1.00`, max 1%) commission schedules,
+  half-spread, square-root impact, optional index-proxy TER, per-period or default dividend
+  yield with non-US withholding tax (`0%` vs `30%`), and realistic `idle_cash_model` across
+  `ibkr_cash`, `tbill_etf`, and `tbill_direct`.
 
 Fixed-AUM capacity convention:
 Each point `capital_usd` on a capacity curve evaluates every period's trade notional as
@@ -37,6 +38,9 @@ DEFAULT_CAPITAL_GRID_USD: tuple[float, ...] = (
     10_000_000.0,
     50_000_000.0,
 )
+
+VALID_IDLE_CASH_MODELS = frozenset({"none", "ibkr_cash", "tbill_etf", "tbill_direct"})
+U2_IDLE_CASH_MODELS: tuple[str, ...] = ("ibkr_cash", "tbill_etf", "tbill_direct")
 
 
 def _check_finite(value: float, label: str) -> float:
@@ -89,16 +93,43 @@ class CryptoCostModel:
         return f"u1_binance_um_{tier}"
 
     @property
+    def idle_cash_model(self) -> str:
+        return "none"
+
+    @property
     def dividend_withholding_tax_rate(self) -> float:
         return 0.0
 
-    @property
-    def park_idle_cash(self) -> bool:
-        return False
-
-    def holding_drag_per_period(self, periods_per_year: float) -> float:
+    def holding_drag_per_period(
+        self,
+        periods_per_year: float,
+        *,
+        dividend_yield_annual: float | None = None,
+    ) -> float:
+        del dividend_yield_annual
         _check_positive(periods_per_year, "periods_per_year")
         return 0.0
+
+    def idle_cash_period_effect(
+        self,
+        *,
+        capital_usd: float,
+        idle_cash_weight: float,
+        prev_idle_cash_weight: float,
+        risk_free_return: float,
+        periods_per_year: float,
+        cost_multiplier: float = 1.0,
+    ) -> tuple[float, float]:
+        """Return `(idle_carry_return, idle_exec_cost_return)` — always `(0.0, 0.0)` for USDT."""
+        del (
+            capital_usd,
+            idle_cash_weight,
+            prev_idle_cash_weight,
+            risk_free_return,
+            periods_per_year,
+            cost_multiplier,
+        )
+        return 0.0, 0.0
 
     def leg_cost_usd(
         self,
@@ -130,24 +161,30 @@ class CryptoCostModel:
 
 @dataclass(frozen=True)
 class EtfCostModel:
-    """U2 IBKR Pro US-listed ETF cost, tax, and idle-cash model (Decision 0034, 0044).
+    """U2 IBKR Pro US-listed ETF cost, tax, and realistic idle-cash model (Decision 0034, 0044).
+
+    Idle-cash models (`idle_cash_model`, Decision 0044 / Model B Round-17 B1):
+    - `ibkr_cash`: exact IBKR USD cash tiering — first `$10,000` of idle cash earns `0%`;
+      cash above `$10,000` earns `max(0, BM - 0.50%) * min(1, NAV / $100,000)`;
+    - `tbill_etf`: idle cash invested in a 0-3M T-bill ETF (e.g. SGOV/BIL) earning
+      `max(0, BM - TER) * (1 - dividend_withholding_tax_rate)`, plus IBKR execution commission
+      and spread whenever `idle_cash_weight` changes;
+    - `tbill_direct`: direct US Treasury bills (`$1,000` minimum face increments, 0% NRA tax
+      under IRC §871(h)), charging IBKR's `max($5, 0.002% * face)` commission amortized over
+      quarterly (`3`-month) rolls (scaled by `cost_multiplier`);
+    - `none`: idle cash earns `0%`.
 
     Note on `annual_expense_ratio`:
-    Real ETF total-return series (NAV / dividend-adjusted close) are ALREADY net of the fund's
-    internal expense ratio (TER), so `annual_expense_ratio` defaults to `0.0` to avoid double
-    counting. When evaluating synthetic index proxies (e.g. Kenneth French or Treasury curves),
-    set `annual_expense_ratio` explicitly (e.g. `0.0010` = 10 bps/yr).
-
-    Note on non-US dividend withholding tax:
-    US equity/ETF dividends paid to non-US residents without a tax treaty incur 30% withholding
-    (`dividend_withholding_tax_rate = 0.30`). Idle cash parked in 0-3M US Treasury bills / T-bill
-    interest qualifies for the US portfolio-interest exemption (0% NRA withholding).
+    Real ETF total-return series are ALREADY net of internal TER (`annual_expense_ratio = 0.0`).
+    For synthetic index proxies (e.g. Kenneth French / Treasury curves), set `0.0010` (10 bps/yr).
     """
 
     commission_plan: str = "ibkr_pro_tiered"
     per_share_usd: float = 0.0035
     min_commission_usd: float = 0.35
     max_commission_pct: float = 0.01
+    pass_through_per_share_usd: float = 0.0002
+    pass_through_bps: float = 0.25
     half_spread_bps: float = 1.5
     impact_coeff: float = 0.15
     max_adv_participation: float = 0.05
@@ -155,18 +192,35 @@ class EtfCostModel:
     dividend_yield_annual: float = 0.014
     dividend_withholding_tax_rate: float = 0.30
     min_trade_notional_usd: float = 1.0
-    park_idle_cash: bool = True
+    idle_cash_model: str = "ibkr_cash"
+    ibkr_cash_zero_tier_usd: float = 10_000.0
+    ibkr_cash_spread_annual: float = 0.0050
+    ibkr_cash_full_rate_nav_usd: float = 100_000.0
+    tbill_etf_expense_ratio: float = 0.0009
+    tbill_etf_half_spread_bps: float = 0.5
+    tbill_etf_share_price_usd: float = 100.0
+    tbill_etf_adv_usd: float = 500_000_000.0
+    tbill_direct_min_commission_usd: float = 5.0
+    tbill_direct_fee_rate: float = 0.00002
+    tbill_direct_roll_months: float = 3.0
+    tbill_direct_min_face_usd: float = 1_000.0
 
     def __post_init__(self) -> None:
         if self.commission_plan not in ("ibkr_pro_tiered", "ibkr_pro_fixed", "custom"):
             raise ValueError(
                 "commission_plan 必须是 'ibkr_pro_tiered'、'ibkr_pro_fixed' 或 'custom'"
             )
+        if self.idle_cash_model not in VALID_IDLE_CASH_MODELS:
+            raise ValueError(
+                f"idle_cash_model 必须是 {'/'.join(sorted(VALID_IDLE_CASH_MODELS))} 之一"
+            )
         _check_non_negative(self.per_share_usd, "per_share_usd")
         _check_non_negative(self.min_commission_usd, "min_commission_usd")
         max_pct = _check_non_negative(self.max_commission_pct, "max_commission_pct")
         if max_pct > 1.0:
             raise ValueError("max_commission_pct 不能超过 1.0")
+        _check_non_negative(self.pass_through_per_share_usd, "pass_through_per_share_usd")
+        _check_non_negative(self.pass_through_bps, "pass_through_bps")
         _check_non_negative(self.half_spread_bps, "half_spread_bps")
         _check_non_negative(self.impact_coeff, "impact_coeff")
         part = _check_positive(self.max_adv_participation, "max_adv_participation")
@@ -180,8 +234,17 @@ class EtfCostModel:
         if tax > 1.0:
             raise ValueError("dividend_withholding_tax_rate 不能超过 1.0")
         _check_non_negative(self.min_trade_notional_usd, "min_trade_notional_usd")
-        if type(self.park_idle_cash) is not bool:
-            raise ValueError("park_idle_cash 必须是布尔值")
+        _check_non_negative(self.ibkr_cash_zero_tier_usd, "ibkr_cash_zero_tier_usd")
+        _check_non_negative(self.ibkr_cash_spread_annual, "ibkr_cash_spread_annual")
+        _check_positive(self.ibkr_cash_full_rate_nav_usd, "ibkr_cash_full_rate_nav_usd")
+        _check_non_negative(self.tbill_etf_expense_ratio, "tbill_etf_expense_ratio")
+        _check_non_negative(self.tbill_etf_half_spread_bps, "tbill_etf_half_spread_bps")
+        _check_positive(self.tbill_etf_share_price_usd, "tbill_etf_share_price_usd")
+        _check_positive(self.tbill_etf_adv_usd, "tbill_etf_adv_usd")
+        _check_non_negative(self.tbill_direct_min_commission_usd, "tbill_direct_min_commission_usd")
+        _check_non_negative(self.tbill_direct_fee_rate, "tbill_direct_fee_rate")
+        _check_positive(self.tbill_direct_roll_months, "tbill_direct_roll_months")
+        _check_positive(self.tbill_direct_min_face_usd, "tbill_direct_min_face_usd")
 
     @classmethod
     def ibkr_pro_tiered(
@@ -191,19 +254,23 @@ class EtfCostModel:
         annual_expense_ratio: float = 0.0,
         half_spread_bps: float = 1.5,
         dividend_yield_annual: float = 0.014,
-        park_idle_cash: bool = True,
+        idle_cash_model: str = "ibkr_cash",
+        pass_through_per_share_usd: float = 0.0002,
+        pass_through_bps: float = 0.25,
     ) -> EtfCostModel:
-        """IBKR Pro Tiered US ETF pricing ($0.0035/share, min $0.35, max 1% of trade value)."""
+        """IBKR Pro Tiered ($0.0035/sh, min $0.35, max 1% + NSCC/FINRA/exchange pass-through)."""
         return cls(
             commission_plan="ibkr_pro_tiered",
             per_share_usd=0.0035,
             min_commission_usd=0.35,
             max_commission_pct=0.01,
+            pass_through_per_share_usd=pass_through_per_share_usd,
+            pass_through_bps=pass_through_bps,
             half_spread_bps=half_spread_bps,
             annual_expense_ratio=annual_expense_ratio,
             dividend_yield_annual=dividend_yield_annual,
             dividend_withholding_tax_rate=dividend_withholding_tax_rate,
-            park_idle_cash=park_idle_cash,
+            idle_cash_model=idle_cash_model,
         )
 
     @classmethod
@@ -214,37 +281,130 @@ class EtfCostModel:
         annual_expense_ratio: float = 0.0,
         half_spread_bps: float = 1.5,
         dividend_yield_annual: float = 0.014,
-        park_idle_cash: bool = True,
+        idle_cash_model: str = "ibkr_cash",
     ) -> EtfCostModel:
-        """IBKR Pro Fixed US ETF pricing ($0.005/share, min $1.00, max 1% of trade value)."""
+        """IBKR Pro Fixed ($0.005/sh, min $1.00, max 1%, clearing bundled)."""
         return cls(
             commission_plan="ibkr_pro_fixed",
             per_share_usd=0.005,
             min_commission_usd=1.00,
             max_commission_pct=0.01,
+            pass_through_per_share_usd=0.0,
+            pass_through_bps=0.0,
             half_spread_bps=half_spread_bps,
             annual_expense_ratio=annual_expense_ratio,
             dividend_yield_annual=dividend_yield_annual,
             dividend_withholding_tax_rate=dividend_withholding_tax_rate,
-            park_idle_cash=park_idle_cash,
+            idle_cash_model=idle_cash_model,
         )
 
     def with_tax_rate(self, rate: float) -> EtfCostModel:
         """Return a copy with a different dividend withholding tax rate (e.g. 0.0 vs 0.30)."""
         return replace(self, dividend_withholding_tax_rate=rate)
 
+    def with_idle_cash_model(self, mode: str) -> EtfCostModel:
+        """Return a copy with a different `idle_cash_model`."""
+        return replace(self, idle_cash_model=mode)
+
     @property
     def name(self) -> str:
         pct = round(self.dividend_withholding_tax_rate * 100)
-        return f"u2_{self.commission_plan}_tax{pct}pct"
+        return f"u2_{self.commission_plan}_{self.idle_cash_model}_tax{pct}pct"
 
-    def holding_drag_per_period(self, periods_per_year: float) -> float:
+    def holding_drag_per_period(
+        self,
+        periods_per_year: float,
+        *,
+        dividend_yield_annual: float | None = None,
+    ) -> float:
         ppy = _check_positive(periods_per_year, "periods_per_year")
-        annual_drag = (
-            self.annual_expense_ratio
-            + self.dividend_yield_annual * self.dividend_withholding_tax_rate
+        div_y = (
+            self.dividend_yield_annual
+            if dividend_yield_annual is None
+            else _check_non_negative(dividend_yield_annual, "dividend_yield_annual")
         )
+        annual_drag = self.annual_expense_ratio + div_y * self.dividend_withholding_tax_rate
         return annual_drag / ppy
+
+    def _commission_and_passthrough_usd(
+        self,
+        notional_usd: float,
+        *,
+        share_price_usd: float,
+    ) -> float:
+        shares = notional_usd / share_price_usd
+        raw_comm = max(self.min_commission_usd, shares * self.per_share_usd)
+        commission = min(raw_comm, self.max_commission_pct * notional_usd)
+        pass_through = (
+            shares * self.pass_through_per_share_usd + notional_usd * self.pass_through_bps * 1e-4
+        )
+        return commission + pass_through
+
+    def idle_cash_period_effect(
+        self,
+        *,
+        capital_usd: float,
+        idle_cash_weight: float,
+        prev_idle_cash_weight: float,
+        risk_free_return: float,
+        periods_per_year: float,
+        cost_multiplier: float = 1.0,
+    ) -> tuple[float, float]:
+        """Compute `(idle_carry_return, idle_exec_cost_return)` under `self.idle_cash_model`."""
+        cap = _check_positive(capital_usd, "capital_usd")
+        idle_w = _check_non_negative(idle_cash_weight, "idle_cash_weight")
+        prev_w = _check_non_negative(prev_idle_cash_weight, "prev_idle_cash_weight")
+        rf_t = _check_finite(risk_free_return, "risk_free_return")
+        ppy = _check_positive(periods_per_year, "periods_per_year")
+        mult = _check_non_negative(cost_multiplier, "cost_multiplier")
+
+        if self.idle_cash_model == "none":
+            return 0.0, 0.0
+
+        bm_annual = rf_t * ppy
+        idle_usd = cap * idle_w
+
+        if self.idle_cash_model == "ibkr_cash":
+            bearing_usd = max(0.0, idle_usd - self.ibkr_cash_zero_tier_usd)
+            if bearing_usd <= 0.0:
+                return 0.0, 0.0
+            nav_factor = min(1.0, cap / self.ibkr_cash_full_rate_nav_usd)
+            eff_annual = max(0.0, bm_annual - self.ibkr_cash_spread_annual) * nav_factor
+            return (bearing_usd / cap) * (eff_annual / ppy), 0.0
+
+        if self.idle_cash_model == "tbill_etf":
+            gross_annual = max(0.0, bm_annual - self.tbill_etf_expense_ratio)
+            net_annual = gross_annual * (1.0 - self.dividend_withholding_tax_rate)
+            carry = idle_w * (net_annual / ppy)
+
+            delta_w = abs(idle_w - prev_w)
+            exec_cost_frac = 0.0
+            if delta_w > 1e-12:
+                notional = cap * delta_w
+                comm = self._commission_and_passthrough_usd(
+                    notional, share_price_usd=self.tbill_etf_share_price_usd
+                )
+                spread = notional * (self.tbill_etf_half_spread_bps * 1e-4)
+                impact = (
+                    notional
+                    * self.impact_coeff
+                    * 0.0005
+                    * math.sqrt(notional / self.tbill_etf_adv_usd)
+                )
+                exec_cost_frac = ((comm + spread + impact) * mult) / cap
+            return carry, exec_cost_frac
+
+        # idle_cash_model == "tbill_direct"
+        # Direct US Treasury bills trade in $1,000 face increments; 0% NRA withholding tax.
+        lots = math.floor(idle_usd / self.tbill_direct_min_face_usd)
+        bill_usd = lots * self.tbill_direct_min_face_usd
+        if bill_usd <= 0.0:
+            return 0.0, 0.0
+        carry = (bill_usd / cap) * (max(0.0, bm_annual) / ppy)
+        rolls_per_year = 12.0 / self.tbill_direct_roll_months
+        roll_comm = max(self.tbill_direct_min_commission_usd, bill_usd * self.tbill_direct_fee_rate)
+        amort_cost_frac = ((roll_comm * rolls_per_year * mult) / ppy) / cap
+        return carry, amort_cost_frac
 
     def leg_cost_usd(
         self,
@@ -264,16 +424,13 @@ class EtfCostModel:
         if notional == 0.0:
             return 0.0, False, False
 
-        shares = notional / px
-        raw_comm = max(self.min_commission_usd, shares * self.per_share_usd)
-        commission = min(raw_comm, self.max_commission_pct * notional)
-
+        comm_and_pt = self._commission_and_passthrough_usd(notional, share_price_usd=px)
         participation = notional / adv
         breached = participation > self.max_adv_participation
         below_min = notional < self.min_trade_notional_usd
         spread_frac = self.half_spread_bps * 1e-4
         impact_frac = self.impact_coeff * vol * math.sqrt(participation)
-        cost = (commission + notional * (spread_frac + impact_frac)) * mult
+        cost = (comm_and_pt + notional * (spread_frac + impact_frac)) * mult
         return cost, breached, below_min
 
 
@@ -298,7 +455,7 @@ class TradeLeg:
 
 @dataclass(frozen=True)
 class PeriodExecution:
-    """Per-period portfolio gross return, exposure split, funding, RF, and trade legs."""
+    """Per-period risky return, exposure split, funding, RF, optional dividend yield, and legs."""
 
     gross_return: float
     invested_weight: float
@@ -306,6 +463,7 @@ class PeriodExecution:
     risk_free_return: float = 0.0
     funding_return: float = 0.0
     legs: tuple[TradeLeg, ...] = ()
+    dividend_yield_annual: float | None = None
 
     def __post_init__(self) -> None:
         _check_finite(self.gross_return, "gross_return")
@@ -313,6 +471,8 @@ class PeriodExecution:
         _check_non_negative(self.idle_cash_weight, "idle_cash_weight")
         _check_finite(self.risk_free_return, "risk_free_return")
         _check_finite(self.funding_return, "funding_return")
+        if self.dividend_yield_annual is not None:
+            _check_non_negative(self.dividend_yield_annual, "dividend_yield_annual")
 
 
 @dataclass(frozen=True)
@@ -339,17 +499,16 @@ def simulate_cost_adjusted_returns(
     periods_per_year: float,
     cost_multiplier: float = 1.0,
 ) -> CostSimulationResult:
-    """Apply per-leg execution costs, holding drag, and idle-cash parking at `capital_usd`.
+    """Apply per-leg execution costs, holding drag, and realistic idle-cash rules at `capital_usd`.
 
-    `cost_multiplier` scales execution friction (commissions + spread + market impact) while
-    statutory withholding tax and TER remain at their structural 1x values.
+    `cost_multiplier` scales execution friction (commissions + pass-through + spread + impact +
+    idle-cash ETF/T-bill commissions) while statutory withholding tax and TER remain at 1x.
     """
     if len(executions) < 4:
         raise ValueError("executions 至少需要 4 期数据")
     cap = _check_positive(capital_usd, "capital_usd")
     ppy = _check_positive(periods_per_year, "periods_per_year")
     mult = _check_non_negative(cost_multiplier, "cost_multiplier")
-    hold_rate = cost_model.holding_drag_per_period(ppy)
 
     net_total: list[float] = []
     net_excess: list[float] = []
@@ -359,6 +518,7 @@ def simulate_cost_adjusted_returns(
     turnovers: list[float] = []
     breached_periods = 0
     below_min_legs = 0
+    prev_idle_w = 0.0
 
     for item in executions:
         period_cost_usd = 0.0
@@ -386,19 +546,29 @@ def simulate_cost_adjusted_returns(
         if period_breached:
             breached_periods += 1
 
-        exec_frac = period_cost_usd / cap
-        hold_frac = item.invested_weight * hold_rate
-        idle_frac = (
-            item.idle_cash_weight * item.risk_free_return if cost_model.park_idle_cash else 0.0
+        idle_carry, idle_exec = cost_model.idle_cash_period_effect(
+            capital_usd=cap,
+            idle_cash_weight=item.idle_cash_weight,
+            prev_idle_cash_weight=prev_idle_w,
+            risk_free_return=item.risk_free_return,
+            periods_per_year=ppy,
+            cost_multiplier=mult,
         )
-        tot_ret = item.gross_return + item.funding_return + idle_frac - exec_frac - hold_frac
+        prev_idle_w = item.idle_cash_weight
+
+        exec_frac = period_cost_usd / cap + idle_exec
+        hold_rate = cost_model.holding_drag_per_period(
+            ppy, dividend_yield_annual=item.dividend_yield_annual
+        )
+        hold_frac = item.invested_weight * hold_rate
+        tot_ret = item.gross_return + item.funding_return + idle_carry - exec_frac - hold_frac
         exc_ret = tot_ret - item.risk_free_return
 
         net_total.append(tot_ret)
         net_excess.append(exc_ret)
         exec_costs.append(exec_frac)
         hold_drags.append(hold_frac)
-        idle_rets.append(idle_frac)
+        idle_rets.append(idle_carry - idle_exec)
         turnovers.append(period_turnover)
 
     return CostSimulationResult(
@@ -470,6 +640,7 @@ class CapacityPoint:
     avg_annual_turnover: float
     avg_annual_exec_cost_drag: float
     avg_annual_holding_drag: float
+    avg_annual_idle_cash_return: float
     participation_breach_fraction: float
     below_min_notional_legs: int
     stressed_cost_multiplier: float
@@ -491,6 +662,7 @@ class CapacityPoint:
             "avg_annual_turnover": round(self.avg_annual_turnover, 6),
             "avg_annual_exec_cost_drag": round(self.avg_annual_exec_cost_drag, 6),
             "avg_annual_holding_drag": round(self.avg_annual_holding_drag, 6),
+            "avg_annual_idle_cash_return": round(self.avg_annual_idle_cash_return, 6),
             "participation_breach_fraction": round(self.participation_breach_fraction, 6),
             "below_min_notional_legs": self.below_min_notional_legs,
             "stressed_cost_multiplier": self.stressed_cost_multiplier,
@@ -507,6 +679,7 @@ class CapacityCurve:
 
     label: str
     cost_model_name: str
+    idle_cash_model: str
     dividend_withholding_tax_rate: float
     stressed_cost_multiplier: float
     sharpe_floor_used: float
@@ -521,6 +694,7 @@ class CapacityCurve:
         return {
             "label": self.label,
             "cost_model_name": self.cost_model_name,
+            "idle_cash_model": self.idle_cash_model,
             "dividend_withholding_tax_rate": self.dividend_withholding_tax_rate,
             "stressed_cost_multiplier": self.stressed_cost_multiplier,
             "sharpe_floor_used": round(self.sharpe_floor_used, 6),
@@ -539,17 +713,18 @@ class CapacityCurve:
     def format_markdown(self) -> str:
         """Render a human-readable capacity table for private-bucket research reports."""
         header = (
-            "| 资金规模 (USD) | 年化收益 | 净夏普 | t_hac | 最大回撤 | 年化执行成本 "
-            "| 年化税/费拖累 "
+            "| 资金规模 (USD) | 年化收益 | 净夏普 | t_hac | 最大回撤 | 执行成本 "
+            "| 税/费拖累 | 闲置现金净息 "
             f"| {self.stressed_cost_multiplier:g}x成本夏普 | 参与率超限 | 可行 |\n"
-            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|"
+            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|"
         )
         rows = [header]
         for p in self.points:
             rows.append(
                 f"| ${p.capital_usd:,.0f} | {p.cagr:.2%} | {p.sharpe_annual:.2f} | "
                 f"{p.t_stat_hac:.2f} | {p.max_drawdown:.2%} | {p.avg_annual_exec_cost_drag:.2%} | "
-                f"{p.avg_annual_holding_drag:.2%} | {p.stressed_sharpe_annual:.2f} | "
+                f"{p.avg_annual_holding_drag:.2%} | {p.avg_annual_idle_cash_return:.2%} | "
+                f"{p.stressed_sharpe_annual:.2f} | "
                 f"{p.participation_breach_fraction:.1%} | {'是' if p.viable else '否'} |"
             )
         if self.optimal_capital_range_usd is None:
@@ -561,8 +736,26 @@ class CapacityCurve:
             "无" if self.min_viable_capital_usd is None else f"${self.min_viable_capital_usd:,.0f}"
         )
         max_txt = "无" if self.max_capacity_usd is None else f"${self.max_capacity_usd:,.0f}"
-        summary = f"最小可行本金：{min_txt}｜最佳资金区间：{opt_txt}｜最大容量上限：{max_txt}"
+        summary = (
+            f"闲置现金口径：{self.idle_cash_model}｜最小可行本金：{min_txt}"
+            f"｜最佳资金区间：{opt_txt}｜最大容量上限：{max_txt}"
+        )
         return "\n".join([*rows, "", summary])
+
+
+def _contiguous_segment_containing_peak(points: Sequence[CapacityPoint]) -> list[CapacityPoint]:
+    """Return the single contiguous viable segment containing the highest-Sharpe viable point."""
+    viable_indices = [i for i, p in enumerate(points) if p.viable]
+    if not viable_indices:
+        return []
+    peak_idx = max(viable_indices, key=lambda i: points[i].sharpe_annual)
+    lo = peak_idx
+    while lo > 0 and points[lo - 1].viable:
+        lo -= 1
+    hi = peak_idx
+    while hi + 1 < len(points) and points[hi + 1].viable:
+        hi += 1
+    return list(points[lo : hi + 1])
 
 
 def build_capacity_curve(
@@ -578,19 +771,20 @@ def build_capacity_curve(
     optimal_retention_ratio: float = 0.90,
     capacity_ceiling_sharpe_fraction: float = 0.50,
     max_participation_breach_fraction: float = 0.0,
+    enforce_min_trade_notional: bool = True,
     label: str = "",
 ) -> CapacityCurve:
     """Evaluate base (1x) and stressed (e.g. 2x) net metrics across `capital_grid_usd`.
 
-    Landmarks (Decision 0009 & protocol §8):
+    Landmarks (Decision 0009, protocol §8, Model B S5):
     - `sharpe_floor_used`: `capacity_ceiling_sharpe_fraction * sharpe_hurdle` when an explicit
       E2 `sharpe_hurdle` is provided, otherwise `capacity_ceiling_sharpe_fraction * peak_sharpe`.
     - A grid point is `viable` iff `sharpe_annual > 0`, `sharpe_annual >= sharpe_floor_used`,
-      `stressed_cumulative_return > 0`, and participation breaches stay within cap.
-    - `min_viable_capital_usd`: smallest viable capital (left floor, governed by fixed fees).
-    - `max_capacity_usd`: largest viable capital (right ceiling, governed by market impact & ADV).
-    - `optimal_capital_range_usd`: `(lo, hi)` spanning viable grid points achieving at least
-      `optimal_retention_ratio * peak_sharpe_annual`.
+      `stressed_cumulative_return > 0`, participation breaches stay within cap, and (when
+      `enforce_min_trade_notional=True`) zero legs fall below exchange minimum trade notional.
+    - All three landmarks (`min_viable_capital_usd`, `optimal_capital_range_usd`,
+      `max_capacity_usd`) are restricted to the single contiguous viable segment containing the
+      highest-Sharpe viable point (never bridging across non-viable holes).
     """
     if len(executions) < 4:
         raise ValueError("executions 至少需要 4 期数据")
@@ -608,6 +802,8 @@ def build_capacity_curve(
         raise ValueError("capacity_ceiling_sharpe_fraction 必须在 (0, 1] 之间")
     if not (0.0 <= max_participation_breach_fraction <= 1.0):
         raise ValueError("max_participation_breach_fraction 必须在 [0, 1] 之间")
+    if type(enforce_min_trade_notional) is not bool:
+        raise ValueError("enforce_min_trade_notional 必须是布尔值")
     if sharpe_hurdle is not None:
         _check_positive(sharpe_hurdle, "sharpe_hurdle")
 
@@ -661,6 +857,7 @@ def build_capacity_curve(
                 "avg_annual_turnover": (sum(base_sim.turnovers) / n) * ppy,
                 "avg_annual_exec_cost_drag": (sum(base_sim.exec_cost_returns) / n) * ppy,
                 "avg_annual_holding_drag": (sum(base_sim.holding_drag_returns) / n) * ppy,
+                "avg_annual_idle_cash_return": (sum(base_sim.idle_cash_returns) / n) * ppy,
                 "participation_breach_fraction": base_sim.participation_breached_periods / n,
                 "below_min_notional_legs": base_sim.below_min_notional_legs,
                 "stressed_sharpe_annual": stress_eval.sharpe_annual,
@@ -669,13 +866,14 @@ def build_capacity_curve(
             }
         )
 
-    # Determine peak Sharpe among ADV-compliant points (or all points if none comply).
-    adv_ok = [
+    # Determine peak Sharpe among executable (ADV & min-notional compliant) points.
+    exec_ok = [
         r
         for r in raw_rows
         if float(r["participation_breach_fraction"]) <= max_participation_breach_fraction
+        and (not enforce_min_trade_notional or int(r["below_min_notional_legs"]) == 0)
     ]
-    peak_pool = adv_ok if adv_ok else raw_rows
+    peak_pool = exec_ok if exec_ok else raw_rows
     best_row = max(peak_pool, key=lambda r: float(r["sharpe_annual"]))
     peak_sharpe = float(best_row["sharpe_annual"])
     peak_cap = float(best_row["capital_usd"]) if peak_sharpe > 0.0 else None
@@ -690,11 +888,13 @@ def build_capacity_curve(
         sr = float(r["sharpe_annual"])
         stress_cum = float(r["stressed_cumulative_return"])
         part_frac = float(r["participation_breach_fraction"])
+        below_min = int(r["below_min_notional_legs"])
         viable = (
             sr > 0.0
             and sr >= sharpe_floor
             and stress_cum > 0.0
             and part_frac <= max_participation_breach_fraction
+            and (not enforce_min_trade_notional or below_min == 0)
         )
         points.append(
             CapacityPoint(
@@ -709,8 +909,9 @@ def build_capacity_curve(
                 avg_annual_turnover=float(r["avg_annual_turnover"]),
                 avg_annual_exec_cost_drag=float(r["avg_annual_exec_cost_drag"]),
                 avg_annual_holding_drag=float(r["avg_annual_holding_drag"]),
+                avg_annual_idle_cash_return=float(r["avg_annual_idle_cash_return"]),
                 participation_breach_fraction=part_frac,
-                below_min_notional_legs=int(r["below_min_notional_legs"]),
+                below_min_notional_legs=below_min,
                 stressed_cost_multiplier=stress_mult,
                 stressed_sharpe_annual=float(r["stressed_sharpe_annual"]),
                 stressed_cagr=float(r["stressed_cagr"]),
@@ -719,14 +920,20 @@ def build_capacity_curve(
             )
         )
 
-    viable_pts = [p for p in points if p.viable]
-    if viable_pts:
-        min_viable = viable_pts[0].capital_usd
-        max_cap = viable_pts[-1].capital_usd
-        best_viable_sr = max(p.sharpe_annual for p in viable_pts)
-        opt_cut = best_viable_sr * optimal_retention_ratio
-        opt_pts = [p for p in viable_pts if p.sharpe_annual >= opt_cut - 1e-12]
-        opt_range: tuple[float, float] | None = (opt_pts[0].capital_usd, opt_pts[-1].capital_usd)
+    seg = _contiguous_segment_containing_peak(points)
+    if seg:
+        min_viable = seg[0].capital_usd
+        max_cap = seg[-1].capital_usd
+        peak_in_seg_idx = max(range(len(seg)), key=lambda i: seg[i].sharpe_annual)
+        best_viable_sr = seg[peak_in_seg_idx].sharpe_annual
+        opt_cut = best_viable_sr * optimal_retention_ratio - 1e-12
+        lo_opt = peak_in_seg_idx
+        while lo_opt > 0 and seg[lo_opt - 1].sharpe_annual >= opt_cut:
+            lo_opt -= 1
+        hi_opt = peak_in_seg_idx
+        while hi_opt + 1 < len(seg) and seg[hi_opt + 1].sharpe_annual >= opt_cut:
+            hi_opt += 1
+        opt_range: tuple[float, float] | None = (seg[lo_opt].capital_usd, seg[hi_opt].capital_usd)
     else:
         min_viable = None
         max_cap = None
@@ -735,6 +942,7 @@ def build_capacity_curve(
     return CapacityCurve(
         label=label,
         cost_model_name=cost_model.name,
+        idle_cash_model=cost_model.idle_cash_model,
         dividend_withholding_tax_rate=cost_model.dividend_withholding_tax_rate,
         stressed_cost_multiplier=stress_mult,
         sharpe_floor_used=sharpe_floor,
@@ -744,6 +952,117 @@ def build_capacity_curve(
         optimal_capital_range_usd=opt_range,
         max_capacity_usd=max_cap,
         points=tuple(points),
+    )
+
+
+@dataclass(frozen=True)
+class U2CapacitySuite:
+    """Complete U2 ETF capacity report across all 3 idle-cash models (Model B Round-17 B1).
+
+    Always reports `ibkr_cash`, `tbill_etf`, and `tbill_direct` side-by-side. For small
+    capital (`< small_cap_conservative_threshold_usd`, default `$10,000`), the headline
+    `conservative_min_viable_capital_usd` uses the most conservative of the three models.
+    """
+
+    label: str
+    dividend_withholding_tax_rate: float
+    small_cap_conservative_threshold_usd: float
+    curves: dict[str, CapacityCurve]
+    conservative_min_viable_capital_usd: float | None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "label": self.label,
+            "dividend_withholding_tax_rate": self.dividend_withholding_tax_rate,
+            "small_cap_conservative_threshold_usd": self.small_cap_conservative_threshold_usd,
+            "conservative_min_viable_capital_usd": self.conservative_min_viable_capital_usd,
+            "curves": {k: v.to_dict() for k, v in self.curves.items()},
+        }
+
+    def format_markdown(self) -> str:
+        cons_txt = (
+            "无"
+            if self.conservative_min_viable_capital_usd is None
+            else f"${self.conservative_min_viable_capital_usd:,.0f}"
+        )
+        blocks = [
+            f"### {self.label or 'U2 ETF 容量曲线三口径汇总'}"
+            f"（股息预扣税 {self.dividend_withholding_tax_rate:.0%}）",
+            f"小资金（< ${self.small_cap_conservative_threshold_usd:,.0f}）"
+            f"最保守最小可行本金：**{cons_txt}**",
+            "",
+        ]
+        for mode in U2_IDLE_CASH_MODELS:
+            if mode in self.curves:
+                blocks.append(f"#### 口径：`{mode}`")
+                blocks.append(self.curves[mode].format_markdown())
+                blocks.append("")
+        return "\n".join(blocks).strip()
+
+
+def build_u2_capacity_suite(
+    executions: Sequence[PeriodExecution],
+    base_model: EtfCostModel,
+    *,
+    periods_per_year: float,
+    capital_grid_usd: Sequence[float] = DEFAULT_CAPITAL_GRID_USD,
+    stressed_cost_multiplier: float = 2.0,
+    trials: int = 1,
+    ewc_nu: int | None = 12,
+    sharpe_hurdle: float | None = None,
+    small_cap_conservative_threshold_usd: float = 10_000.0,
+    label: str = "",
+) -> U2CapacitySuite:
+    """Evaluate a U2 ETF strategy across all three idle-cash models (`ibkr_cash/tbill_etf/direct`).
+
+    For capital strictly below `small_cap_conservative_threshold_usd` (`$10,000`), a capital point
+    only qualifies for `conservative_min_viable_capital_usd` if ALL three idle-cash models judge
+    it viable; at or above `$10,000`, `ibkr_cash` / best available viable floor applies.
+    """
+    thresh = _check_positive(
+        small_cap_conservative_threshold_usd, "small_cap_conservative_threshold_usd"
+    )
+    curves: dict[str, CapacityCurve] = {}
+    for mode in U2_IDLE_CASH_MODELS:
+        curves[mode] = build_capacity_curve(
+            executions,
+            base_model.with_idle_cash_model(mode),
+            periods_per_year=periods_per_year,
+            capital_grid_usd=capital_grid_usd,
+            stressed_cost_multiplier=stressed_cost_multiplier,
+            trials=trials,
+            ewc_nu=ewc_nu,
+            sharpe_hurdle=sharpe_hurdle,
+            label=f"{label} [{mode}]".strip(),
+        )
+
+    # Below $10,000: require ALL 3 idle-cash models' contiguous peak segments to cover `cap`.
+    # At or above $10,000: accept earliest `cap` covered by any model's contiguous peak segment.
+    grid = [p.capital_usd for p in curves[U2_IDLE_CASH_MODELS[0]].points]
+
+    def _in_peak_segment(curve: CapacityCurve, cap: float) -> bool:
+        return (
+            curve.min_viable_capital_usd is not None
+            and curve.max_capacity_usd is not None
+            and curve.min_viable_capital_usd <= cap <= curve.max_capacity_usd
+        )
+
+    conservative_min: float | None = None
+    for cap in grid:
+        if cap < thresh:
+            if all(_in_peak_segment(curves[m], cap) for m in U2_IDLE_CASH_MODELS):
+                conservative_min = cap
+                break
+        elif any(_in_peak_segment(curves[m], cap) for m in U2_IDLE_CASH_MODELS):
+            conservative_min = cap
+            break
+
+    return U2CapacitySuite(
+        label=label,
+        dividend_withholding_tax_rate=base_model.dividend_withholding_tax_rate,
+        small_cap_conservative_threshold_usd=thresh,
+        curves=curves,
+        conservative_min_viable_capital_usd=conservative_min,
     )
 
 
@@ -765,6 +1084,7 @@ def build_simple_capacity_curve(
     trials: int = 1,
     ewc_nu: int | None = 12,
     sharpe_hurdle: float | None = None,
+    enforce_min_trade_notional: bool = True,
     label: str = "",
 ) -> CapacityCurve:
     """Convenience wrapper building a `CapacityCurve` from aggregate gross returns & turnovers."""
@@ -819,6 +1139,7 @@ def build_simple_capacity_curve(
         trials=trials,
         ewc_nu=ewc_nu,
         sharpe_hurdle=sharpe_hurdle,
+        enforce_min_trade_notional=enforce_min_trade_notional,
         label=label,
     )
 
@@ -835,17 +1156,17 @@ def compare_etf_tax_regimes(
     ewc_nu: int | None = 12,
     sharpe_hurdle: float | None = None,
     label: str = "",
-) -> dict[str, CapacityCurve]:
-    """Compare U2 ETF capacity curves across dividend tax regimes (default 0% vs 30%)."""
+) -> dict[str, U2CapacitySuite]:
+    """Compare U2 ETF capacity suites (all 3 idle-cash models) across 0% vs 30% dividend tax."""
     if not tax_rates:
         raise ValueError("tax_rates 不能为空")
-    out: dict[str, CapacityCurve] = {}
+    out: dict[str, U2CapacitySuite] = {}
     for rate in tax_rates:
         r = _check_non_negative(rate, "tax_rate")
         pct = round(r * 100)
         key = f"tax_{pct}pct"
         sub_label = f"{label} ({pct}% dividend tax)".strip()
-        out[key] = build_capacity_curve(
+        out[key] = build_u2_capacity_suite(
             executions,
             base_model.with_tax_rate(r),
             periods_per_year=periods_per_year,

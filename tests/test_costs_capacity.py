@@ -1,4 +1,4 @@
-"""Tests for G4 dual-end transaction costs, tax drag, and capacity curves (Decision 0044)."""
+"""Tests for G4 dual-end costs, realistic IBKR idle cash, tax drag, and capacity curves."""
 
 from __future__ import annotations
 
@@ -10,17 +10,18 @@ import pytest
 from sqp.research import costs
 
 
-def test_ibkr_tiered_and_fixed_commission_edge_cases():
+def test_ibkr_tiered_and_fixed_commission_and_passthrough_fees():
     tiered = costs.EtfCostModel.ibkr_pro_tiered(
         half_spread_bps=0.0,
         dividend_withholding_tax_rate=0.0,
     )
-    # Remove impact to verify exact IBKR commission formula first.
     tiered_pure = costs.EtfCostModel(
         commission_plan="ibkr_pro_tiered",
         per_share_usd=0.0035,
         min_commission_usd=0.35,
         max_commission_pct=0.01,
+        pass_through_per_share_usd=0.0,
+        pass_through_bps=0.0,
         half_spread_bps=0.0,
         impact_coeff=0.0,
         dividend_withholding_tax_rate=0.0,
@@ -30,6 +31,8 @@ def test_ibkr_tiered_and_fixed_commission_edge_cases():
         per_share_usd=0.005,
         min_commission_usd=1.00,
         max_commission_pct=0.01,
+        pass_through_per_share_usd=0.0,
+        pass_through_bps=0.0,
         half_spread_bps=0.0,
         impact_coeff=0.0,
         dividend_withholding_tax_rate=0.0,
@@ -63,10 +66,131 @@ def test_ibkr_tiered_and_fixed_commission_edge_cases():
     )
     assert math.isclose(c_t100k, 3.50, abs_tol=1e-12)
     assert math.isclose(c_f100k, 5.00, abs_tol=1e-12)
-    assert tiered.name == "u2_ibkr_pro_tiered_tax0pct"
+
+    # S3: IBKR Pro Tiered includes NSCC/DTC ($0.0002/sh) + 0.25 bps pass-through fees.
+    tiered_pt = costs.EtfCostModel.ibkr_pro_tiered(
+        half_spread_bps=0.0,
+        dividend_withholding_tax_rate=0.0,
+    )
+    tiered_pt_no_impact = costs.EtfCostModel(
+        commission_plan="ibkr_pro_tiered",
+        per_share_usd=0.0035,
+        min_commission_usd=0.35,
+        max_commission_pct=0.01,
+        pass_through_per_share_usd=0.0002,
+        pass_through_bps=0.25,
+        half_spread_bps=0.0,
+        impact_coeff=0.0,
+    )
+    c_pt, _, _ = tiered_pt_no_impact.leg_cost_usd(
+        100_000.0, daily_vol=0.01, adv_usd=1e9, share_price_usd=100.0
+    )
+    # $3.50 + 1000 * $0.0002 ($0.20) + $100k * 0.25e-4 ($2.50) = $6.20
+    assert math.isclose(c_pt, 6.20, abs_tol=1e-12)
+    assert tiered.name == "u2_ibkr_pro_tiered_ibkr_cash_tax0pct"
+    assert tiered_pt.pass_through_per_share_usd == 0.0002
 
 
-def test_crypto_cost_model_taker_maker_impact_and_adv_ceiling():
+def test_b1_idle_cash_four_capital_points_exact_rules():
+    """Model B Round-17 B1: exact idle-cash returns at $1k, $3k, $10k, $100k across all 3 modes."""
+    n = 252
+    bm_annual = 0.04
+    rf_daily = bm_annual / n
+    # 100% idle cash for 1 full year (252 trading days).
+    execs_100 = [
+        costs.PeriodExecution(
+            gross_return=0.0,
+            invested_weight=0.0,
+            idle_cash_weight=1.0,
+            risk_free_return=rf_daily,
+            legs=(),
+        )
+        for _ in range(n)
+    ]
+
+    # 1) ibkr_cash: <= $10,000 earns 0%; > $10,000 earns (BM - 0.5%) * min(1, NAV / $100,000).
+    m_cash = costs.EtfCostModel.ibkr_pro_tiered(
+        idle_cash_model="ibkr_cash", dividend_withholding_tax_rate=0.30
+    )
+    for small_cap in (1_000.0, 3_000.0, 10_000.0):
+        sim = costs.simulate_cost_adjusted_returns(
+            execs_100, m_cash, capital_usd=small_cap, periods_per_year=252.0
+        )
+        assert math.isclose(sum(sim.idle_cash_returns), 0.0, abs_tol=1e-12)
+        assert math.isclose(sum(sim.net_total_returns), 0.0, abs_tol=1e-12)
+
+    # At $100,000: $90,000 bears (4.0% - 0.5%) * 1.0 = 3.5% => 0.90 * 3.5% = 3.15%/yr.
+    sim_100k = costs.simulate_cost_adjusted_returns(
+        execs_100, m_cash, capital_usd=100_000.0, periods_per_year=252.0
+    )
+    assert math.isclose(sum(sim_100k.idle_cash_returns), 0.90 * 0.035, rel_tol=1e-12)
+
+    # At $50,000: $40,000 bears 3.5% * (50k/100k = 0.5) = 1.75% => 0.80 * 1.75% = 1.40%/yr.
+    sim_50k = costs.simulate_cost_adjusted_returns(
+        execs_100, m_cash, capital_usd=50_000.0, periods_per_year=252.0
+    )
+    assert math.isclose(sum(sim_50k.idle_cash_returns), 0.80 * 0.035 * 0.5, rel_tol=1e-12)
+
+    # 2) tbill_direct: 0% withholding tax, $1,000 min face, quarterly $5 min commission amortized.
+    m_dir = costs.EtfCostModel.ibkr_pro_tiered(
+        idle_cash_model="tbill_direct", dividend_withholding_tax_rate=0.30
+    )
+    # $1,000 -> 1 bill ($1,000), gross 4.0% - (4 * $5 / $1,000 = 2.0%) = 2.0%/yr.
+    sim_d1k = costs.simulate_cost_adjusted_returns(
+        execs_100, m_dir, capital_usd=1_000.0, periods_per_year=252.0
+    )
+    assert math.isclose(sum(sim_d1k.idle_cash_returns), 0.04 - 0.02, rel_tol=1e-12)
+    # $3,000 -> 3 bills, gross 4.0% - (4 * $5 / $3,000) = 4.0% - 0.6667% = 3.3333%/yr.
+    sim_d3k = costs.simulate_cost_adjusted_returns(
+        execs_100, m_dir, capital_usd=3_000.0, periods_per_year=252.0
+    )
+    assert math.isclose(sum(sim_d3k.idle_cash_returns), 0.04 - (20.0 / 3_000.0), rel_tol=1e-12)
+    # $10,000 -> 10 bills, gross 4.0% - (20 / 10,000 = 0.2%) = 3.8%/yr.
+    sim_d10k = costs.simulate_cost_adjusted_returns(
+        execs_100, m_dir, capital_usd=10_000.0, periods_per_year=252.0
+    )
+    assert math.isclose(sum(sim_d10k.idle_cash_returns), 0.04 - 0.002, rel_tol=1e-12)
+    # $100,000 -> 100 bills, gross 4.0% - (20 / 100,000 = 0.02%) = 3.98%/yr.
+    sim_d100k = costs.simulate_cost_adjusted_returns(
+        execs_100, m_dir, capital_usd=100_000.0, periods_per_year=252.0
+    )
+    assert math.isclose(sum(sim_d100k.idle_cash_returns), 0.04 - 0.0002, rel_tol=1e-12)
+    # Sub-$1,000 idle cash ($640 on a $1,000 account at 64% idle) cannot buy a T-bill -> 0%!
+    execs_64 = [
+        costs.PeriodExecution(0.0, 0.36, idle_cash_weight=0.64, risk_free_return=rf_daily)
+        for _ in range(n)
+    ]
+    sim_sub1k = costs.simulate_cost_adjusted_returns(
+        execs_64, m_dir, capital_usd=1_000.0, periods_per_year=252.0
+    )
+    assert math.isclose(sum(sim_sub1k.idle_cash_returns), 0.0, abs_tol=1e-12)
+
+    # 3) tbill_etf: deducts TER (9 bps), selected withholding tax (0% vs 30%), and trade commission.
+    m_etf0 = costs.EtfCostModel.ibkr_pro_tiered(
+        idle_cash_model="tbill_etf", dividend_withholding_tax_rate=0.0
+    )
+    m_etf30 = m_etf0.with_tax_rate(0.30)
+    sim_e0_1k = costs.simulate_cost_adjusted_returns(
+        execs_100, m_etf0, capital_usd=1_000.0, periods_per_year=252.0
+    )
+    sim_e30_1k = costs.simulate_cost_adjusted_returns(
+        execs_100, m_etf30, capital_usd=1_000.0, periods_per_year=252.0
+    )
+    sim_e30_100k = costs.simulate_cost_adjusted_returns(
+        execs_100, m_etf30, capital_usd=100_000.0, periods_per_year=252.0
+    )
+    # 0% tax strictly beats 30% tax by 30% * (4.0% - 0.09%) = 1.173%/yr.
+    assert math.isclose(
+        sum(sim_e0_1k.idle_cash_returns) - sum(sim_e30_1k.idle_cash_returns),
+        0.30 * (0.04 - 0.0009),
+        rel_tol=1e-9,
+    )
+    # $1k pays higher percentage entry commission than $100k on the initial buy into T-bill ETF.
+    assert sum(sim_e30_100k.idle_cash_returns) > sum(sim_e30_1k.idle_cash_returns)
+    assert sum(sim_e30_1k.exec_cost_returns) > 0.0
+
+
+def test_crypto_cost_model_taker_maker_impact_adv_and_min_notional_s5():
     taker = costs.CryptoCostModel()
     maker = costs.CryptoCostModel(use_maker=True)
 
@@ -79,7 +203,6 @@ def test_crypto_cost_model_taker_maker_impact_and_adv_ceiling():
     c_m, _, _ = maker.leg_cost_usd(100_000.0, daily_vol=0.03, adv_usd=10_000_000.0)
     assert not br_t and not low_t
     assert c_m < c_t
-    # Exact check: 100k * (0.0007 + 0.15 * 0.03 * sqrt(0.01)) = 100k * (0.0007 + 0.00045) = $115
     assert math.isclose(c_t, 115.0, rel_tol=1e-12)
 
     # 2x cost multiplier doubles execution friction exactly.
@@ -92,65 +215,80 @@ def test_crypto_cost_model_taker_maker_impact_and_adv_ceiling():
     _, br_big, _ = taker.leg_cost_usd(600_000.0, daily_vol=0.03, adv_usd=10_000_000.0)
     assert br_big is True
 
+    # S5: $1,000 crypto account with 0.5% trade leg ($5 < $10 min) MUST be marked non-viable!
+    rng = random.Random(31)
+    execs = [
+        costs.PeriodExecution(
+            gross_return=0.002 + rng.gauss(0.0, 0.005),
+            invested_weight=0.5,
+            legs=(costs.TradeLeg(0.005, adv_usd=50_000_000.0, daily_vol=0.03),)
+            if i % 7 == 0
+            else (),
+        )
+        for i in range(120)
+    ]
+    curve = costs.build_capacity_curve(
+        execs,
+        taker,
+        periods_per_year=365.0,
+        capital_grid_usd=(1_000.0, 10_000.0),
+        enforce_min_trade_notional=True,
+    )
+    assert curve.points[0].below_min_notional_legs > 0
+    assert curve.points[0].viable is False
+    assert curve.points[1].below_min_notional_legs == 0
+    assert curve.points[1].viable is True
+    assert curve.min_viable_capital_usd == 10_000.0
 
-def test_etf_dividend_tax_0_vs_30_and_idle_cash_tbill_parking():
+
+def test_etf_dividend_tax_0_vs_30_and_s4_per_period_dividend_yield():
     n = 252
     rf_daily = 0.04 / 252.0
-    # 50% invested in ETF earning +10% ann, 50% idle cash parked in T-bills.
-    execs = [
+    # S4: gold slot (0% div yield) vs bond slot (4% div yield).
+    execs_gold = [
         costs.PeriodExecution(
             gross_return=0.50 * (0.10 / 252.0),
             invested_weight=0.50,
             idle_cash_weight=0.50,
             risk_free_return=rf_daily,
-            legs=(),
+            dividend_yield_annual=0.0,
+        )
+        for _ in range(n)
+    ]
+    execs_bond = [
+        costs.PeriodExecution(
+            gross_return=0.50 * (0.10 / 252.0),
+            invested_weight=0.50,
+            idle_cash_weight=0.50,
+            risk_free_return=rf_daily,
+            dividend_yield_annual=0.04,
         )
         for _ in range(n)
     ]
 
-    m0 = costs.EtfCostModel.ibkr_pro_tiered(
-        dividend_withholding_tax_rate=0.0,
-        dividend_yield_annual=0.014,
-        park_idle_cash=True,
+    m30 = costs.EtfCostModel.ibkr_pro_tiered(
+        dividend_withholding_tax_rate=0.30,
+        idle_cash_model="ibkr_cash",
     )
-    m30 = m0.with_tax_rate(0.30)
-    m0_nopark = costs.EtfCostModel.ibkr_pro_tiered(
-        dividend_withholding_tax_rate=0.0,
-        dividend_yield_annual=0.014,
-        park_idle_cash=False,
+    sim_gold = costs.simulate_cost_adjusted_returns(
+        execs_gold, m30, capital_usd=100_000.0, periods_per_year=252.0
     )
-
-    sim0 = costs.simulate_cost_adjusted_returns(
-        execs, m0, capital_usd=100_000.0, periods_per_year=252.0
+    sim_bond = costs.simulate_cost_adjusted_returns(
+        execs_bond, m30, capital_usd=100_000.0, periods_per_year=252.0
     )
-    sim30 = costs.simulate_cost_adjusted_returns(
-        execs, m30, capital_usd=100_000.0, periods_per_year=252.0
-    )
-    sim_np = costs.simulate_cost_adjusted_returns(
-        execs, m0_nopark, capital_usd=100_000.0, periods_per_year=252.0
-    )
-
-    # Annual holding drag difference = 0.50 invested * 0.014 div * 0.30 tax = 0.0021 (21 bps/yr).
-    drag_diff = sum(sim30.holding_drag_returns) - sum(sim0.holding_drag_returns)
-    assert math.isclose(drag_diff, 0.50 * 0.014 * 0.30, rel_tol=1e-12)
-    assert sum(sim0.net_total_returns) > sum(sim30.net_total_returns)
-
-    # Idle-cash T-bill parking adds exactly 0.50 * 4% = 2.0%/yr.
-    park_diff = sum(sim0.net_total_returns) - sum(sim_np.net_total_returns)
-    assert math.isclose(park_diff, 0.50 * 0.04, rel_tol=1e-12)
+    assert math.isclose(sum(sim_gold.holding_drag_returns), 0.0, abs_tol=1e-12)
+    # 0.50 invested * 4.0% div yield * 30% tax = 0.60%/yr.
+    assert math.isclose(sum(sim_bond.holding_drag_returns), 0.50 * 0.04 * 0.30, rel_tol=1e-12)
 
 
-def test_inverted_u_capacity_curve_small_cap_floor_and_large_cap_ceiling():
-    """Fixed commissions create a left floor and market impact/ADV creates a right ceiling."""
+def test_inverted_u_capacity_curve_and_u2_three_idle_cash_suite():
+    """Verify left fee floor, right impact/ADV ceiling, and all 3 U2 idle-cash models."""
     rng = random.Random(123)
-    n = 504  # 2 trading years
+    n = 504
     execs: list[costs.PeriodExecution] = []
-    # Strategy trades 4 ETF legs weekly (every 5 trading days), modest gross alpha (~8%/yr, 8% vol).
     for i in range(n):
         gross = 0.08 / 252.0 + rng.gauss(0.0, 0.08 / math.sqrt(252.0))
         if i % 5 == 0:
-            # 4 legs of 5% weight each on $20M ADV ETFs: $1k pays heavy fixed fee drag,
-            # while $10M-$50M hit square-root impact and the 5% ADV ceiling.
             legs = tuple(
                 costs.TradeLeg(
                     weight_delta=0.05,
@@ -175,31 +313,23 @@ def test_inverted_u_capacity_curve_small_cap_floor_and_large_cap_ceiling():
     model = costs.EtfCostModel.ibkr_pro_fixed(
         dividend_withholding_tax_rate=0.30,
         half_spread_bps=1.0,
+        idle_cash_model="ibkr_cash",
     )
-    curve = costs.build_capacity_curve(
+    grid = (1_000.0, 3_000.0, 10_000.0, 100_000.0, 1_000_000.0, 10_000_000.0, 50_000_000.0)
+    suite = costs.build_u2_capacity_suite(
         execs,
         model,
         periods_per_year=252.0,
-        capital_grid_usd=(
-            1_000.0,
-            3_000.0,
-            10_000.0,
-            100_000.0,
-            1_000_000.0,
-            10_000_000.0,
-            50_000_000.0,
-        ),
+        capital_grid_usd=grid,
         label="Synthetic U2 Test",
     )
-
+    assert set(suite.curves) == {"ibkr_cash", "tbill_etf", "tbill_direct"}
+    curve = suite.curves["ibkr_cash"]
     by_cap = {p.capital_usd: p for p in curve.points}
-    # Left floor: $1,000 pays $0.50/leg (1% cap) * 4 legs = ~10%/yr drag -> NOT viable!
     assert by_cap[1_000.0].viable is False
-    # Mid-cap sweet spot: $100k is cleanly viable with much higher Sharpe than both ends.
     assert by_cap[100_000.0].viable is True
     assert by_cap[100_000.0].sharpe_annual > by_cap[1_000.0].sharpe_annual
     assert by_cap[100_000.0].sharpe_annual > by_cap[50_000_000.0].sharpe_annual
-    # Right ceiling: $50M breaches 5% ADV (5% * $50M = $2.5M > $1M = 5% of $20M ADV) -> NOT viable!
     assert by_cap[50_000_000.0].participation_breach_fraction > 0.0
     assert by_cap[50_000_000.0].viable is False
 
@@ -208,12 +338,14 @@ def test_inverted_u_capacity_curve_small_cap_floor_and_large_cap_ceiling():
     assert curve.optimal_capital_range_usd is not None
     opt_lo, opt_hi = curve.optimal_capital_range_usd
     assert curve.min_viable_capital_usd <= opt_lo <= opt_hi <= curve.max_capacity_usd
+    assert suite.conservative_min_viable_capital_usd is not None
+    assert suite.conservative_min_viable_capital_usd >= curve.min_viable_capital_usd or (
+        suite.conservative_min_viable_capital_usd >= 10_000.0
+    )
 
-    # Serialization & markdown formatting work cleanly.
-    payload = curve.to_dict()
-    assert payload["min_viable_capital_usd"] == curve.min_viable_capital_usd
-    md = curve.format_markdown()
-    assert "最小可行本金" in md and "最佳资金区间" in md and "最大容量上限" in md
+    md = suite.format_markdown()
+    assert "ibkr_cash" in md and "tbill_etf" in md and "tbill_direct" in md
+    assert "最保守最小可行本金" in md
 
 
 def test_compare_etf_tax_regimes_and_simple_capacity_curve():
@@ -250,7 +382,10 @@ def test_compare_etf_tax_regimes_and_simple_capacity_curve():
         capital_grid_usd=(10_000.0, 100_000.0),
     )
     assert set(compared) == {"tax_0pct", "tax_30pct"}
-    assert compared["tax_0pct"].points[1].cagr > compared["tax_30pct"].points[1].cagr
+    assert (
+        compared["tax_0pct"].curves["ibkr_cash"].points[1].cagr
+        > compared["tax_30pct"].curves["ibkr_cash"].points[1].cagr
+    )
 
 
 def test_compute_cagr_and_max_drawdown_handles_wipeout():
