@@ -41,7 +41,7 @@ from pathlib import Path
 from sqp import ledger, storage
 from sqp.data.pit import MAIN as ORIGIN_MAIN_REF
 from sqp.data.pit import _on_main
-from sqp.research import calendar, trials, verdict
+from sqp.research import calendar, calibration, trials, verdict
 from sqp.storage import LocalStore, Store
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -126,6 +126,41 @@ def _parse_float_list(raw: object, label: str, expected_len: int | None = None) 
     return out
 
 
+def _reject_near_clone_intra_peers(
+    primary: Sequence[float],
+    intra_peers: Sequence[Sequence[float]],
+    *,
+    max_corr: float = 1.0 - 1e-6,
+    exc_cls: type[Exception] = ValueError,
+) -> None:
+    """Short-term tripwire (Model B Round-17 S1): reject forged near-clone intra-card peers.
+
+    Blocks attacks such as `arm = primary - 1e-9` that would collapse CSCV PBO to 0 and
+    deflate `N_eff` toward 1.
+    """
+    n = len(primary)
+    if n < 3 or not intra_peers:
+        return
+    p_mean = sum(primary) / n
+    p_c = [v - p_mean for v in primary]
+    p_ss = sum(x * x for x in p_c)
+    if p_ss <= 1e-24 * n * max(1.0, p_mean * p_mean):
+        return
+    p_norm = math.sqrt(p_ss)
+    for idx, arm in enumerate(intra_peers):
+        a_mean = sum(arm) / n
+        a_c = [v - a_mean for v in arm]
+        a_ss = sum(x * x for x in a_c)
+        if a_ss <= 1e-24 * n * max(1.0, a_mean * a_mean):
+            continue
+        corr = math.sumprod(p_c, a_c) / (p_norm * math.sqrt(a_ss))
+        if corr > max_corr:
+            raise exc_cls(
+                f"第 {idx} 条卡内同族臂与主序列相关系数过高（{corr:.8f} > {max_corr:.6f}），"
+                "拒绝疑似伪造的近似克隆同族臂（模型 B S1 绊线）"
+            )
+
+
 def prepare_adjudication_inputs(
     adjudication_raw: dict,
     *,
@@ -190,10 +225,14 @@ def prepare_adjudication_inputs(
     pbo_raw = adjudication_raw.get("pbo")
     if pbo_raw is None:
         pbo_val: float | None = None
-    elif type(pbo_raw) in (int, float) and math.isfinite(float(pbo_raw)):
+    elif (
+        type(pbo_raw) in (int, float)
+        and math.isfinite(float(pbo_raw))
+        and 0.0 <= float(pbo_raw) <= 1.0
+    ):
         pbo_val = float(pbo_raw)
     else:
-        raise ValueError("Outcome.adjudication.pbo 必须是有限数字或 None")
+        raise ValueError("Outcome.adjudication.pbo 必须是 [0, 1] 之间的有限数字或 None")
 
     if basis == "excess_over_risk_free":
         if "returns" in adjudication_raw or "stressed_cost_returns" in adjudication_raw:
@@ -245,6 +284,13 @@ def prepare_adjudication_inputs(
                     tuple(v - rf_i for v, rf_i in zip(arm_vals, rf.returns, strict=True))
                 )
 
+        eff_pbo = pbo_val
+        if intra_eff_list:
+            _reject_near_clone_intra_peers(eff_returns, intra_eff_list)
+            if n >= 16:
+                runner_pbo = calibration.compute_pbo_cscv([eff_returns, *intra_eff_list]).pbo
+                eff_pbo = runner_pbo if eff_pbo is None else max(eff_pbo, runner_pbo)
+
         return PreparedAdjudication(
             return_basis=basis,
             evaluation_frequency=freq,
@@ -254,7 +300,7 @@ def prepare_adjudication_inputs(
             stressed_cost_returns=eff_stressed,
             stressed_cost_multiplier=float(cost_mult),
             param_perturbation_sign_preserved=param_ok,
-            pbo=pbo_val,
+            pbo=eff_pbo,
             risk_free_series_id=rf.series_id,
             rf_inputs_sha256=rf.rf_inputs_sha256,
             rf_part_hashes=dict(rf.part_hashes),
@@ -286,6 +332,13 @@ def prepare_adjudication_inputs(
                 tuple(_parse_float_list(arm, f"intra_card_peer_returns[{idx}]", n))
             )
 
+    eff_pbo_sf = pbo_val
+    if intra_sf_list:
+        _reject_near_clone_intra_peers(eff_returns_list, intra_sf_list)
+        if n >= 16:
+            runner_pbo_sf = calibration.compute_pbo_cscv([eff_returns_list, *intra_sf_list]).pbo
+            eff_pbo_sf = runner_pbo_sf if eff_pbo_sf is None else max(eff_pbo_sf, runner_pbo_sf)
+
     return PreparedAdjudication(
         return_basis=basis,
         evaluation_frequency=freq,
@@ -295,7 +348,7 @@ def prepare_adjudication_inputs(
         stressed_cost_returns=tuple(eff_stressed_list),
         stressed_cost_multiplier=float(cost_mult),
         param_perturbation_sign_preserved=param_ok,
-        pbo=pbo_val,
+        pbo=eff_pbo_sf,
         risk_free_series_id=None,
         rf_inputs_sha256=None,
         rf_part_hashes=None,
@@ -646,6 +699,16 @@ def _recompute_in_current_process(store: Store, tid: str) -> bytes:
                 arm_eff
             ):
                 raise ReplayMismatchError(f"第 {idx} 臂重算超额收益与 returns.json 不一致")
+
+    # Verify runner-side CSCV PBO floor & S1 clone tripwire for multi-arm cards (Decision 0044).
+    if intra_peers:
+        _reject_near_clone_intra_peers(vals, intra_peers, exc_cls=ReplayMismatchError)
+        if n >= 16:
+            runner_pbo = calibration.compute_pbo_cscv([vals, *intra_peers]).pbo
+            if pbo_val is None or pbo_val < runner_pbo - 1e-12:
+                raise ReplayMismatchError(
+                    f"多臂试验记录的 PBO ({pbo_val!r}) 低于运行器 CSCV 实算下限 ({runner_pbo:.4f})"
+                )
 
     # Determine missing intra-card trials if current card has tests > 1.
     curr_tests = int(curr_card.record.get("tests", 1))

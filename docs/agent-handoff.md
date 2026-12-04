@@ -2,6 +2,23 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-04（PR #46 终稿，决策 0044，G4 盈利主线第 1 步）· Antigravity · 闭合模型 B 第 19 轮唯一阻塞项 B4 及全部建议项（S1/S2/S3/N1）
+
+**进展**
+- **模型 B 第 19 轮复核（`review_result_b19_pr46_b3.md`）确认**：第 18 轮阻塞项 **B3** 本身已闭合（现金吸收器在 `$3k/$10k/$1M` 三档全被拒且增量完全相同，TSMOM 恒等式误差 `3.5e-18`）；指出最后 1 个小阻塞项 **B4**（`< $3,000` 小资金持仓上限会截断活跃槽位，令 `skill_*` 与 `evaluation` 在 `< $3,000` 时仍随本金和槽位字母序变化）与 3 项加固建议（**S1、S2、S3**）及 1 条备忘（**N1**）。
+- 已在 PR #46（`antigravity/g4-unified-model-costs-capacity-admission`）一次性闭合 **B4** 与 **S1、S2、S3、N1**：
+  1. **B4（统计口径不受小资金持仓上限影响）**：`combine_sleeves` 当 `cap < config.small_capital_threshold_usd` 时，以标准组合（`capital_usd = config.small_capital_threshold_usd`, `idle_cash_model = "risk_free"`）计算 `skill_total_returns`、`skill_excess_returns`、`skill_stressed_excess_returns` 与 `evaluation`，同时账户层 `weights_history`、`executions` 与 `net_*` 继续完整保留 `< $3,000` 最多 5 槽上限。
+  2. **S1（杜绝收益口径声明不一致导致无风险利率双计）**：`SleeveSeries.__post_init__` 强校验 `internal_invested_weights[t] == 0` 时 `returns[t]` 必须为 `0.0`（S1b）；`config/protocol.toml [admission]` 新增冻结白名单 `self_financing_families = []`（U2 阶段为空），`evaluate_signal_admission` 拒收新增的未列白名单 `is_long_only = False` 槽位（S1c）；在 docstring 与决策 0044 写明未计入已投资部分不得含无风险利率（S1a）。
+  3. **S2（准入强核对运行设置一致）**：新增 `UnifiedRunSettings` 记录模型配置、单边成本率、压力倍数、无风险利率 SHA-256 指纹与 `non_long_only_sleeves`，`evaluate_signal_admission` 遇基线与增强结果设置不一致直接报错失败即停。
+  4. **S3（门禁 E 总收益口径全覆盖）**：`UnifiedModelResult` 新增 `skill_total_returns` 供多槽组合上报门禁 E（严禁用 `net_total_returns`，S3a）；`TsmomSleeveResult.total_returns_idle_at_rf` 在 `risk_free_returns = None` 时返回 `None` 失败即停，并写明须与运行器冻结 3M CMT 逐期一致（S3b）。
+  5. **N1 与测试**：决策 0044 记录第一层回撤熔断使用 `risk_free` 影子净值，将来 G5+ 模拟/实盘须复用同一影子净值；补齐 7 槽 25 次不变性、P3 现金吸收器 `$2,999/$3k/$10k` 及改名不变、`$2,999` 账户持仓 `≤ 5` 槽，以及 S1b/S1c/S2/S3a/S3b 全套回归单测。
+
+**下一步**
+- 交付 **第 20 轮小复审包（`review_package_b20_pr46_b4.md`）** 交模型 B 核对 B4 及 S1–S3，签字放行后所有者用 `Create a merge commit` 合并 PR #46。
+- 按所有者已拍板的 **选项 1**，紧接启动 **G4 盈利主线第 2 步（`$0` 成本）**：
+  1. 跑 U2 百年零成本代理压测（Kenneth French 1926+ 股票 + 美国财政部 1990+ 利率曲线 + `tsmom_sleeve_returns` + 双税制 × 三闲置现金口径容量曲线，严格标注代理口径、不与真实 ETF 混算）；
+  2. 完成 `H-0009`（`T-0006`）的冻结白名单 `precommitted_pool` 准入并产出第一条真实数据容量曲线与最佳资金区间，直冲 G4 验收。
+
 ## 2026-12-03（PR #45 终稿，决策 0043，G4 门禁 E）· Antigravity · 合入最新 `main`（PR #44/0041 + PR #43/0042），补齐模型 B 第 15 轮 R1–R4 与顺延改号 0043
 
 **进展**
