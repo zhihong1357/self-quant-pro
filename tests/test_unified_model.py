@@ -268,6 +268,34 @@ def test_tsmom_b1_no_baked_rf_causality_and_capacity_handoff():
     assert c_cash.points[0].avg_annual_exec_cost_drag > c_cash.points[2].avg_annual_exec_cost_drag
 
 
+def _make_stub_unified_result(
+    dates: list[date],
+    skill_excess: list[float],
+    skill_stressed: list[float],
+) -> model.UnifiedModelResult:
+    n = len(dates)
+    zeros = (0.0,) * n
+    return model.UnifiedModelResult(
+        dates=tuple(dates),
+        gross_returns=zeros,
+        net_total_returns=zeros,
+        net_excess_returns=zeros,
+        stressed_excess_returns=zeros,
+        skill_excess_returns=tuple(skill_excess),
+        skill_stressed_excess_returns=tuple(skill_stressed),
+        turnovers=zeros,
+        idle_cash_weights=zeros,
+        weights_history=tuple({} for _ in range(n)),
+        drawdown_cap_active=(False,) * n,
+        sleeve_cusum_final_states={},
+        executions=(),
+        evaluation=None,
+        cagr=0.0,
+        max_drawdown=0.0,
+        annual_vol=0.0,
+    )
+
+
 def test_signal_admission_b2_frozen_allowlist_and_marginal_contribution():
     rng = random.Random(55)
     n = 252
@@ -276,6 +304,9 @@ def test_signal_admission_b2_frozen_allowlist_and_marginal_contribution():
     better = [b + 0.0010 for b in base]
     better_stressed = [r - 0.0001 for r in better]
 
+    base_res = _make_stub_unified_result(dates, base, base)
+    better_res = _make_stub_unified_result(dates, better, better_stressed)
+
     rd_spec = model.AdmissionSpec(
         hypothesis_id="H-0020",
         family="u2.trend-breadth",
@@ -283,13 +314,22 @@ def test_signal_admission_b2_frozen_allowlist_and_marginal_contribution():
         mode="marginal_contribution",
         periods_per_year=252.0,
     )
+    # B3: omitting UnifiedModelResult or passing non-UnifiedModelResult fails closed.
+    with pytest.raises(ValueError, match="UnifiedModelResult"):
+        model.evaluate_signal_admission(rd_spec, existing_family_roles={})
+    with pytest.raises(ValueError, match="UnifiedModelResult"):
+        model.evaluate_signal_admission(
+            rd_spec,
+            existing_family_roles={},
+            baseline_result=base,  # type: ignore[arg-type]
+            augmented_result=better_res,
+        )
+
     res_pass = model.evaluate_signal_admission(
         rd_spec,
         existing_family_roles={},
-        dates=dates,
-        baseline_excess_returns=base,
-        augmented_excess_returns=better,
-        augmented_stressed_excess_returns=better_stressed,
+        baseline_result=base_res,
+        augmented_result=better_res,
     )
     assert res_pass.admitted is True
     assert res_pass.status == "admitted_e2"
@@ -313,10 +353,8 @@ def test_signal_admission_b2_frozen_allowlist_and_marginal_contribution():
     res_launder = model.evaluate_signal_admission(
         launder_spec,
         existing_family_roles={"u2.trend-breadth": "return_driver"},
-        dates=dates,
-        baseline_excess_returns=base,
-        augmented_excess_returns=better,
-        augmented_stressed_excess_returns=better_stressed,
+        baseline_result=base_res,
+        augmented_result=better_res,
         crisis_window_returns={"covid_2020": 0.08, "inflation_2022": 0.12},
     )
     assert res_launder.admitted is False
@@ -328,6 +366,9 @@ def test_signal_admission_b2_frozen_allowlist_and_marginal_contribution():
     for t in range(100, 120):
         base_with_crash[t] = -0.015
         aug_hedged[t] = -0.005
+    crash_res = _make_stub_unified_result(dates, base_with_crash, base_with_crash)
+    hedged_res = _make_stub_unified_result(dates, aug_hedged, [r + 0.0005 for r in aug_hedged])
+
     hedge_ok_spec = model.AdmissionSpec(
         hypothesis_id="H-0022",
         family="u2.crisis-trend",
@@ -338,10 +379,8 @@ def test_signal_admission_b2_frozen_allowlist_and_marginal_contribution():
     res_hedge = model.evaluate_signal_admission(
         hedge_ok_spec,
         existing_family_roles={},
-        dates=dates,
-        baseline_excess_returns=base_with_crash,
-        augmented_excess_returns=aug_hedged,
-        augmented_stressed_excess_returns=[r + 0.0005 for r in aug_hedged],
+        baseline_result=crash_res,
+        augmented_result=hedged_res,
         crisis_window_returns={"covid_2020": 0.08, "inflation_2022": 0.12},
     )
     assert res_hedge.admitted is True
@@ -349,10 +388,8 @@ def test_signal_admission_b2_frozen_allowlist_and_marginal_contribution():
     res_hedge_wrong = model.evaluate_signal_admission(
         hedge_ok_spec,
         existing_family_roles={},
-        dates=dates,
-        baseline_excess_returns=base_with_crash,
-        augmented_excess_returns=aug_hedged,
-        augmented_stressed_excess_returns=[r + 0.0005 for r in aug_hedged],
+        baseline_result=crash_res,
+        augmented_result=hedged_res,
         crisis_window_returns={"covid_2020": -0.04, "inflation_2022": 0.12},
     )
     assert res_hedge_wrong.admitted is False
@@ -444,6 +481,115 @@ def test_signal_admission_b2_frozen_allowlist_and_marginal_contribution():
     )
     assert res_pool_bad.admitted is False
     assert "exploration_stressed_cost_positive" in res_pool_bad.failed_checks
+
+
+def test_b3_cash_absorber_rejected_and_evaluation_invariant_and_tsmom_rf_identity():
+    """Model B Round-18 B3: statistical testing is strictly separated from account idle cash."""
+    rng = random.Random(20261204)
+    n = 600
+    dates = _biz_dates(n)
+    rf_daily = 0.045 / 252.0
+    rf = [rf_daily] * n
+    rf_map = dict(zip(dates, rf, strict=True))
+
+    # Profitable trending risky asset with bear segments -> TSMOM holds ~70%+ idle cash on average.
+    asset_rets = [
+        (0.0014 if (i % 240) < 100 else -0.0010) + rng.gauss(0.0, 0.011) for i in range(n)
+    ]
+    ts = model.tsmom_sleeve_returns(
+        dates,
+        asset_rets,
+        risk_free_returns=rf,
+        lookbacks_periods=(10, 20, 40),
+        min_vol_periods=15,
+        rebalance_every_n_periods=5,
+    )
+
+    # B3 #3 & #5c: TSMOM total_returns_idle_at_rf - rf == w * (r - rf) == risky_excess_returns!
+    for t in range(n):
+        expected_excess = ts.weights[t] * (asset_rets[t] - rf[t])
+        assert math.isclose(ts.total_returns_idle_at_rf[t] - rf[t], expected_excess, abs_tol=1e-12)
+        assert math.isclose(ts.risky_excess_returns[t], expected_excess, abs_tol=1e-12)
+
+    base_sleeve = ts.to_sleeve_series(sleeve_id="tsmom_base", risk_budget=1.0)
+    # Zero-skill "cash absorber": 100% invested, return = rf + zero-mean noise (zero excess edge).
+    noise_raw = [rng.gauss(0.0, 0.004) for _ in range(n)]
+    noise_mean = sum(noise_raw) / n
+    absorber_rets = [rf_daily + (x - noise_mean) for x in noise_raw]
+    absorber_sleeve = model.SleeveSeries(
+        sleeve_id="zero_skill_cash_absorber",
+        track="track_a",
+        role="return_driver",
+        dates=tuple(dates),
+        returns=tuple(absorber_rets),
+        risk_budget=1.0,
+        is_long_only=True,
+    )
+
+    adm_spec = model.AdmissionSpec(
+        hypothesis_id="H-0099",
+        family="u2.cash-absorber",
+        role="return_driver",
+        mode="marginal_contribution",
+        periods_per_year=252.0,
+    )
+
+    # B3 #5a: Cash absorber MUST be REJECTED identically at $3k, $10k, and $1M!
+    admissions: dict[float, model.AdmissionResult] = {}
+    base_results: dict[float, model.UnifiedModelResult] = {}
+    for cap in (3_000.0, 10_000.0, 1_000_000.0):
+        cfg = model.UnifiedModelConfig(
+            min_vol_periods=20,
+            max_single_sleeve_weight=0.50,
+            idle_cash_model="ibkr_cash",
+        )
+        res_base = model.combine_sleeves(
+            [base_sleeve], config=cfg, capital_usd=cap, risk_free_returns=rf_map
+        )
+        res_aug = model.combine_sleeves(
+            [base_sleeve, absorber_sleeve], config=cfg, capital_usd=cap, risk_free_returns=rf_map
+        )
+        base_results[cap] = res_base
+        admissions[cap] = model.evaluate_signal_admission(
+            adm_spec,
+            existing_family_roles={},
+            baseline_result=res_base,
+            augmented_result=res_aug,
+        )
+        assert admissions[cap].admitted is False
+
+    # Confirm baseline actually had heavy idle cash (>60%) and account returns differed $3k vs $1M.
+    avg_idle = sum(base_results[3_000.0].idle_cash_weights) / n
+    assert avg_idle > 0.60
+    assert sum(base_results[1_000_000.0].net_excess_returns) > sum(
+        base_results[3_000.0].net_excess_returns
+    )
+
+    # Delta metrics are bit-for-bit identical across $3k, $10k, and $1M!
+    for cap in (10_000.0, 1_000_000.0):
+        assert admissions[cap].delta_sharpe_annual == admissions[3_000.0].delta_sharpe_annual
+        assert admissions[cap].delta_t_stat_hac == admissions[3_000.0].delta_t_stat_hac
+        assert admissions[cap].delta_max_drawdown == admissions[3_000.0].delta_max_drawdown
+
+    # B3 #5b: UnifiedModelResult.evaluation & skill_excess_returns are bit-for-bit invariant
+    # across ALL capitals ($3k..$1M) and ALL 5 idle_cash_model values!
+    ref = base_results[3_000.0]
+    assert ref.evaluation is not None
+    for idle_mode in ("none", "risk_free", "ibkr_cash", "tbill_etf", "tbill_direct"):
+        for cap in (3_000.0, 10_000.0, 100_000.0, 1_000_000.0):
+            res = model.combine_sleeves(
+                [base_sleeve],
+                config=model.UnifiedModelConfig(
+                    min_vol_periods=20,
+                    max_single_sleeve_weight=0.50,
+                    idle_cash_model=idle_mode,
+                ),
+                capital_usd=cap,
+                risk_free_returns=rf_map,
+            )
+            assert res.skill_excess_returns == ref.skill_excess_returns
+            assert res.skill_stressed_excess_returns == ref.skill_stressed_excess_returns
+            assert res.evaluation == ref.evaluation
 
 
 def test_compute_pbo_cscv_noise_vs_true_edge_and_duplicate_attack():

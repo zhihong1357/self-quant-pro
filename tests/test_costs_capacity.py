@@ -398,3 +398,29 @@ def test_compute_cagr_and_max_drawdown_handles_wipeout():
 
     with pytest.raises(ValueError, match="至少需要 2 期"):
         costs.compute_cagr_and_max_drawdown([0.01], periods_per_year=252.0)
+
+
+def test_b3_risk_free_idle_cash_model_is_capital_and_tax_invariant():
+    """Model B Round-18 B3: risk_free yields exact idle_w * rf with zero fees across all caps."""
+    assert "risk_free" in costs.VALID_IDLE_CASH_MODELS
+    assert "risk_free" not in costs.U2_IDLE_CASH_MODELS
+
+    rf_t = 0.045 / 252.0
+    idle_w = 0.78
+    for tax_rate in (0.0, 0.30):
+        m = costs.EtfCostModel.ibkr_pro_tiered(
+            idle_cash_model="risk_free",
+            dividend_withholding_tax_rate=tax_rate,
+        )
+        for cap in (1_000.0, 3_000.0, 10_000.0, 1_000_000.0):
+            for mult in (1.0, 2.0):
+                carry, exec_c = m.idle_cash_period_effect(
+                    capital_usd=cap,
+                    idle_cash_weight=idle_w,
+                    prev_idle_cash_weight=0.10,
+                    risk_free_return=rf_t,
+                    periods_per_year=252.0,
+                    cost_multiplier=mult,
+                )
+                assert math.isclose(carry, idle_w * rf_t, abs_tol=1e-15)
+                assert exec_c == 0.0

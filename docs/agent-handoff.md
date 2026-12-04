@@ -2,19 +2,20 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
-## 2026-12-04（PR #46 修订，决策 0044，G4 盈利主线第 1 步）· Antigravity · 修复模型 B 第 17 轮全部阻塞项（B1/B2）及 6 项建议（S1–S5/S7）
+## 2026-12-04（PR #46 终稿，决策 0044，G4 盈利主线第 1 步）· Antigravity · 闭合模型 B 第 17 轮全部项及第 18 轮唯一阻塞项 B3（统计检验与账户闲置现金两口径严格分离）
 
 **进展**
-- **模型 B 第 17 轮复核（`review_result_b17_pr46_g4_unified_model.md`）确认**：因果性与零前视（24 组独立突变测试 0 泄漏）、IBKR 佣金公式、2 倍压力口径、无风险利率不重复计、CSCV PBO 数学（7 组暴力对照 4 位小数一致）、沙箱白名单（12 种逃逸全拒）与既有门禁不退化全部一次通过；提出 2 个阻塞项（**B1/B2**）与 7 项建议（**S1–S7**），下一轮仅做 B1/B2 小复审。所有者同时拍板 **选项 1**（先 `$0` 跑完免费百年代理压测与 `H-0009` 真实容量曲线，确认值得后再决定是否购买商业 U2 ETF 源）。
-- 已在 PR #46（`antigravity/g4-unified-model-costs-capacity-admission`）一次性完成 **B1、B2** 及 **S1、S2、S3、S4、S5、S7**：
-  1. **B1（小账户三口径真实闲置现金模型，消除 +0.4 夏普高估）**：`src/sqp/research/costs.py` 用 `idle_cash_model`（`ibkr_cash` / `tbill_etf` / `tbill_direct` / `none`）替代布尔开关——`ibkr_cash` 严格按 IBKR 前 `$10,000` 0% 息、超出部分 `(BM - 0.50%) * min(1, NAV / $100,000)`；`tbill_etf` 扣 9 bps TER、按所选税率扣税并计换仓佣金；`tbill_direct` 按 `$1,000` 最小面值、0% 预扣税、季度滚动摊销 `max($5, 0.002% * 面值)`。`tsmom_sleeve_returns` 彻底去掉内置 `(1-w)*rf`，由 `combine_sleeves` 将槽内与组合层闲置现金合并走同一 `idle_cash_model`；新增 `build_u2_capacity_suite` 三口径全报，且本金 `< $10,000` 时“最小可行本金”地标强制取三口径最保守值。
-  2. **B2（冻结预承诺白名单硬绑定）**：`config/protocol.toml` 新增 `[admission.precommitted_pool.H-0009]`（`decision_id = "0030"`, `frozen_trial_id = "T-0006"`）；`model.py` 新增 `parse_precommitted_allowlist` 并在 `evaluate_signal_admission(mode="precommitted_pool")` 强制要求传入 `precommitted_allowlist` 且假说号/决策号/冻结试验号三项精确匹配，缺省或不匹配一律拒绝。
-  3. **顺手闭合 S1–S5 与 S7**：**S1**（`replay.py` 活跑与重放均拦截相关性 `> 1 - 1e-6` 的近似克隆卡内臂）；**S2**（`combine_sleeves` 遇无风险利率缺日期直接报错失败即停）；**S3**（`EtfCostModel.ibkr_pro_tiered` 增加 NSCC/DTC `$0.0002/股` 与 `0.25 bps` 转嫁费）；**S4**（`SleeveSeries`/`PeriodExecution` 支持按槽位覆盖股息率）；**S5**（容量地标仅取包含峰值的单一连续可行段，并默认拒绝含低于最小下单额腿的档位）；**S7**（`SleeveSeries` 支持 `funding_returns` 显式透传并明示口径）。
-  4. 同步更新 `config/protocol.toml`（原 133 行仍零改动）、[决策 0044](decisions/0044-g4-unified-model-costs-capacity-and-admission.md)、`docs/protocol.md`（§7–§8），并补齐 B1（`$1k/$3k/$10k/$100k` 四资金点精确验算 + 三口径套件）、B2（白名单匹配与全部拒绝情形）、S1–S5/S7 回归测试。
+- **模型 B 第 18 轮复核（`review_result_b18_pr46_b1_b2.md`）确认**：第 17 轮全部阻塞项 **B1、B2** 与建议项 **S1、S2、S3、S4、S5、S7** 全部闭合（`$1k/$3k/$10k/$100k` 四个资金点与独立推算完全一致，白名单 4 种组合与缺省报错全过）；仅指出 1 个小阻塞项 **B3**——账户口径闲置现金模型漏进统计检验，令零技能“现金吸收器”在 `$3k/$10k` 下通过准入、在 `$1M` 下被拒。
+- 已在 PR #46（`antigravity/g4-unified-model-costs-capacity-admission`）一次性闭合 **B3** 全部 5 条要求：
+  1. **新增固定统计口径 `idle_cash_model = "risk_free"`**（`src/sqp/research/costs.py`）：闲置现金固定按 `idle_weight * rf` 计息、零闲置费用/税；账户容量套件 `U2_IDLE_CASH_MODELS` 仍严格保留 `ibkr_cash`/`tbill_etf`/`tbill_direct` 三口径。
+  2. **统一模型双口径分离**（`src/sqp/research/model.py`）：`combine_sleeves` 同步产出与本金/账户模型完全无关的 `skill_excess_returns` / `skill_stressed_excess_returns`（固定按 `risk_free` 计），并用该固定口径驱动 `evaluation`、第一层回撤与权重漂移；`net_total_returns` / `net_excess_returns` 继续按所选 `(capital_usd, idle_cash_model)` 供个人收益估算。
+  3. **准入接口硬锁固定口径**：`evaluate_signal_admission(mode="marginal_contribution")` 改为**只接收两份 `UnifiedModelResult`**，不再允许调用方传入原始序列，自动且仅读取 `.skill_excess_returns` / `.skill_stressed_excess_returns`。
+  4. **TSMOM 补齐门禁 E 裁决总收益**：`TsmomSleeveResult` 新增 `total_returns_idle_at_rf = w * r + (1 - w) * rf`，供门禁 E 确认/金库研究上报 `Outcome.adjudication["total_returns"]`（运行器减 `rf` 精确还原 `w * (r - rf)`）。
+  5. **两口径规则冻结与完整测试**：在 `config/protocol.toml`（原 133 行仍零改动）、[决策 0044](decisions/0044-g4-unified-model-costs-capacity-and-admission.md) 与 `docs/protocol.md`（§7–§8）冻结两口径边界；补齐“现金吸收器在 `$3k/$10k/$1M` 全被拒且指标完全一致”、“`evaluation` 跨 4 档本金 × 5 种闲置现金模型逐位不变”、“TSMOM `total_returns_idle_at_rf - rf == w * (r - rf)`”及 `risk_free` 成本单测。
 
 **下一步**
-- 交付 **第 18 轮小复审包** 交模型 B 核对 B1/B2 及 S1–S5/S7 改动，签字放行后所有者用 `Create a merge commit` 合并 PR #46。
-- 按所有者已拍板的 **选项 1**，并行/紧接启动 **G4 盈利主线第 2 步（`$0` 成本）**：
+- 交付 **第 19 轮小复审包（`review_package_b19_pr46_b3.md`）** 交模型 B 核对 B3 改动，签字放行后所有者用 `Create a merge commit` 合并 PR #46。
+- 按所有者已拍板的 **选项 1**，紧接启动 **G4 盈利主线第 2 步（`$0` 成本）**：
   1. 跑 U2 百年零成本代理压测（Kenneth French 1926+ 股票 + 美国财政部 1990+ 利率曲线 + `tsmom_sleeve_returns` + 双税制 × 三闲置现金口径容量曲线，严格标注代理口径、不与真实 ETF 混算）；
   2. 完成 `H-0009`（`T-0006`）的冻结白名单 `precommitted_pool` 准入并产出第一条真实数据容量曲线与最佳资金区间，直冲 G4 验收。
 

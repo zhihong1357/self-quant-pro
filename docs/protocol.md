@@ -100,7 +100,8 @@ $$N_{\text{total}} = N_{\text{inherited}}(\text{domain}) + N_{\text{eff}}^{\text
 
 所有研究的产出都是信号，所有信号进入同一个模型（[决策 0009](decisions/0009-one-model-capital-range.md)、[决策 0044](decisions/0044-g4-unified-model-costs-capacity-and-admission.md)）。准入由确定性代码 `sqp.research.model.evaluate_signal_admission` 执行，先强制过反角色洗白与冻结对冲四要素校验（`gates.check_role_registration`），分两条互不混淆的路径：
 
-- **标准边际贡献准入（`marginal_contribution`）**：在完全相同的日期、成本模型与本金规模下，分别运行基线与加入候选信号后的统一模型，用门禁 D 口径比较扣成本后的样本外表现。`return_driver` 需满足净夏普提升 ≥ 0.05、`t_hac` 提升 ≥ 0.15、最大回撤恶化 ≤ 3 个百分点且 2 倍执行成本累计超额收益为正；`crisis_hedge` 须命中全部冻结危机符号预测并达冻结边际贡献门槛（`max_drawdown_reduction` / `sharpe_improvement` / `calmar_improvement`）。
+- **标准边际贡献准入（`marginal_contribution`）**：在完全相同的日期与成本模型下，分别运行基线与加入候选信号后的统一模型，**仅将两份 `UnifiedModelResult` 传入准入函数并自动读取与资本无关的固定统计口径 `skill_excess_returns`（闲置现金一律按无风险利率 `idle_cash_model = "risk_free"` 计息、零闲置费用/税）**，用门禁 D 口径比较边际贡献，杜绝账户闲置现金分档渗入统计判断。`return_driver` 需满足净夏普提升 ≥ 0.05、`t_hac` 提升 ≥ 0.15、最大回撤恶化 ≤ 3 个百分点且 2 倍执行成本累计超额收益为正；`crisis_hedge` 须命中全部冻结危机符号预测并达冻结边际贡献门槛（`max_drawdown_reduction` / `sharpe_improvement` / `calmar_improvement`）。
+- **统计检验与账户口径两分法（[决策 0044](decisions/0044-g4-unified-model-costs-capacity-and-admission.md)）**：所有统计检验——门禁 E 确认/金库裁决、前向确认、信号边际贡献准入、统一模型 `evaluation` 自评——一律使用固定口径 `idle_cash_model = "risk_free"`（例如门禁 E 确认裁决中 TSMOM 研究必须上报 `TsmomSleeveResult.total_returns_idle_at_rf = w * r + (1 - w) * rf`，由运行器扣除无风险利率还原 `w * (r - rf)`）；三种真实账户口径（`ibkr_cash`、`tbill_etf`、`tbill_direct`）**只用于第 8 节容量曲线、最小可行本金与个人真实收益估算**。
 - **预先承诺候选池准入（`precommitted_pool`，[决策 0030](decisions/0030-h0009-waits-for-the-model.md) 第 3 条）**：针对因单策略样本长度受限而事先冻结规格、预先承诺进入 G4 候选池的假说（如 `H-0009` / `T-0006`），必须严格对照 `config/protocol.toml [admission.precommitted_pool]` 冻结白名单精确核对假说号、决策号与冻结试验号三项并通过探索集基础体检（名单外或任一项不匹配一律拒绝），**不偷看任何前向表现**直接纳入 G4 候选池（证据等级保持 `E1_provisional_pool`），仅对整体统一模型注册一次前向检验。
 - **单独回测**只用于诊断信号本身是否合理，最高支撑 E1。单独亏钱的信号，仍可能因为与其他信号互补而通过准入。
 - **适用范围**：每个信号登记它被验证过的研究宇宙、预测周期和市场条件。用到范围之外，等于提出新假说。
@@ -112,7 +113,7 @@ $$N_{\text{total}} = N_{\text{inherited}}(\text{domain}) + N_{\text{eff}}^{\text
 
 E3 及以上的结论必须通过 `sqp.research.costs.build_capacity_curve`（U2 须用 `build_u2_capacity_suite` / `compare_etf_tax_regimes`）附：
 
-1. **双端成本、税务与三口径闲置现金假设**：U1 默认按 Binance VIP0 吃单（5 bps + 2 bps 半价差 + 平方根冲击 + 5% 日成交额上限 + `$10` 最小下单额 + 资金费率）；U2 按 IBKR Pro Tiered（`$0.0035/股，最低 $0.35，最高 1%` + 清算/监管转嫁费）或 Fixed（`$0.005/股，最低 $1.00，最高 1%`），并列报告 **0% 税（免税基准）** 与 **30% 税（非美无协定股息预扣税）**，且槽内与组合层闲置现金统一并列报告三口径——`ibkr_cash`（前 `$10k` 0% 息，超出部分按 `(BM - 0.5%) * min(1, NAV / $100k)`）、`tbill_etf`（扣 TER/税及换仓佣金）、`tbill_direct`（`$1k` 最小面值、0% 税、季度滚动摊销最低 `$5` 佣金）；真实 ETF 净值不重复扣管理费，合成指数代理显式扣 `0.10%/年`。
+1. **双端成本、税务与三口径账户闲置现金假设（仅用于容量曲线、最小可行资金与个人收益估算，绝不替代第 7 节统计检验的 `risk_free` 固定口径）**：U1 默认按 Binance VIP0 吃单（5 bps + 2 bps 半价差 + 平方根冲击 + 5% 日成交额上限 + `$10` 最小下单额 + 资金费率）；U2 按 IBKR Pro Tiered（`$0.0035/股，最低 $0.35，最高 1%` + 清算/监管转嫁费）或 Fixed（`$0.005/股，最低 $1.00，最高 1%`），并列报告 **0% 税（免税基准）** 与 **30% 税（非美无协定股息预扣税）**，且槽内与组合层闲置现金统一并列报告三口径——`ibkr_cash`（前 `$10k` 0% 息，超出部分按 `(BM - 0.5%) * min(1, NAV / $100k)`）、`tbill_etf`（扣 TER/税及换仓佣金）、`tbill_direct`（`$1k` 最小面值、0% 税、季度滚动摊销最低 `$5` 佣金）；真实 ETF 净值不重复扣管理费，合成指数代理显式扣 `0.10%/年`。
 2. **固定本金容量曲线（fixed-AUM）**：在冻结资金网格（`$1k` 至 `$50M`）上逐档输出扣成本后的年化收益、门禁 D 净夏普、`t_hac`、最大回撤、年化执行成本、税/费拖累、闲置现金净息与成交量占比超限比例。
 3. **最小可行本金下限**：仅取包含峰值的单一连续可行段左侧起点（本金低于 `$3,000` 时统一模型自动限制活跃槽位 ≤ 5；U2 本金低于 `$10,000` 时取三口径闲置现金中最保守者）。
 4. **最佳资金区间**：峰值连续可行段中净夏普保持在峰值 90% 以上的资金范围。

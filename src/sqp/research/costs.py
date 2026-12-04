@@ -39,7 +39,7 @@ DEFAULT_CAPITAL_GRID_USD: tuple[float, ...] = (
     50_000_000.0,
 )
 
-VALID_IDLE_CASH_MODELS = frozenset({"none", "ibkr_cash", "tbill_etf", "tbill_direct"})
+VALID_IDLE_CASH_MODELS = frozenset({"none", "risk_free", "ibkr_cash", "tbill_etf", "tbill_direct"})
 U2_IDLE_CASH_MODELS: tuple[str, ...] = ("ibkr_cash", "tbill_etf", "tbill_direct")
 
 
@@ -163,15 +163,14 @@ class CryptoCostModel:
 class EtfCostModel:
     """U2 IBKR Pro US-listed ETF cost, tax, and realistic idle-cash model (Decision 0034, 0044).
 
-    Idle-cash models (`idle_cash_model`, Decision 0044 / Model B Round-17 B1):
-    - `ibkr_cash`: exact IBKR USD cash tiering — first `$10,000` of idle cash earns `0%`;
-      cash above `$10,000` earns `max(0, BM - 0.50%) * min(1, NAV / $100,000)`;
-    - `tbill_etf`: idle cash invested in a 0-3M T-bill ETF (e.g. SGOV/BIL) earning
-      `max(0, BM - TER) * (1 - dividend_withholding_tax_rate)`, plus IBKR execution commission
-      and spread whenever `idle_cash_weight` changes;
-    - `tbill_direct`: direct US Treasury bills (`$1,000` minimum face increments, 0% NRA tax
-      under IRC §871(h)), charging IBKR's `max($5, 0.002% * face)` commission amortized over
-      quarterly (`3`-month) rolls (scaled by `cost_multiplier`);
+    Idle-cash models (`idle_cash_model`, Decision 0044 / Model B Round-17 B1 & Round-18 B3):
+    - `risk_free`: capital-invariant statistical testing basis (`idle_weight * rf`, zero idle
+      fees/tax) — strictly for adjudication, signal admission, and `UnifiedModelResult.evaluation`;
+    - `ibkr_cash` / `tbill_etf` / `tbill_direct`: account-level capacity models used ONLY for
+      capacity curves, minimum viable capital, and personal return estimation:
+      * `ibkr_cash`: first `$10,000` -> `0%`; excess -> `max(0, BM - 0.50%) * min(1, NAV / $100k)`;
+      * `tbill_etf`: 0-3M T-bill ETF earning `max(0, BM - TER) * (1 - tax_rate)` minus trade costs;
+      * `tbill_direct`: direct US T-bills (`$1,000` lots, 0% NRA tax, `max($5, 0.002% * face)`/qtr);
     - `none`: idle cash earns `0%`.
 
     Note on `annual_expense_ratio`:
@@ -360,6 +359,8 @@ class EtfCostModel:
 
         if self.idle_cash_model == "none":
             return 0.0, 0.0
+        if self.idle_cash_model == "risk_free":
+            return idle_w * rf_t, 0.0
 
         bm_annual = rf_t * ppy
         idle_usd = cap * idle_w

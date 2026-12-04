@@ -160,7 +160,10 @@ etf_nav_already_net_of_ter = true     # 真实 ETF 净值已扣管理费，避�
 proxy_annual_expense_ratio = 0.0010   # 仅用于无管理费的合成指数代理（10 bps/年）
 default_dividend_yield_annual = 0.014 # 默认股息率（支持按槽位覆盖，如美债 3-4%、黄金 0%，模型 B S4）
 dividend_withholding_tax_regimes = [0.0, 0.30]  # 必报 0%（免税基准）与 30%（非美无协定预扣税）双口径
-# 闲置现金三口径（同时涵盖槽内闲置现金与组合层闲置现金，严禁对小账户免费记 3M 国债全息，模型 B B1）
+# 闲置现金两口径严格分离（模型 B 第 17 轮 B1 + 第 18 轮 B3）：
+# - 统计检验口径（裁决、准入、前向确认、统一模型自评）：一律用 risk_free（闲置权重 * rf，零闲置费用/税，与本金无关）
+# - 账户容量口径（仅用于容量曲线、最小可行本金与个人收益估算）：三口径同报，严禁对小账户免费记全息
+statistical_test_idle_cash_model = "risk_free"
 default_idle_cash_model = "ibkr_cash"
 idle_cash_models = ["ibkr_cash", "tbill_etf", "tbill_direct"]
 ibkr_cash_zero_tier_usd = 10000.0     # IBKR 美元现金前 $10,000 利息为 0%
@@ -203,11 +206,13 @@ max_single_sleeve_weight = 0.40
 vol_floor_annual = 0.02
 small_capital_threshold_usd = 3000.0      # 本金低于 $3,000 时限制活跃槽位数，防固定佣金吞噬收益
 small_capital_max_positions = 5
-default_idle_cash_model = "ibkr_cash"
+evaluation_idle_cash_model = "risk_free"  # evaluation 与 skill_excess_returns 固定按 risk_free 计（模型 B B3）
+default_idle_cash_model = "ibkr_cash"     # 仅用于账户层 net_total_returns / 个人收益估算
 
 [admission]
-# G4 信号准入规则（规程第 7 节 + 决策 0030 第 3 条 + 模型 B 第 17 轮 B2 冻结白名单）
+# G4 信号准入规则（规程第 7 节 + 决策 0030 第 3 条 + 模型 B B2 冻结白名单 + B3 固定统计口径）
 modes = ["marginal_contribution", "precommitted_pool"]
+marginal_contribution_basis = "skill_excess_returns_idle_at_rf"
 return_driver_min_sharpe_improvement = 0.05
 return_driver_min_t_hac_improvement = 0.15
 return_driver_max_drawdown_worsening = 0.03

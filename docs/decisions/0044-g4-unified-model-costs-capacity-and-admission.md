@@ -26,14 +26,16 @@
 2. **双端成本、税与容量曲线（`src/sqp/research/costs.py`）**：
    - U1 默认按 Binance VIP0 吃单 5 bps + 2 bps 半价差 + 平方根市场冲击（`0.15 * daily_vol * sqrt(notional / adv)`）+ 5% 日成交额参与率上限 + `$10` 最小下单名义金额硬约束；
    - U2 支持 IBKR Pro Tiered（`$0.0035/股，最低 $0.35，最高 1%` + NSCC/FINRA/交易所转嫁费）与 Fixed（`$0.005/股，最低 $1.00，最高 1%`），真实 ETF 净值默认不重复扣管理费（`annual_expense_ratio = 0.0`），合成指数代理显式扣除 `0.10%/年`；支持按槽位指定股息率（默认 `1.4%`），并列报告 **0% 税（免税基准）** 与 **30% 税（非美无协定股息预扣税）**；
-   - **三口径真实闲置现金模型（模型 B 第 17 轮 B1）**：严禁对小账户免费按 3 个月国库券全息计息，将槽内与组合层闲置现金统一纳入 `idle_cash_model` 并三口径同报——① `ibkr_cash`（前 `$10,000` 利息 `0%`，超出部分按 `(BM - 0.50%) * min(1, NAV / $100,000)`）；② `tbill_etf`（扣 9 bps TER、按所选预扣税口径扣税并计入换仓佣金与价差）；③ `tbill_direct`（`$1,000` 最小面值，0% 预扣税，每季度滚动摊销 `max($5, 0.002% * 面值)` 佣金）。本金低于 `$10,000` 时，“最小可行本金”地标强制取三口径中最保守者；
+   - **闲置现金两口径严格分离（模型 B 第 17 轮 B1 + 第 18 轮 B3）**：
+     - **统计检验固定口径（`idle_cash_model = "risk_free"`）**：闲置收益固定等于 `闲置比例 × 无风险利率`、零闲置费用/税，**与账户本金和闲置现金档位完全无关**。凡属统计检验——确认/金库裁决、前向确认、信号边际贡献准入、统一模型 `evaluation` 自评——一律使用本口径，杜绝小资金账户 0% 现金档位令零技能“现金吸收器”混过准入；
+     - **账户容量三口径（仅用于容量曲线、最小可行本金与个人收益估算，严禁混入统计检验）**：将槽内与组合层闲置现金统一纳入并三口径同报——① `ibkr_cash`（前 `$10,000` 利息 `0%`，超出部分按 `(BM - 0.50%) * min(1, NAV / $100,000)`）；② `tbill_etf`（扣 9 bps TER、按所选预扣税口径扣税并计入换仓佣金与价差）；③ `tbill_direct`（`$1,000` 最小面值，0% 预扣税，每季度滚动摊销 `max($5, 0.002% * 面值)` 佣金）。本金低于 `$10,000` 时，“最小可行本金”地标强制取三口径中最保守者；
    - 容量曲线按固定候选本金规模（fixed-AUM）逐档同时算 1 倍基础成本与 2 倍压力成本，并用门禁 D（`bartlett_ewc_floor_hac`, `ewc_nu = 12`）评估指标，地标仅取包含峰值的单一连续可行段且拒绝含低于最小下单额腿的档位。
 3. **统一组合模型与规范 Track S 构件（`src/sqp/research/model.py`）**：
-   - `combine_sleeves` 按严格因果顺序执行：滞后 20 期半衰期 EWMA 波动率逆波动风险预算 → 小资金（< 3,000 美元）静态风险预算上限 ≤ 5 槽 → 滞后组合 EWMA 波动率目标（默认 12%）→ 第一层 `3.5σ` 硬回撤减半与第二层单策略 Page CUSUM 不可逆退役 → 4 个百分点不交易区间（清仓与熔断绕过）→ 统一 `idle_cash_model` 计息，并直接输出 `PeriodExecution` 供容量曲线无缝消费；提供 `risk_free_returns` 时若缺任意日期直接报错失败即停（S2）；支持 U1 `funding_returns` 显式透传（S7）；
-   - `tsmom_sleeve_returns` 落地规范 `[1, 3, 12]` 个月（`21/63/252` 交易日）零自由参数多头趋势 + EWMA 波动率目标构件，仅记录风险资产本身收益 `w * r`（绝不内置免费无风险利率），将闲置权重 `1 - w` 与内部换手统一交由 `combine_sleeves` / `idle_cash_model` 定价。
+   - `combine_sleeves` 按严格因果顺序执行：滞后 20 期半衰期 EWMA 波动率逆波动风险预算 → 小资金（< 3,000 美元）静态风险预算上限 ≤ 5 槽 → 滞后组合 EWMA 波动率目标（默认 12%）→ 第一层 `3.5σ` 硬回撤减半与第二层单策略 Page CUSUM 不可逆退役 → 4 个百分点不交易区间（清仓与熔断绕过）；同时产出两套互不混淆的收益序列——① 与本金及账户闲置模型无关的固定统计口径 `skill_excess_returns` / `skill_stressed_excess_returns`（按 `idle_cash_model = "risk_free"` 计，**`evaluation`、第一层回撤与权重漂移均严格以本口径驱动**）；② 面向个人收益估算的账户口径 `net_total_returns` / `net_excess_returns`（按所选 `capital_usd` 与 `idle_cash_model` 计），并输出 `PeriodExecution` 供容量曲线消费；提供 `risk_free_returns` 时若缺任意日期直接报错失败即停（S2）；支持 U1 `funding_returns` 显式透传（S7）；
+   - `tsmom_sleeve_returns` 落地规范 `[1, 3, 12]` 个月（`21/63/252` 交易日）零自由参数多头趋势 + EWMA 波动率目标构件：输出纯风险资产收益 `gross_returns = w * r`（用于 `combine_sleeves` 与账户容量曲线，绝不内置免费无风险利率），并同步输出固定统计口径总收益 `total_returns_idle_at_rf = w * r + (1 - w) * rf`——**门禁 E 受保护确认/金库研究上报 `Outcome.adjudication["total_returns"]` 时必须使用 `total_returns_idle_at_rf`**，运行器扣除无风险利率后精确还原 `w * (r - rf)`。
 4. **信号准入规则（`evaluate_signal_admission`）**：
    - 先过 `gates.check_role_registration` 反角色洗白与冻结对冲四要素核对；
-   - `marginal_contribution` 路径要求基线与加入候选后的组合在完全一致的日期、成本与本金口径下对比（`return_driver` 需净夏普提升 ≥ 0.05、门禁 D `t_hac` 提升 ≥ 0.15、最大回撤恶化 ≤ 3 个百分点且 2 倍成本为正；`crisis_hedge` 须命中全部冻结危机符号预测并达冻结边际贡献门槛）；
+   - `marginal_contribution` 路径强制仅接收基线与增强后的两份 `UnifiedModelResult`（不再接受调用方手传原始序列），自动且仅读取其中与资本无关的 `skill_excess_returns` / `skill_stressed_excess_returns` 在相同日期下按门禁 D 口径对比（`return_driver` 需净夏普提升 ≥ 0.05、门禁 D `t_hac` 提升 ≥ 0.15、最大回撤恶化 ≤ 3 个百分点且 2 倍成本为正；`crisis_hedge` 须命中全部冻结危机符号预测并达冻结边际贡献门槛）；
    - `precommitted_pool` 路径落实决策 0030 第 2–3 条与模型 B 第 17 轮 **B2**：强制调用方传入从 `config/protocol.toml [admission.precommitted_pool]` 读取的冻结白名单 `hypothesis_id -> (decision_id, frozen_trial_id)`，三项全部精确匹配（目前仅 `H-0009 -> ("0030", "T-0006")`）并通过探索集三项基本体检后，**不偷看任何前向数据**纳入 G4 候选池（标记 `E1_provisional_pool`）；名单外或任一编号不匹配一律拒绝。
 5. **研究边界白名单与运行器侧 CSCV PBO**：
    - 将纯数学、零 I/O 的 `sqp.research.gates`、`sqp.research.costs`、`sqp.research.model` 加入 `src/sqp/checks/research.py` 的 `SQP_NAMES`（仅允许导入模块自身定义的类与函数，禁止重导出）；

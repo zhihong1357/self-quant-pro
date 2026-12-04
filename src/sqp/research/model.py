@@ -194,13 +194,23 @@ class UnifiedModelConfig:
 
 @dataclass(frozen=True)
 class UnifiedModelResult:
-    """Output of `combine_sleeves`: returns, weights, kill switches, and capacity executions."""
+    """Output of `combine_sleeves`: account returns, fixed skill returns, and executions.
+
+    - `skill_excess_returns` & `skill_stressed_excess_returns`: fixed statistical basis
+      (`idle_cash_model="risk_free"`, idle cash earns `idle_weight * rf` with zero idle fees);
+      `evaluation` and `evaluate_signal_admission` ALWAYS use this basis so statistical verdicts
+      never depend on account capital or idle-cash fee tiering (Model B Round-18 B3).
+    - `net_total_returns`, `net_excess_returns`, `stressed_excess_returns`: account-level returns
+      under the selected `(capital_usd, idle_cash_model)` for personal return estimation.
+    """
 
     dates: tuple[date, ...]
     gross_returns: tuple[float, ...]
     net_total_returns: tuple[float, ...]
     net_excess_returns: tuple[float, ...]
     stressed_excess_returns: tuple[float, ...]
+    skill_excess_returns: tuple[float, ...]
+    skill_stressed_excess_returns: tuple[float, ...]
     turnovers: tuple[float, ...]
     idle_cash_weights: tuple[float, ...]
     weights_history: tuple[dict[str, float], ...]
@@ -371,6 +381,8 @@ def combine_sleeves(
     net_total_list: list[float] = []
     net_excess_list: list[float] = []
     stressed_excess_list: list[float] = []
+    skill_excess_list: list[float] = []
+    skill_stressed_excess_list: list[float] = []
     turnover_list: list[float] = []
     idle_list: list[float] = []
     weights_hist: list[dict[str, float]] = []
@@ -555,6 +567,13 @@ def combine_sleeves(
         )
         prev_idle_cash = total_idle_cash
 
+        # Fixed capital-invariant statistical basis (`idle_cash_model="risk_free"`, Model B B3).
+        skill_gross_t = sleeve_contrib + funding_contrib + total_idle_cash * rf_t
+        skill_net_total_t = skill_gross_t - turnover_t * cost_rate
+        skill_excess_t = skill_net_total_t - rf_t
+        skill_stressed_excess_t = (skill_gross_t - turnover_t * cost_rate * stress_mult) - rf_t
+
+        # Account-level return under selected `(capital_usd, idle_cash_model)` for personal view.
         gross_t = sleeve_contrib + funding_contrib + idle_carry_1x
         net_total_t = gross_t - turnover_t * cost_rate - idle_exec_1x
         net_excess_t = net_total_t - rf_t
@@ -571,6 +590,8 @@ def combine_sleeves(
         net_total_list.append(net_total_t)
         net_excess_list.append(net_excess_t)
         stressed_excess_list.append(stressed_excess_t)
+        skill_excess_list.append(skill_excess_t)
+        skill_stressed_excess_list.append(skill_stressed_excess_t)
         turnover_list.append(turnover_t)
         idle_list.append(total_idle_cash)
         weights_hist.append(dict(new_weights))
@@ -588,7 +609,9 @@ def combine_sleeves(
         )
 
         # Update causal trackers AFTER period t completes (for t + 1).
-        cur_eq = max(0.0, cur_eq * (1.0 + net_total_t))
+        # Drive drawdown cap and weight drift from the fixed skill basis so `evaluation` and
+        # `skill_excess_returns` are strictly invariant to `capital_usd` and `idle_cash_model`.
+        cur_eq = max(0.0, cur_eq * (1.0 + skill_net_total_t))
         if cur_eq > peak_eq:
             peak_eq = cur_eq
         if unscaled_target:
@@ -596,7 +619,7 @@ def combine_sleeves(
             p_var_den = decay_p * p_var_den + alpha_p
             p_active_obs += 1
 
-        denom = 1.0 + gross_t
+        denom = 1.0 + skill_gross_t
         if denom > 1e-12:
             next_drifted: dict[str, float] = {}
             for sid, w in new_weights.items():
@@ -611,12 +634,12 @@ def combine_sleeves(
 
     ev = (
         calibration.evaluate_return_series(
-            net_excess_list,
+            skill_excess_list,
             periods_per_year=config.periods_per_year,
             trials=config.trials,
             ewc_nu=config.ewc_nu,
         )
-        if len(net_excess_list) >= 4
+        if len(skill_excess_list) >= 4
         else None
     )
     if len(net_total_list) >= 2:
@@ -632,6 +655,8 @@ def combine_sleeves(
         net_total_returns=tuple(net_total_list),
         net_excess_returns=tuple(net_excess_list),
         stressed_excess_returns=tuple(stressed_excess_list),
+        skill_excess_returns=tuple(skill_excess_list),
+        skill_stressed_excess_returns=tuple(skill_stressed_excess_list),
         turnovers=tuple(turnover_list),
         idle_cash_weights=tuple(idle_list),
         weights_history=tuple(weights_hist),
@@ -650,12 +675,15 @@ def combine_sleeves(
 
 @dataclass(frozen=True)
 class TsmomSleeveResult:
-    """Strictly causal canonical Track S time-series momentum sleeve output (Model B B1 #2).
+    """Strictly causal canonical Track S time-series momentum sleeve output (Model B B1 & B3).
 
-    `gross_returns` contains ONLY the risky-asset return (`weight * asset_return`) with ZERO
-    baked-in risk-free interest on idle cash; `idle_cash_weights = (1 - weight)` is passed to
-    `combine_sleeves` / `costs.build_u2_capacity_suite` so all idle cash obeys the exact same
-    realistic `idle_cash_model` (`ibkr_cash`, `tbill_etf`, or `tbill_direct`).
+    - `gross_returns`: pure risky-asset return (`w * r`) with ZERO baked-in RF; passed to
+      `combine_sleeves` via `to_sleeve_series()` so account capacity curves price all idle cash
+      through `idle_cash_model` (`ibkr_cash`, `tbill_etf`, `tbill_direct`).
+    - `total_returns_idle_at_rf`: `w * r + (1 - w) * rf` — the fixed statistical-basis total
+      return that Gate E guarded confirmation/vault studies MUST submit as
+      `Outcome.adjudication["total_returns"]` so runner RF subtraction yields `w * (r - rf)`.
+    - `risky_excess_returns`: `w * (r - rf) == total_returns_idle_at_rf - rf`.
     """
 
     dates: tuple[date, ...]
@@ -664,6 +692,7 @@ class TsmomSleeveResult:
     turnovers: tuple[float, ...]
     gross_returns: tuple[float, ...]
     risky_excess_returns: tuple[float, ...]
+    total_returns_idle_at_rf: tuple[float, ...]
 
     def to_sleeve_series(
         self,
@@ -718,8 +747,9 @@ def tsmom_sleeve_returns(
       strictly through `t - 1` (`0 .. t-1`);
     - Scales by `target_annual_vol / max(vol_floor, ewma_vol[t - 1])`, capped at `max_weight`;
     - Applies `gates.apply_no_trade_band` (full exit to 0.0 bypasses both band and cadence);
-    - Records pure risky-asset return `weight * asset_returns[t]` (NEVER bakes free RF into idle
-      cash; `idle_cash_weights = 1 - weight` is priced uniformly by `idle_cash_model`).
+    - Records pure risky-asset return `gross_returns = w * r` (for `combine_sleeves` & account
+      capacity curves) AND fixed statistical-basis `total_returns_idle_at_rf = w * r + (1 - w) * rf`
+      (for Gate E guarded adjudication so runner RF subtraction recovers exact `w * (r - rf)`).
     """
     clean_dates = _validate_strictly_ascending_dates(dates, "dates")
     n = len(clean_dates)
@@ -775,6 +805,7 @@ def tsmom_sleeve_returns(
     turnovers_out: list[float] = []
     gross_out: list[float] = []
     risky_excess_out: list[float] = []
+    total_idle_rf_out: list[float] = []
 
     for t in range(n):
         if t < warmup:
@@ -816,12 +847,14 @@ def tsmom_sleeve_returns(
         idle = max(0.0, 1.0 - new_w)
         risky_ret_t = new_w * rets[t]
         risky_exc_t = new_w * excess_asset[t]
+        total_idle_rf_t = risky_ret_t + idle * rfs[t]
 
         weights_out.append(new_w)
         idle_out.append(idle)
         turnovers_out.append(to_t)
         gross_out.append(risky_ret_t)
         risky_excess_out.append(risky_exc_t)
+        total_idle_rf_out.append(total_idle_rf_t)
 
         # Drift risky weight cleanly (assuming 0% cash return inside the pure-risky sleeve;
         # portfolio-level cash accrual is handled by `idle_cash_model`).
@@ -835,6 +868,7 @@ def tsmom_sleeve_returns(
         turnovers=tuple(turnovers_out),
         gross_returns=tuple(gross_out),
         risky_excess_returns=tuple(risky_excess_out),
+        total_returns_idle_at_rf=tuple(total_idle_rf_out),
     )
 
 
@@ -937,24 +971,23 @@ def evaluate_signal_admission(
     existing_hedge_specs: Mapping[str, gates.HedgeSpec] | None = None,
     # Required for `mode == "precommitted_pool"` (Model B Round-17 B2):
     precommitted_allowlist: Mapping[str, tuple[str, str]] | None = None,
-    # Inputs for `mode == "marginal_contribution"`:
-    dates: Sequence[date] | None = None,
-    baseline_excess_returns: Sequence[float] | None = None,
-    augmented_excess_returns: Sequence[float] | None = None,
-    augmented_stressed_excess_returns: Sequence[float] | None = None,
+    # Required for `mode == "marginal_contribution"` (Model B Round-18 B3 #2):
+    baseline_result: UnifiedModelResult | None = None,
+    augmented_result: UnifiedModelResult | None = None,
     crisis_window_returns: Mapping[str, float] | None = None,
     # Inputs for `mode == "precommitted_pool"` (Decision 0030):
     exploration_net_positive: bool | None = None,
     exploration_stressed_cost_positive: bool | None = None,
     exploration_mechanism_consistent: bool | None = None,
 ) -> AdmissionResult:
-    """Evaluate whether a signal enters the G4 unified model (Protocol §7, Decision 0030, B2).
+    """Evaluate whether a signal enters the G4 unified model (Protocol §7, Decision 0030, B2, B3).
 
     Always enforces anti-role-laundering (`gates.check_role_registration`) first.
     Supports two explicit, non-overlapping admission paths:
-    1. `marginal_contribution`: compares baseline vs baseline+candidate on identical dates and
-       cost/capital conventions using Gate D (`bartlett_ewc_floor_hac`) metrics (return drivers)
-       or frozen `HedgeSpec` crisis-sign & marginal drawdown/Calmar contribution (crisis hedges).
+    1. `marginal_contribution`: accepts ONLY two `UnifiedModelResult` instances (`baseline_result`
+       and `augmented_result`) on identical dates and reads ONLY their capital-invariant
+       `skill_excess_returns` / `skill_stressed_excess_returns` (`idle_cash_model="risk_free"`),
+       preventing account-level idle-cash tiering from ever leaking into admission (Model B B3).
     2. `precommitted_pool`: Decision 0030 §2-3 unconditional G4 pool admission (e.g. `H-0009`).
        REQUIRES `precommitted_allowlist` read from frozen `config/protocol.toml` mapping
        `hypothesis_id -> (decision_id, frozen_trial_id)`; all three MUST match verbatim or
@@ -1047,38 +1080,43 @@ def evaluate_signal_admission(
             forward_data_inspected=False,
         )
 
-    # mode == "marginal_contribution"
-    if dates is None or baseline_excess_returns is None or augmented_excess_returns is None:
+    # mode == "marginal_contribution" — strictly reads fixed skill basis from UnifiedModelResult.
+    if not isinstance(baseline_result, UnifiedModelResult) or not isinstance(
+        augmented_result, UnifiedModelResult
+    ):
         raise ValueError(
-            "marginal_contribution 准入必须提供 dates、"
-            "baseline_excess_returns 和 augmented_excess_returns"
+            "marginal_contribution 准入必须传入基线与增强后的两份 UnifiedModelResult"
+            "（自动读取与资本无关的 skill_excess_returns，门禁 B3）"
         )
-    _validate_strictly_ascending_dates(dates, "dates")
-    n = len(dates)
+    if baseline_result.dates != augmented_result.dates:
+        raise ValueError("baseline_result 与 augmented_result 的日期序列必须完全一致")
+    n = len(baseline_result.dates)
     if n < 4:
         raise ValueError("准入对比序列至少需要 4 期")
-    if len(baseline_excess_returns) != n or len(augmented_excess_returns) != n:
-        raise ValueError("baseline_excess_returns、augmented_excess_returns 与 dates 长度必须一致")
-    if augmented_stressed_excess_returns is None or len(augmented_stressed_excess_returns) != n:
-        raise ValueError("必须提供与 dates 等长的 augmented_stressed_excess_returns")
+
+    base_skill = baseline_result.skill_excess_returns
+    aug_skill = augmented_result.skill_excess_returns
+    aug_skill_stressed = augmented_result.skill_stressed_excess_returns
+    if len(base_skill) != n or len(aug_skill) != n or len(aug_skill_stressed) != n:
+        raise ValueError("UnifiedModelResult 的 skill_excess_returns 长度与日期不一致")
 
     base_ev = calibration.evaluate_return_series(
-        baseline_excess_returns,
+        base_skill,
         periods_per_year=spec.periods_per_year,
         trials=spec.trials,
         ewc_nu=spec.ewc_nu,
     )
     aug_ev = calibration.evaluate_return_series(
-        augmented_excess_returns,
+        aug_skill,
         periods_per_year=spec.periods_per_year,
         trials=spec.trials,
         ewc_nu=spec.ewc_nu,
     )
     base_cagr, base_mdd, _ = costs.compute_cagr_and_max_drawdown(
-        baseline_excess_returns, periods_per_year=spec.periods_per_year
+        base_skill, periods_per_year=spec.periods_per_year
     )
     aug_cagr, aug_mdd, _ = costs.compute_cagr_and_max_drawdown(
-        augmented_excess_returns, periods_per_year=spec.periods_per_year
+        aug_skill, periods_per_year=spec.periods_per_year
     )
 
     delta_sr = aug_ev.sharpe_annual - base_ev.sharpe_annual
@@ -1088,7 +1126,7 @@ def evaluate_signal_admission(
     failed = []
     reasons = []
 
-    if spec.require_stressed_cost_positive and sum(augmented_stressed_excess_returns) <= 0.0:
+    if spec.require_stressed_cost_positive and sum(aug_skill_stressed) <= 0.0:
         failed.append("stressed_cost_positive")
         reasons.append("加入候选信号后，压力成本累计超额收益不为正")
 
