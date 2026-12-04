@@ -204,15 +204,17 @@ target_annual_vol = 0.12
 max_gross_leverage = 1.0
 max_single_sleeve_weight = 0.40
 vol_floor_annual = 0.02
-small_capital_threshold_usd = 3000.0      # 本金低于 $3,000 时限制活跃槽位数，防固定佣金吞噬收益
+small_capital_threshold_usd = 3000.0      # 本金低于 $3,000 时限制活跃槽位数，防固定佣金吞噬收益（仅用于账户口径，B4）
 small_capital_max_positions = 5
-evaluation_idle_cash_model = "risk_free"  # evaluation 与 skill_excess_returns 固定按 risk_free 计（模型 B B3）
+evaluation_idle_cash_model = "risk_free"  # evaluation 与 skill_* 固定按标准无截断组合 + risk_free 计（B3/B4）
+gate_e_unified_total_return_field = "skill_total_returns"  # 多槽组合上报门禁 E 唯一合法总收益字段（S3a）
 default_idle_cash_model = "ibkr_cash"     # 仅用于账户层 net_total_returns / 个人收益估算
 
 [admission]
-# G4 信号准入规则（规程第 7 节 + 决策 0030 第 3 条 + 模型 B B2 冻结白名单 + B3 固定统计口径）
+# G4 信号准入规则（规程第 7 节 + 决策 0030 第 3 条 + B2/B3/B4/S1/S2）
 modes = ["marginal_contribution", "precommitted_pool"]
 marginal_contribution_basis = "skill_excess_returns_idle_at_rf"
+self_financing_families = []              # 仅冻结名单内家族允许引入 is_long_only=False 槽位（U2 阶段为空，S1c）
 return_driver_min_sharpe_improvement = 0.05
 return_driver_min_t_hac_improvement = 0.15
 return_driver_max_drawdown_worsening = 0.03

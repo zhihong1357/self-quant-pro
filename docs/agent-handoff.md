@@ -2,19 +2,19 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
-## 2026-12-04（PR #46 终稿，决策 0044，G4 盈利主线第 1 步）· Antigravity · 闭合模型 B 第 17 轮全部项及第 18 轮唯一阻塞项 B3（统计检验与账户闲置现金两口径严格分离）
+## 2026-12-04（PR #46 终稿，决策 0044，G4 盈利主线第 1 步）· Antigravity · 闭合模型 B 第 19 轮唯一阻塞项 B4 及全部建议项（S1/S2/S3/N1）
 
 **进展**
-- **模型 B 第 18 轮复核（`review_result_b18_pr46_b1_b2.md`）确认**：第 17 轮全部阻塞项 **B1、B2** 与建议项 **S1、S2、S3、S4、S5、S7** 全部闭合（`$1k/$3k/$10k/$100k` 四个资金点与独立推算完全一致，白名单 4 种组合与缺省报错全过）；仅指出 1 个小阻塞项 **B3**——账户口径闲置现金模型漏进统计检验，令零技能“现金吸收器”在 `$3k/$10k` 下通过准入、在 `$1M` 下被拒。
-- 已在 PR #46（`antigravity/g4-unified-model-costs-capacity-admission`）一次性闭合 **B3** 全部 5 条要求：
-  1. **新增固定统计口径 `idle_cash_model = "risk_free"`**（`src/sqp/research/costs.py`）：闲置现金固定按 `idle_weight * rf` 计息、零闲置费用/税；账户容量套件 `U2_IDLE_CASH_MODELS` 仍严格保留 `ibkr_cash`/`tbill_etf`/`tbill_direct` 三口径。
-  2. **统一模型双口径分离**（`src/sqp/research/model.py`）：`combine_sleeves` 同步产出与本金/账户模型完全无关的 `skill_excess_returns` / `skill_stressed_excess_returns`（固定按 `risk_free` 计），并用该固定口径驱动 `evaluation`、第一层回撤与权重漂移；`net_total_returns` / `net_excess_returns` 继续按所选 `(capital_usd, idle_cash_model)` 供个人收益估算。
-  3. **准入接口硬锁固定口径**：`evaluate_signal_admission(mode="marginal_contribution")` 改为**只接收两份 `UnifiedModelResult`**，不再允许调用方传入原始序列，自动且仅读取 `.skill_excess_returns` / `.skill_stressed_excess_returns`。
-  4. **TSMOM 补齐门禁 E 裁决总收益**：`TsmomSleeveResult` 新增 `total_returns_idle_at_rf = w * r + (1 - w) * rf`，供门禁 E 确认/金库研究上报 `Outcome.adjudication["total_returns"]`（运行器减 `rf` 精确还原 `w * (r - rf)`）。
-  5. **两口径规则冻结与完整测试**：在 `config/protocol.toml`（原 133 行仍零改动）、[决策 0044](decisions/0044-g4-unified-model-costs-capacity-and-admission.md) 与 `docs/protocol.md`（§7–§8）冻结两口径边界；补齐“现金吸收器在 `$3k/$10k/$1M` 全被拒且指标完全一致”、“`evaluation` 跨 4 档本金 × 5 种闲置现金模型逐位不变”、“TSMOM `total_returns_idle_at_rf - rf == w * (r - rf)`”及 `risk_free` 成本单测。
+- **模型 B 第 19 轮复核（`review_result_b19_pr46_b3.md`）确认**：第 18 轮阻塞项 **B3** 本身已闭合（现金吸收器在 `$3k/$10k/$1M` 三档全被拒且增量完全相同，TSMOM 恒等式误差 `3.5e-18`）；指出最后 1 个小阻塞项 **B4**（`< $3,000` 小资金持仓上限会截断活跃槽位，令 `skill_*` 与 `evaluation` 在 `< $3,000` 时仍随本金和槽位字母序变化）与 3 项加固建议（**S1、S2、S3**）及 1 条备忘（**N1**）。
+- 已在 PR #46（`antigravity/g4-unified-model-costs-capacity-admission`）一次性闭合 **B4** 与 **S1、S2、S3、N1**：
+  1. **B4（统计口径不受小资金持仓上限影响）**：`combine_sleeves` 当 `cap < config.small_capital_threshold_usd` 时，以标准组合（`capital_usd = config.small_capital_threshold_usd`, `idle_cash_model = "risk_free"`）计算 `skill_total_returns`、`skill_excess_returns`、`skill_stressed_excess_returns` 与 `evaluation`，同时账户层 `weights_history`、`executions` 与 `net_*` 继续完整保留 `< $3,000` 最多 5 槽上限。
+  2. **S1（杜绝收益口径声明不一致导致无风险利率双计）**：`SleeveSeries.__post_init__` 强校验 `internal_invested_weights[t] == 0` 时 `returns[t]` 必须为 `0.0`（S1b）；`config/protocol.toml [admission]` 新增冻结白名单 `self_financing_families = []`（U2 阶段为空），`evaluate_signal_admission` 拒收新增的未列白名单 `is_long_only = False` 槽位（S1c）；在 docstring 与决策 0044 写明未计入已投资部分不得含无风险利率（S1a）。
+  3. **S2（准入强核对运行设置一致）**：新增 `UnifiedRunSettings` 记录模型配置、单边成本率、压力倍数、无风险利率 SHA-256 指纹与 `non_long_only_sleeves`，`evaluate_signal_admission` 遇基线与增强结果设置不一致直接报错失败即停。
+  4. **S3（门禁 E 总收益口径全覆盖）**：`UnifiedModelResult` 新增 `skill_total_returns` 供多槽组合上报门禁 E（严禁用 `net_total_returns`，S3a）；`TsmomSleeveResult.total_returns_idle_at_rf` 在 `risk_free_returns = None` 时返回 `None` 失败即停，并写明须与运行器冻结 3M CMT 逐期一致（S3b）。
+  5. **N1 与测试**：决策 0044 记录第一层回撤熔断使用 `risk_free` 影子净值，将来 G5+ 模拟/实盘须复用同一影子净值；补齐 7 槽 25 次不变性、P3 现金吸收器 `$2,999/$3k/$10k` 及改名不变、`$2,999` 账户持仓 `≤ 5` 槽，以及 S1b/S1c/S2/S3a/S3b 全套回归单测。
 
 **下一步**
-- 交付 **第 19 轮小复审包（`review_package_b19_pr46_b3.md`）** 交模型 B 核对 B3 改动，签字放行后所有者用 `Create a merge commit` 合并 PR #46。
+- 交付 **第 20 轮小复审包（`review_package_b20_pr46_b4.md`）** 交模型 B 核对 B4 及 S1–S3，签字放行后所有者用 `Create a merge commit` 合并 PR #46。
 - 按所有者已拍板的 **选项 1**，紧接启动 **G4 盈利主线第 2 步（`$0` 成本）**：
   1. 跑 U2 百年零成本代理压测（Kenneth French 1926+ 股票 + 美国财政部 1990+ 利率曲线 + `tsmom_sleeve_returns` + 双税制 × 三闲置现金口径容量曲线，严格标注代理口径、不与真实 ETF 混算）；
   2. 完成 `H-0009`（`T-0006`）的冻结白名单 `precommitted_pool` 准入并产出第一条真实数据容量曲线与最佳资金区间，直冲 G4 验收。

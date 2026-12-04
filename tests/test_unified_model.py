@@ -269,7 +269,7 @@ def test_tsmom_b1_no_baked_rf_causality_and_capacity_handoff():
 
 
 def _make_stub_unified_result(
-    dates: list[date],
+    dates: tuple[date, ...],
     skill_excess: list[float],
     skill_stressed: list[float],
 ) -> model.UnifiedModelResult:
@@ -281,6 +281,7 @@ def _make_stub_unified_result(
         net_total_returns=zeros,
         net_excess_returns=zeros,
         stressed_excess_returns=zeros,
+        skill_total_returns=tuple(skill_excess),
         skill_excess_returns=tuple(skill_excess),
         skill_stressed_excess_returns=tuple(skill_stressed),
         turnovers=zeros,
@@ -293,6 +294,12 @@ def _make_stub_unified_result(
         cagr=0.0,
         max_drawdown=0.0,
         annual_vol=0.0,
+        run_settings=model.UnifiedRunSettings(
+            config=model.UnifiedModelConfig(),
+            one_way_cost_rate=0.0005,
+            stressed_cost_multiplier=2.0,
+            risk_free_sha256="none",
+        ),
     )
 
 
@@ -587,9 +594,231 @@ def test_b3_cash_absorber_rejected_and_evaluation_invariant_and_tsmom_rf_identit
                 capital_usd=cap,
                 risk_free_returns=rf_map,
             )
+            assert res.skill_total_returns == ref.skill_total_returns
             assert res.skill_excess_returns == ref.skill_excess_returns
             assert res.skill_stressed_excess_returns == ref.skill_stressed_excess_returns
             assert res.evaluation == ref.evaluation
+
+
+def test_b4_small_cap_invariance_p3_cash_absorber_and_s1_s2_s3_guards():
+    """Model B Round-19 B4 (#1-#4) + S1a/b/c + S2 + S3a/b complete regression suite."""
+    rng = random.Random(7)
+    n = 600
+    dates = _biz_dates(n)
+    rf_daily = 0.04 / 252.0
+    rf_list = [rf_daily] * n
+    rf_map = dict(zip(dates, rf_list, strict=True))
+
+    # --- B4 #1: 7 sleeves (> small_capital_max_positions=5) across 5 capitals x 5 idle models ---
+    seven_sleeves = [
+        model.SleeveSeries(
+            sleeve_id=f"slot_{i}",
+            track="track_s",
+            role="return_driver",
+            dates=dates,
+            returns=tuple(0.08 / 252.0 + rng.gauss(0.0, 0.16 / math.sqrt(252.0)) for _ in range(n)),
+            risk_budget=1.0,
+        )
+        for i in range(7)
+    ]
+    ref_7 = model.combine_sleeves(
+        seven_sleeves,
+        config=model.UnifiedModelConfig(min_vol_periods=20, idle_cash_model="risk_free"),
+        capital_usd=10_000.0,
+        risk_free_returns=rf_map,
+    )
+    assert ref_7.evaluation is not None
+    # S3a: skill_total_returns - rf == skill_excess_returns at every single period.
+    for t in range(n):
+        assert math.isclose(
+            ref_7.skill_total_returns[t] - rf_daily,
+            ref_7.skill_excess_returns[t],
+            abs_tol=1e-15,
+        )
+
+    for idle_mode in ("none", "risk_free", "ibkr_cash", "tbill_etf", "tbill_direct"):
+        for cap in (1_000.0, 2_999.0, 3_000.0, 10_000.0, 1_000_000.0):
+            res = model.combine_sleeves(
+                seven_sleeves,
+                config=model.UnifiedModelConfig(min_vol_periods=20, idle_cash_model=idle_mode),
+                capital_usd=cap,
+                risk_free_returns=rf_map,
+            )
+            assert res.skill_total_returns == ref_7.skill_total_returns
+            assert res.skill_excess_returns == ref_7.skill_excess_returns
+            assert res.skill_stressed_excess_returns == ref_7.skill_stressed_excess_returns
+            assert res.evaluation == ref_7.evaluation
+            # B4 #4: account-level weights_history at < $3,000 STILL enforces <= 5 active sleeves!
+            if cap < 3_000.0:
+                assert max(len(w) for w in res.weights_history) <= 5
+                assert max(len(w) for w in res.weights_history[30:]) == 5
+
+    # --- B4 #2 & #3: P3 adversarial test (4 good + zzz_weak + zero-skill aaa_/zzzz_ candidate) ---
+    base_5 = [
+        model.SleeveSeries(
+            sleeve_id=f"good{i}",
+            track="track_s",
+            role="return_driver",
+            dates=dates,
+            returns=tuple(0.10 / 252.0 + rng.gauss(0.0, 0.16 / math.sqrt(252.0)) for _ in range(n)),
+        )
+        for i in range(4)
+    ] + [
+        model.SleeveSeries(
+            sleeve_id="zzz_weak",
+            track="track_s",
+            role="return_driver",
+            dates=dates,
+            returns=tuple(
+                -0.10 / 252.0 + rng.gauss(0.0, 0.16 / math.sqrt(252.0)) for _ in range(n)
+            ),
+        )
+    ]
+    noise_raw = [rng.gauss(0.0, 0.004) for _ in range(n)]
+    noise_mean = sum(noise_raw) / n
+    absorber_rets = tuple(rf_daily + (x - noise_mean) for x in noise_raw)
+
+    cand_aaa = model.SleeveSeries(
+        sleeve_id="aaa_cash_absorber",
+        track="track_a",
+        role="return_driver",
+        dates=dates,
+        returns=absorber_rets,
+    )
+    cand_zzzz = model.SleeveSeries(
+        sleeve_id="zzzz_cash_absorber",
+        track="track_a",
+        role="return_driver",
+        dates=dates,
+        returns=absorber_rets,
+    )
+    adm_spec = model.AdmissionSpec(
+        hypothesis_id="H-0098",
+        family="u2.cash-absorber-p3",
+        role="return_driver",
+        mode="marginal_contribution",
+        periods_per_year=252.0,
+    )
+
+    p3_results: dict[tuple[str, float], model.AdmissionResult] = {}
+    for label, cand in (("aaa", cand_aaa), ("zzzz", cand_zzzz)):
+        for cap in (2_999.0, 3_000.0, 10_000.0):
+            cfg = model.UnifiedModelConfig(min_vol_periods=20, idle_cash_model="ibkr_cash")
+            rb = model.combine_sleeves(
+                base_5, config=cfg, capital_usd=cap, risk_free_returns=rf_map
+            )
+            ra = model.combine_sleeves(
+                [*base_5, cand], config=cfg, capital_usd=cap, risk_free_returns=rf_map
+            )
+            if cap < 3_000.0:
+                assert max(len(w) for w in ra.weights_history) <= 5
+            adm = model.evaluate_signal_admission(
+                adm_spec,
+                existing_family_roles={},
+                baseline_result=rb,
+                augmented_result=ra,
+            )
+            assert adm.admitted is False
+            p3_results[(label, cap)] = adm
+
+    ref_p3 = p3_results[("aaa", 3_000.0)]
+    for key, adm in p3_results.items():
+        assert adm.delta_sharpe_annual == ref_p3.delta_sharpe_annual, f"mismatch on {key}"
+        assert adm.delta_t_stat_hac == ref_p3.delta_t_stat_hac, f"mismatch on {key}"
+
+    # --- S1b: internal_invested_weights[t] == 0 with returns[t] != 0 MUST raise ValueError ---
+    with pytest.raises(ValueError, match="已投资权重为 0"):
+        model.SleeveSeries(
+            sleeve_id="bad_zero_inv",
+            track="track_a",
+            role="return_driver",
+            dates=dates,
+            returns=absorber_rets,
+            internal_invested_weights=(0.0,) * n,
+        )
+
+    # Hand-building TSMOM sleeve with total_returns_idle_at_rf (warmup w=0 has r=rf!=0) -> fails!
+    ts_s1 = model.tsmom_sleeve_returns(
+        dates,
+        [0.001 + rng.gauss(0.0, 0.01) for _ in range(n)],
+        risk_free_returns=rf_list,
+        lookbacks_periods=(10, 20, 40),
+        min_vol_periods=15,
+    )
+    assert ts_s1.total_returns_idle_at_rf is not None
+    with pytest.raises(ValueError, match="已投资权重为 0"):
+        model.SleeveSeries(
+            sleeve_id="bad_tsmom_double_rf",
+            track="track_s",
+            role="return_driver",
+            dates=dates,
+            returns=ts_s1.total_returns_idle_at_rf,
+            internal_invested_weights=ts_s1.weights,
+        )
+
+    # --- S1c: P4 is_long_only=False cash absorber MUST be rejected unless allowlisted ---
+    proto = tomllib.loads((ROOT / "config/protocol.toml").read_text(encoding="utf-8"))
+    sf_allowlist = model.parse_self_financing_families(proto)
+    assert sf_allowlist == frozenset()
+
+    cand_non_long = model.SleeveSeries(
+        sleeve_id="sneaky_non_long_absorber",
+        track="track_a",
+        role="return_driver",
+        dates=dates,
+        returns=absorber_rets,
+        is_long_only=False,
+    )
+    ts_base = ts_s1.to_sleeve_series(sleeve_id="tsmom_only")
+    cfg_10k = model.UnifiedModelConfig(min_vol_periods=20, idle_cash_model="ibkr_cash")
+    rb_ts = model.combine_sleeves(
+        [ts_base], config=cfg_10k, capital_usd=10_000.0, risk_free_returns=rf_map
+    )
+    ra_ts = model.combine_sleeves(
+        [ts_base, cand_non_long], config=cfg_10k, capital_usd=10_000.0, risk_free_returns=rf_map
+    )
+    adm_p4 = model.evaluate_signal_admission(
+        adm_spec,
+        existing_family_roles={},
+        self_financing_allowlist=sf_allowlist,
+        baseline_result=rb_ts,
+        augmented_result=ra_ts,
+    )
+    assert adm_p4.admitted is False
+    assert "self_financing_allowlist" in adm_p4.failed_checks
+
+    # --- S2: P6 mismatched cost rate or RF series between baseline and augmented -> ValueError ---
+    rb_20bps = model.combine_sleeves(
+        [ts_base],
+        config=cfg_10k,
+        capital_usd=10_000.0,
+        risk_free_returns=rf_map,
+        one_way_cost_rate=0.0020,
+    )
+    ra_0bps = model.combine_sleeves(
+        [ts_base, cand_aaa],
+        config=cfg_10k,
+        capital_usd=10_000.0,
+        risk_free_returns=rf_map,
+        one_way_cost_rate=0.0,
+    )
+    with pytest.raises(ValueError, match="不一致"):
+        model.evaluate_signal_admission(
+            adm_spec,
+            existing_family_roles={},
+            baseline_result=rb_20bps,
+            augmented_result=ra_0bps,
+        )
+
+    # --- S3b: tsmom_sleeve_returns without risk_free_returns sets total_returns_idle_at_rf=None ---
+    ts_no_rf = model.tsmom_sleeve_returns(
+        dates,
+        [0.001 + rng.gauss(0.0, 0.01) for _ in range(n)],
+        risk_free_returns=None,
+        lookbacks_periods=(10, 20, 40),
+        min_vol_periods=15,
+    )
+    assert ts_no_rf.total_returns_idle_at_rf is None
 
 
 def test_compute_pbo_cscv_noise_vs_true_edge_and_duplicate_attack():
