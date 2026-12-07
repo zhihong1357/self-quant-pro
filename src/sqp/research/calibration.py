@@ -15,6 +15,7 @@ Used in G3 (docs/roadmap.md) to:
 
 from __future__ import annotations
 
+import itertools
 import math
 import random
 from collections.abc import Sequence
@@ -864,4 +865,195 @@ def calibrate_engine_panel_noise(
         fpr_gross_t_hac=gross_hits / replications,
         fpr_net_t_hac=net_hits / replications,
         seed=seed,
+    )
+
+
+# --- 5. Combinatorially Symmetric Cross-Validation (CSCV) PBO (Bailey et al. 2017) ---
+
+
+@dataclass(frozen=True)
+class PboCscvResult:
+    """Probability of Backtest Overfitting computed via exact CSCV block splits.
+
+    Reference: Bailey, Borwein, Lopez de Prado, Zhu (2017), *The Probability of Backtest
+    Overfitting*, Journal of Computational Finance. Pure stdlib implementation using
+    mean-centered block sufficient statistics for exact, cancellation-free evaluation.
+    """
+
+    pbo: float
+    num_blocks: int
+    num_splits: int
+    num_arms: int
+    median_oos_sharpe_of_is_winner: float
+    mean_logit: float
+
+
+def compute_pbo_cscv(
+    arm_returns: Sequence[Sequence[float]],
+    *,
+    max_blocks: int = 16,
+    min_block_len: int = 4,
+) -> PboCscvResult:
+    """Compute exact CSCV PBO across `M >= 2` equal-length strategy/parameter arms.
+
+    Partitions the `N` periods into the largest even number `S <= max_blocks` of contiguous
+    blocks with each block having at least `min_block_len` periods (distributing `N % S`
+    evenly so zero observations are dropped). Across all `C(S, S/2)` equal-half splits
+    into in-sample (IS) and out-of-sample (OOS), measures the fraction of splits where the
+    IS Sharpe winner ranks at or below the OOS median (`rel_rank <= 0.5`, i.e., `logit <= 0`).
+    Ties for IS winner are broken conservatively by taking the tied arm with lowest OOS Sharpe.
+    """
+    m = len(arm_returns)
+    if m < 2:
+        raise ValueError("计算 CSCV PBO 至少需要 2 条同长收益序列（多臂比较）")
+    if isinstance(max_blocks, bool) or not isinstance(max_blocks, int) or max_blocks < 4:
+        raise ValueError("max_blocks 必须是不少于 4 的偶数")
+    if max_blocks % 2 != 0:
+        raise ValueError("max_blocks 必须是偶数")
+    if isinstance(min_block_len, bool) or not isinstance(min_block_len, int) or min_block_len < 2:
+        raise ValueError("min_block_len 必须是不少于 2 的整数")
+
+    n = len(arm_returns[0])
+    if n < 4 * min_block_len:
+        raise ValueError(
+            f"收益序列长度 ({n}) 过短，至少需要 {4 * min_block_len} 期才能构成 4 个以上 CSCV 分块"
+        )
+
+    cleaned: list[list[float]] = []
+    for idx, raw in enumerate(arm_returns):
+        if len(raw) != n:
+            raise ValueError(f"第 {idx} 臂序列长度 ({len(raw)}) 与第 0 臂 ({n}) 不一致")
+        vals: list[float] = []
+        for j, v in enumerate(raw):
+            if (
+                isinstance(v, bool)
+                or not isinstance(v, (int, float))
+                or not math.isfinite(float(v))
+            ):
+                raise ValueError(f"第 {idx} 臂第 {j} 期包含非有限数值")
+            vals.append(float(v))
+        cleaned.append(vals)
+
+    raw_s = min(max_blocks, n // min_block_len)
+    s = raw_s if raw_s % 2 == 0 else raw_s - 1
+    if s < 4:
+        raise ValueError("有效 CSCV 分块数不足 4 块")
+    half_s = s // 2
+
+    # Partition [0, n) into S contiguous blocks without dropping any observations.
+    base_len, rem = divmod(n, s)
+    block_lens: list[int] = [base_len + (1 if b < rem else 0) for b in range(s)]
+    block_bounds: list[tuple[int, int]] = []
+    pos = 0
+    for bl in block_lens:
+        block_bounds.append((pos, pos + bl))
+        pos += bl
+
+    # Precompute mean-centered sufficient statistics per (arm, block) to prevent cancellation.
+    arm_means: list[float] = []
+    block_sums: list[list[float]] = []
+    block_sqs: list[list[float]] = []
+    tot_sqs: list[float] = []
+    for vals in cleaned:
+        mu = sum(vals) / n
+        arm_means.append(mu)
+        b_sums: list[float] = []
+        b_sqs: list[float] = []
+        tq = 0.0
+        for lo, hi in block_bounds:
+            bs = 0.0
+            bq = 0.0
+            for t in range(lo, hi):
+                y = vals[t] - mu
+                bs += y
+                bq += y * y
+            b_sums.append(bs)
+            b_sqs.append(bq)
+            tq += bq
+        block_sums.append(b_sums)
+        block_sqs.append(b_sqs)
+        tot_sqs.append(tq)
+
+    overfit_splits = 0
+    num_splits = 0
+    logit_sum = 0.0
+    winner_oos_list: list[float] = []
+    inv_m_plus_1 = 1.0 / (m + 1.0)
+    tie_tol = 1e-12
+
+    for comb in itertools.combinations(range(s), half_s):
+        n_is = 0
+        for b in comb:
+            n_is += block_lens[b]
+        n_oos = n - n_is
+        inv_n_is = 1.0 / n_is
+        inv_n_oos = 1.0 / n_oos
+        inv_df_is = 1.0 / (n_is - 1)
+        inv_df_oos = 1.0 / (n_oos - 1)
+
+        sr_is: list[float] = []
+        sr_oos: list[float] = []
+        best_is = -math.inf
+
+        for a in range(m):
+            mu = arm_means[a]
+            bs_a = block_sums[a]
+            bq_a = block_sqs[a]
+            y_sum_is = 0.0
+            y_sq_is = 0.0
+            for b in comb:
+                y_sum_is += bs_a[b]
+                y_sq_is += bq_a[b]
+            # Because y is full-sample centered, sum(y_all) == 0 => y_sum_oos = -y_sum_is.
+            y_sum_oos = -y_sum_is
+            y_sq_oos = tot_sqs[a] - y_sq_is
+
+            mean_is = mu + y_sum_is * inv_n_is
+            var_is = (y_sq_is - y_sum_is * y_sum_is * inv_n_is) * inv_df_is
+            tol_is = 1e-24 * max(1.0, mean_is * mean_is)
+            val_is = 0.0 if var_is <= tol_is else mean_is / math.sqrt(var_is)
+
+            mean_oos = mu + y_sum_oos * inv_n_oos
+            var_oos = (y_sq_oos - y_sum_oos * y_sum_oos * inv_n_oos) * inv_df_oos
+            tol_oos = 1e-24 * max(1.0, mean_oos * mean_oos)
+            val_oos = 0.0 if var_oos <= tol_oos else mean_oos / math.sqrt(var_oos)
+
+            sr_is.append(val_is)
+            sr_oos.append(val_oos)
+            if val_is > best_is:
+                best_is = val_is
+
+        # Conservative IS tie-breaking: among arms tied for best IS Sharpe, take lowest OOS Sharpe.
+        winner_oos = min(sr_oos[a] for a in range(m) if sr_is[a] >= best_is - tie_tol)
+        winner_oos_list.append(winner_oos)
+
+        below = 0
+        equal = 0
+        for val_oos in sr_oos:
+            if val_oos < winner_oos - tie_tol:
+                below += 1
+            elif abs(val_oos - winner_oos) <= tie_tol:
+                equal += 1
+        rank_1based = below + 0.5 * (equal + 1)
+        rel_rank = rank_1based * inv_m_plus_1
+        logit = math.log(rel_rank / (1.0 - rel_rank))
+        logit_sum += logit
+        if rel_rank <= 0.5 + tie_tol:
+            overfit_splits += 1
+        num_splits += 1
+
+    winner_oos_list.sort()
+    mid = num_splits // 2
+    if num_splits % 2 == 1:
+        med_oos = winner_oos_list[mid]
+    else:
+        med_oos = 0.5 * (winner_oos_list[mid - 1] + winner_oos_list[mid])
+
+    return PboCscvResult(
+        pbo=overfit_splits / num_splits,
+        num_blocks=s,
+        num_splits=num_splits,
+        num_arms=m,
+        median_oos_sharpe_of_is_winner=med_oos,
+        mean_logit=logit_sum / num_splits,
     )
