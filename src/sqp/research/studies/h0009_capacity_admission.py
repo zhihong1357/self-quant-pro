@@ -264,6 +264,196 @@ def funding_carry(funding: pl.DataFrame, times: list[datetime]) -> pl.DataFrame:
     )
 
 
+def _causal_vol_medians(vol_tbl: pl.DataFrame) -> pl.DataFrame:
+    """Strictly causal daily cross-sectional median volatility (vol_tbl is already lagged 1 day)."""
+    if vol_tbl.is_empty():
+        return pl.DataFrame(schema={"day": pl.Datetime("us", "UTC"), "med_vol": pl.Float64})
+    return (
+        vol_tbl.group_by("day")
+        .agg(med_vol=pl.col("daily_vol").median())
+        .sort("day")
+        .with_columns(pl.col("med_vol").forward_fill())
+    )
+
+
+def simulate_band_executions(
+    weights: pl.DataFrame,
+    returns: pl.DataFrame,
+    carry: pl.DataFrame,
+    liq: pl.DataFrame,
+    vol_tbl: pl.DataFrame,
+    *,
+    min_volume: float,
+    micro_drift_band: float,
+) -> tuple[list[PeriodExecution], pl.DataFrame, dict[str, float]]:
+    """Simulate a true stateful per-symbol no-trade-band execution path (Model B Round-23 B1-A).
+
+    - Entries (`w_old == 0`), exits (`w_target == 0`), and sign flips ALWAYS execute to target.
+    - When holding direction is unchanged (`w_target` and `w_old` share the same non-zero sign):
+      if `micro_drift_band > 0` and `|w_target - w_old| < micro_drift_band`, no trade occurs and
+      the drifted holding `w_old` stays on the book (accumulating drift across periods until it
+      crosses the band, exits, or flips). Otherwise the contract rebalances cleanly to `w_target`.
+    - Both `gross_return` and `funding_return` are computed from realized holdings `w_act`, and
+      `legs` record exact realized trades `|w_act - w_old|`.
+    - At `micro_drift_band == 0.0`, reproduces frozen `T-0006` (`engine.portfolio_returns`) to
+      1e-12 on every period.
+    """
+    if not math.isfinite(micro_drift_band) or micro_drift_band < 0.0:
+        raise ValueError("micro_drift_band 必须是非负有限数字")
+
+    held_check = weights.join(returns, on=["symbol", "time"], how="left")
+    missing_n = held_check.filter(pl.col("ret").is_null()).height
+    if missing_n:
+        raise ValueError(f"有 {missing_n} 个持仓缺少当期收益，无法构造执行记录")
+
+    ret_map: dict[tuple[str, datetime], tuple[float, datetime]] = {}
+    for row in returns.iter_rows(named=True):
+        ret_map[(str(row["symbol"]), row["time"])] = (float(row["ret"]), row["next_time"])
+
+    carry_map: dict[tuple[str, datetime], float] = {}
+    if carry.height > 0:
+        for row in carry.select("symbol", "time", "carry").iter_rows(named=True):
+            carry_map[(str(row["symbol"]), row["time"])] = float(row["carry"])
+
+    targets_by_time: dict[datetime, dict[str, float]] = {}
+    for row in weights.sort("time", "symbol").iter_rows(named=True):
+        targets_by_time.setdefault(row["time"], {})[str(row["symbol"])] = float(row["weight"])
+
+    active_times = sorted(targets_by_time)
+    active_time_set = set(active_times)
+    max_next = returns["next_time"].max()
+
+    drifted_at: dict[datetime, dict[str, float]] = {}
+    period_rows: list[tuple[datetime, float, float]] = []
+    actual_weight_rows: list[tuple[str, datetime, float]] = []
+    trade_records: list[tuple[datetime, datetime, str, float]] = []
+    skipped_within_band = 0
+    max_abs_drift = 0.0
+
+    for t in active_times:
+        before_map = drifted_at.pop(t, {})
+        target_map = targets_by_time[t]
+        actual_map: dict[str, float] = {}
+        for sym in sorted(set(before_map) | set(target_map)):
+            w_old = before_map.get(sym, 0.0)
+            w_tgt = target_map.get(sym, 0.0)
+            same_sign_held = (w_tgt > 0.0 and w_old > 0.0) or (w_tgt < 0.0 and w_old < 0.0)
+            if micro_drift_band > 0.0 and same_sign_held and abs(w_tgt - w_old) < micro_drift_band:
+                w_act = w_old
+                skipped_within_band += 1
+                max_abs_drift = max(max_abs_drift, abs(w_tgt - w_act))
+            else:
+                w_act = w_tgt
+                dw = abs(w_act - w_old)
+                if t < max_next and dw > 1e-12:
+                    trade_records.append((t, t, sym, dw))
+            if abs(w_act) > 1e-15:
+                actual_map[sym] = w_act
+                actual_weight_rows.append((sym, t, w_act))
+
+        gross_t = 0.0
+        carry_t = 0.0
+        for sym, w_act in sorted(actual_map.items()):
+            r_val, _ = ret_map[(sym, t)]
+            gross_t += w_act * r_val
+            carry_t += w_act * carry_map.get((sym, t), 0.0)
+        denom = 1.0 + gross_t + carry_t
+        if denom <= 0.0:
+            raise ValueError(f"组合在 {t.isoformat()} 当期净值归零或为负（1 + 收益 <= 0）")
+        period_rows.append((t, gross_t, carry_t))
+
+        for sym, w_act in sorted(actual_map.items()):
+            r_val, n_t = ret_map[(sym, t)]
+            if n_t < max_next:
+                w_drifted = w_act * (1.0 + r_val) / denom
+                if n_t in active_time_set:
+                    drifted_at.setdefault(n_t, {})[sym] = w_drifted
+                elif abs(w_drifted) > 1e-12:
+                    trade_records.append((t, n_t, sym, abs(w_drifted)))
+
+    # Enrich realized trades with strictly lagged per-symbol liquidity and volatility.
+    legs_by_period: dict[datetime, list[TradeLeg]] = {}
+    adv_values: list[float] = []
+    dvol_values: list[float] = []
+    total_dw = 0.0
+    if trade_records:
+        trades_df = pl.DataFrame(
+            {
+                "period": pl.Series([r[0] for r in trade_records]).cast(pl.Datetime("us", "UTC")),
+                "time": pl.Series([r[1] for r in trade_records]).cast(pl.Datetime("us", "UTC")),
+                "symbol": [r[2] for r in trade_records],
+                "traded": [r[3] for r in trade_records],
+            }
+        ).sort("period", "symbol", "time")
+        liq_ff = (
+            every_day(liq)
+            .with_columns(pl.col("liquidity").forward_fill().over("symbol"))
+            .drop_nulls("liquidity")
+            if liq.height > 0
+            else pl.DataFrame(
+                schema={
+                    "symbol": pl.String,
+                    "day": pl.Datetime("us", "UTC"),
+                    "liquidity": pl.Float64,
+                }
+            )
+        )
+        med_vol = _causal_vol_medians(vol_tbl)
+        enriched = by_day(vol_tbl, by_day(liq_ff, trades_df))
+        enriched = (
+            enriched.with_columns(day=pl.col("time").dt.truncate("1d"))
+            .join(med_vol, on="day", how="left")
+            .drop("day")
+            .with_columns(
+                adv=pl.col("liquidity").fill_null(min_volume).clip(lower_bound=1.0),
+                dvol=pl.col("daily_vol").fill_null(pl.col("med_vol")).fill_null(0.04),
+            )
+            .sort("period", "symbol", "time")
+        )
+        for row in enriched.iter_rows(named=True):
+            dw = float(row["traded"])
+            adv = float(row["adv"])
+            dvol = float(row["dvol"])
+            total_dw += dw
+            adv_values.append(adv)
+            dvol_values.append(dvol)
+            legs_by_period.setdefault(row["period"], []).append(
+                TradeLeg(weight_delta=dw, adv_usd=adv, daily_vol=dvol, share_price_usd=1.0)
+            )
+
+    executions = [
+        PeriodExecution(
+            gross_return=gross_t,
+            invested_weight=0.0,
+            idle_cash_weight=1.0,
+            risk_free_return=0.0,
+            funding_return=carry_t,
+            legs=tuple(legs_by_period.get(p_time, ())),
+        )
+        for p_time, gross_t, carry_t in period_rows
+    ]
+    actual_weights_df = pl.DataFrame(
+        {
+            "symbol": pl.Series([r[0] for r in actual_weight_rows], dtype=pl.String),
+            "time": pl.Series([r[1] for r in actual_weight_rows]).cast(pl.Datetime("us", "UTC")),
+            "weight": pl.Series([r[2] for r in actual_weight_rows], dtype=pl.Float64),
+        }
+    )
+    adv_sorted = sorted(adv_values)
+    vol_sorted = sorted(dvol_values)
+    mid_adv = adv_sorted[len(adv_sorted) // 2] if adv_sorted else 0.0
+    mid_vol = vol_sorted[len(vol_sorted) // 2] if vol_sorted else 0.0
+    diag = {
+        "total_legs": float(len(trade_records)),
+        "total_turnover": rounded(total_dw) or 0.0,
+        "skipped_within_band_checks": float(skipped_within_band),
+        "max_abs_drift_from_target": rounded(max_abs_drift) or 0.0,
+        "median_leg_adv_usd": rounded(mid_adv) or 0.0,
+        "median_leg_daily_vol": rounded(mid_vol) or 0.0,
+    }
+    return executions, actual_weights_df, diag
+
+
 def build_executions(
     weights: pl.DataFrame,
     returns: pl.DataFrame,
@@ -274,143 +464,36 @@ def build_executions(
     min_volume: float,
     micro_drift_band: float,
 ) -> tuple[list[PeriodExecution], list[PeriodExecution], dict[str, float]]:
-    """Build exact contract-level PeriodExecution lists matching `engine.portfolio_returns`."""
-    held = (
-        weights.join(returns, on=["symbol", "time"], how="left")
-        .join(carry.select("symbol", "time", "carry"), on=["symbol", "time"], how="left")
-        .with_columns(pl.col("carry").fill_null(0.0))
+    """Build frozen T-0006 (`band=0`) and stateful `micro_drift_band` variant execution lists."""
+    execs_raw, _, raw_diag = simulate_band_executions(
+        weights,
+        returns,
+        carry,
+        liq,
+        vol_tbl,
+        min_volume=min_volume,
+        micro_drift_band=0.0,
     )
-    per_time = (
-        held.sort("time", "symbol")
-        .group_by("time")
-        .agg(
-            gross=(pl.col("weight") * pl.col("ret")).sum(),
-            carry=(pl.col("weight") * pl.col("carry")).sum(),
-            next_time=pl.col("next_time").first(),
-        )
-        .sort("time")
+    execs_band, _, band_diag = simulate_band_executions(
+        weights,
+        returns,
+        carry,
+        liq,
+        vol_tbl,
+        min_volume=min_volume,
+        micro_drift_band=micro_drift_band,
     )
-    drifted = (
-        held.join(per_time.select("time", "gross", pl.col("carry").alias("cash")), on="time")
-        .with_columns(
-            before=(
-                pl.col("weight") * (1.0 + pl.col("ret")) / (1.0 + pl.col("gross") + pl.col("cash"))
-            )
-        )
-        .select("symbol", pl.col("next_time").alias("time"), "before")
-    )
-    max_next = returns["next_time"].max()
-    trades = (
-        weights.select("symbol", "time", "weight")
-        .join(drifted, on=["symbol", "time"], how="full", coalesce=True)
-        .with_columns(pl.col("weight").fill_null(0.0), pl.col("before").fill_null(0.0))
-        .filter(pl.col("time") < max_next)
-        .with_columns(traded=(pl.col("weight") - pl.col("before")).abs())
-        .filter(pl.col("traded") > 1e-12)
-        .sort("time", "symbol")
-    )
-
-    # Carry forward per-symbol lagged liquidity for exiting contracts (strictly causal).
-    liq_ff = (
-        every_day(liq)
-        .with_columns(pl.col("liquidity").forward_fill().over("symbol"))
-        .drop_nulls("liquidity")
-    )
-    trades_meta = by_day(vol_tbl, by_day(liq_ff, trades))
-    med_vol_by_time = (
-        trades_meta.group_by("time")
-        .agg(med_vol=pl.col("daily_vol").median())
-        .sort("time")
-        .with_columns(pl.col("med_vol").forward_fill().fill_null(0.04))
-    )
-    trades_meta = (
-        trades_meta.join(med_vol_by_time, on="time", how="left")
-        .with_columns(
-            adv=pl.col("liquidity").fill_null(min_volume).clip(lower_bound=1.0),
-            dvol=pl.col("daily_vol").fill_null(pl.col("med_vol")).fill_null(0.04),
-        )
-        .select("symbol", "time", "weight", "before", "traded", "adv", "dvol")
-    )
-
-    opened = per_time.select("time", period=pl.col("time"))
-    closed = per_time.select(pl.col("next_time").alias("time"), period=pl.col("time")).join(
-        opened, on="time", how="anti"
-    )
-    assigned = trades_meta.join(pl.concat([opened, closed]), on="time").sort(
-        "period", "symbol", "time"
-    )
-
-    legs_raw_by_period: dict[datetime, list[TradeLeg]] = {}
-    legs_clean_by_period: dict[datetime, list[TradeLeg]] = {}
-    adv_values: list[float] = []
-    dvol_values: list[float] = []
-    micro_filtered_count = 0
-    total_leg_count = 0
-    total_dw_sum = 0.0
-    filtered_dw_sum = 0.0
-
-    for row in assigned.iter_rows(named=True):
-        p_time = row["period"]
-        w_new = float(row["weight"])
-        w_old = float(row["before"])
-        dw = float(row["traded"])
-        adv = float(row["adv"])
-        dvol = float(row["dvol"])
-        total_leg_count += 1
-        total_dw_sum += dw
-        adv_values.append(adv)
-        dvol_values.append(dvol)
-        leg = TradeLeg(weight_delta=dw, adv_usd=adv, daily_vol=dvol, share_price_usd=1.0)
-        legs_raw_by_period.setdefault(p_time, []).append(leg)
-        same_sign_held = (w_new > 0.0 and w_old > 0.0) or (w_new < 0.0 and w_old < 0.0)
-        if same_sign_held and dw < micro_drift_band:
-            micro_filtered_count += 1
-            filtered_dw_sum += dw
-        else:
-            legs_clean_by_period.setdefault(p_time, []).append(leg)
-
-    execs_raw: list[PeriodExecution] = []
-    execs_clean: list[PeriodExecution] = []
-    for row in per_time.iter_rows(named=True):
-        p_time = row["time"]
-        gross_t = float(row["gross"])
-        carry_t = float(row["carry"])
-        execs_raw.append(
-            PeriodExecution(
-                gross_return=gross_t,
-                invested_weight=0.0,
-                idle_cash_weight=1.0,
-                risk_free_return=0.0,
-                funding_return=carry_t,
-                legs=tuple(legs_raw_by_period.get(p_time, ())),
-            )
-        )
-        execs_clean.append(
-            PeriodExecution(
-                gross_return=gross_t,
-                invested_weight=0.0,
-                idle_cash_weight=1.0,
-                risk_free_return=0.0,
-                funding_return=carry_t,
-                legs=tuple(legs_clean_by_period.get(p_time, ())),
-            )
-        )
-
-    adv_sorted = sorted(adv_values)
-    vol_sorted = sorted(dvol_values)
-    mid_adv = adv_sorted[len(adv_sorted) // 2] if adv_sorted else 0.0
-    mid_vol = vol_sorted[len(vol_sorted) // 2] if vol_sorted else 0.0
     diag = {
-        "total_legs": float(total_leg_count),
-        "micro_drift_legs_filtered": float(micro_filtered_count),
-        "filtered_turnover_share": (
-            rounded(filtered_dw_sum / total_dw_sum) if total_dw_sum > 0.0 else 0.0
-        )
-        or 0.0,
-        "median_leg_adv_usd": rounded(mid_adv) or 0.0,
-        "median_leg_daily_vol": rounded(mid_vol) or 0.0,
+        "total_legs": raw_diag["total_legs"],
+        "raw_total_turnover": raw_diag["total_turnover"],
+        "band_total_legs": band_diag["total_legs"],
+        "band_total_turnover": band_diag["total_turnover"],
+        "band_skipped_within_band_checks": band_diag["skipped_within_band_checks"],
+        "band_max_abs_drift_from_target": band_diag["max_abs_drift_from_target"],
+        "median_leg_adv_usd": raw_diag["median_leg_adv_usd"],
+        "median_leg_daily_vol": raw_diag["median_leg_daily_vol"],
     }
-    return execs_raw, execs_clean, diag
+    return execs_raw, execs_band, diag
 
 
 def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outcome:
@@ -518,6 +601,7 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
         min_trade_notional_usd=float(params["min_trade_notional_usd"]),
     )
 
+    band_pct = float(params.get("micro_drift_band", 0.01)) * 100.0
     curve_proto = build_capacity_curve(
         execs_raw,
         proto_model,
@@ -526,9 +610,9 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
         stressed_cost_multiplier=stress_mult,
         ewc_nu=ewc_nu,
         enforce_min_trade_notional=True,
-        label="H-0009 规程标准吃单（5 bps + 2 bps 半价差 + 平方根冲击）",
+        label="冻结 T-0006 原版规程标准吃单（不交易区间=0%，5 bps + 2 bps 半价差 + 平方根冲击）",
     )
-    curve_clean = build_capacity_curve(
+    curve_band = build_capacity_curve(
         execs_clean,
         proto_model,
         periods_per_year=ppy,
@@ -536,7 +620,10 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
         stressed_cost_multiplier=stress_mult,
         ewc_nu=ewc_nu,
         enforce_min_trade_notional=True,
-        label="H-0009 规程标准吃单（过滤 <1% 同向微漂移碎单）",
+        label=(
+            f"预登记 {band_pct:.0f}% 不交易区间执行变体（非冻结 T-0006；"
+            "真实漂移持仓路径，规程吃单）"
+        ),
     )
     curve_emp = build_capacity_curve(
         execs_clean,
@@ -546,7 +633,10 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
         stressed_cost_multiplier=stress_mult,
         ewc_nu=ewc_nu,
         enforce_min_trade_notional=True,
-        label=f"H-0009 实测 Abdi-Ranaldo 半价差压力（中位数 {emp_spread_bps:.1f} bps，可执行腿）",
+        label=(
+            f"预登记 {band_pct:.0f}% 变体·实测 Abdi-Ranaldo 半价差压力"
+            f"（探索集全样本中位数估计 {emp_spread_bps:.1f} bps，非冻结 T-0006）"
+        ),
     )
     curve_maker = build_capacity_curve(
         execs_clean,
@@ -556,7 +646,10 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
         stressed_cost_multiplier=stress_mult,
         ewc_nu=ewc_nu,
         enforce_min_trade_notional=True,
-        label="H-0009 挂单参考（2 bps，可执行腿，仅作参照不作裁决）",
+        label=(
+            f"预登记 {band_pct:.0f}% 变体·挂单参考"
+            "（2 bps，假设 100% 成交且无逆向选择，仅作参照不作裁决）"
+        ),
     )
 
     # Precommitted-pool admission strictly per Decision 0030 & 0044 (zero forward data inspected).
@@ -632,6 +725,7 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
         "segment": "exploration",
         "periods": net_1x.height,
         "observed_median_half_spread_bps": rounded(emp_spread_bps),
+        "observed_half_spread_basis": "exploration_full_sample_median_stress_param",
         "leg_diagnostics": leg_diag,
         "t0006_replication_exploration": {
             "taker": sum_taker,
@@ -642,10 +736,10 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
         },
         "admission": adm_dict,
         "capacity_curves": {
-            "protocol_taker": curve_proto.to_dict(),
-            "protocol_taker_clean_drift": curve_clean.to_dict(),
-            "empirical_spread_taker": curve_emp.to_dict(),
-            "maker_reference": curve_maker.to_dict(),
+            "frozen_t0006_protocol_taker": curve_proto.to_dict(),
+            "variant_band_1pct_protocol_taker": curve_band.to_dict(),
+            "variant_band_1pct_empirical_spread_taker": curve_emp.to_dict(),
+            "variant_band_1pct_maker_reference": curve_maker.to_dict(),
         },
     }
 
@@ -658,18 +752,22 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
     min_proto = fmt_usd(curve_proto.min_viable_capital_usd)
     opt_proto = fmt_opt(curve_proto.optimal_capital_range_usd)
     max_proto = fmt_usd(curve_proto.max_capacity_usd)
-    min_clean = fmt_usd(curve_clean.min_viable_capital_usd)
-    opt_clean = fmt_opt(curve_clean.optimal_capital_range_usd)
+    min_band = fmt_usd(curve_band.min_viable_capital_usd)
+    opt_band = fmt_opt(curve_band.optimal_capital_range_usd)
+    max_band = fmt_usd(curve_band.max_capacity_usd)
 
     sections = {
         SECTIONS[0]: (
             f"H-0009（T-0006 冻结每周中小永续资金费率套利）在 U1 探索集（{net_1x.height} 周）"
             f"完成预承诺池准入与首条真实数据容量曲线测算，结论：**{verdict_label}**，"
             f"全程零偷看确认集与前向数据（`forward_data_inspected = False`）。"
-            f"规程标准吃单（5 bps + 2 bps 半价差 + 平方根冲击）峰值夏普 "
+            f"冻结 T-0006 原版规程吃单（无不交易区间，严格 $10 最小下单额）峰值夏普 "
             f"{curve_proto.peak_sharpe_annual:.2f}，最小可行本金 {min_proto}，"
-            f"最佳资金区间 {opt_proto}，最大容量上限 {max_proto}；"
-            f"过滤 <1% 同向微漂移碎单后最小可行本金 {min_clean}，最佳资金区间 {opt_clean}。"
+            f"最佳资金区间 {opt_proto}，最大容量上限 {max_proto}。"
+            f"另单列 T-0008 预登记 {band_pct:.0f}% 不交易区间可执行变体（非冻结 T-0006，"
+            "按实际漂移持仓逐期计收益与换手）：峰值夏普 "
+            f"{curve_band.peak_sharpe_annual:.2f}，最小可行本金 {min_band}，"
+            f"最佳资金区间 {opt_band}，最大容量上限 {max_band}。"
         ),
         SECTIONS[1]: (
             "假说卡 `registry/hypotheses/H-0009.toml` 与决策 0030："
@@ -680,18 +778,25 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
             f"仅通过时点接口读取 U1 探索集 `um-klines-1h` 与 `um-funding`"
             f"（{params['read_from']} 至 {params['read_until']}），"
             f"零触碰确认集、金库与 2026-12-01 起的前向段。"
-            f"共生成 {int(leg_diag['total_legs'])} 条真实逐合约调仓腿，"
+            f"冻结 T-0006 原版共生成 {int(leg_diag['total_legs'])} 条真实逐合约调仓腿"
+            f"（总换手 {leg_diag['raw_total_turnover']:.2f}），"
+            f"预登记 {band_pct:.0f}% 不交易区间变体实成交 {int(leg_diag['band_total_legs'])} 条腿"
+            f"（总换手 {leg_diag['band_total_turnover']:.2f}，"
+            f"最大单合约偏离 {leg_diag['band_max_abs_drift_from_target']:.4f}），"
             f"中位单合约 30 日成交额 ${leg_diag['median_leg_adv_usd']:,.0f}，"
-            f"实测持仓 Abdi-Ranaldo 半价差中位数 {emp_spread_bps:.1f} bps。"
+            f"探索集全样本实测持仓 Abdi-Ranaldo 半价差中位数估计为 {emp_spread_bps:.1f} bps"
+            "（仅作压力测试参数）。"
         ),
         SECTIONS[3]: (
-            "严格按决策 0030 冻结的 T-0006 参数复现每周组合与漂移换手，不改动任何参数；"
-            "逐合约按滞后 30 日中位成交额与滞后 30 日日波动率构造 `PeriodExecution`，"
-            "送入决策 0044 冻结的 `CryptoCostModel` 与 `build_capacity_curve`"
-            "（门禁 D `ewc_nu=12`）。"
+            "严格按决策 0030 冻结的 T-0006 参数复现每周组合与漂移换手，不改动任何参数用于准入；"
+            "同时在 `simulate_band_executions` 中单列模拟试验卡预登记的 "
+            f"{band_pct:.0f}% 不交易区间执行变体（建仓/清仓/反手必成交，同向偏离不足 "
+            f"{band_pct:.0f}% 时保留实际漂移持仓并跨期累积漂移，毛收益、资金费与成交腿严格同源）。"
+            "全部成交腿按滞后 30 日中位成交额与滞后 30 日日波动率送入决策 0044 冻结的 "
+            "`CryptoCostModel` 与 `build_capacity_curve`（门禁 D `ewc_nu=12`）。"
         ),
         SECTIONS[4]: (
-            f"探索集 T-0006 复现（Abdi-Ranaldo 吃单）："
+            f"探索集冻结 T-0006 复现（Abdi-Ranaldo 吃单）："
             f"年化 HAC 夏普 {sum_taker['sharpe_annual_hac']}，"
             f"2022 熊市夏普 {bear_sharpe}，"
             f"2 倍吃单总收益 {sum_taker_2x['total_return']}，"
@@ -699,32 +804,39 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
             f"价格分项总收益 {sum_price['total_return']}。"
         ),
         SECTIONS[5]: (
-            f"按决策 0030 第 3 条与决策 0044 走冻结白名单 `precommitted_pool` 准入："
+            f"按决策 0030 第 3 条与决策 0044 走冻结白名单 `precommitted_pool` 准入"
+            "（严格仅基于冻结 T-0006 原版结果，不采信不交易区间变体）："
             f"假说 `H-0009`、决策 `0030`、试验 `T-0006` 三项精确匹配，探索集三项体检"
             f"（净收益={exp_net_pos}、2 倍压力={exp_stress_pos}、机制一致={exp_mech_ok}），"
             f"准入结论 `{adm.status}` / `{adm.evidence_level}`，零前向窥视。"
         ),
         SECTIONS[6]: (
-            "### 1. 规程标准吃单容量曲线"
-            "（冻结默认：5 bps + 2 bps + 平方根冲击，严格 $10 最小下单额）\n\n"
+            "### 1. 冻结 T-0006 原版规程标准吃单容量曲线"
+            "（无不交易区间，5 bps + 2 bps + 平方根冲击，严格 $10 最小下单额）\n\n"
             f"{curve_proto.format_markdown()}\n\n"
-            "### 2. 过滤 <1% 同向微漂移碎单后的规程吃单容量曲线\n\n"
-            f"{curve_clean.format_markdown()}\n\n"
-            f"### 3. 实测 Abdi-Ranaldo 半价差压力曲线（中位数 {emp_spread_bps:.1f} bps）\n\n"
+            f"### 2. T-0008 预登记 {band_pct:.0f}% 不交易区间执行变体·规程吃单容量曲线"
+            "（非冻结 T-0006；真实漂移持仓路径）\n\n"
+            f"{curve_band.format_markdown()}\n\n"
+            f"### 3. 预登记 {band_pct:.0f}% 变体·实测 Abdi-Ranaldo 半价差压力曲线"
+            f"（探索集全样本中位数估计 {emp_spread_bps:.1f} bps，非冻结 T-0006）\n\n"
             f"{curve_emp.format_markdown()}\n\n"
-            "### 4. 挂单参考曲线（2 bps，仅作参照）\n\n"
+            f"### 4. 预登记 {band_pct:.0f}% 变体·挂单参考曲线"
+            "（2 bps，假设 100% 成交且无逆向选择，仅作参照不作裁决）\n\n"
             f"{curve_maker.format_markdown()}"
         ),
         SECTIONS[7]: (
             "全部容量曲线均已逐档并列计算 2 倍执行成本压力与 5% 日成交额参与率硬上限，"
-            f"并额外提供实测中位半价差（{emp_spread_bps:.1f} bps）压力曲线，"
-            f"以及挂单参考曲线（峰值夏普 {curve_maker.peak_sharpe_annual:.2f}）。"
+            f"并额外提供基于探索集全样本中位数估计（{emp_spread_bps:.1f} bps）"
+            "的实测半价差压力曲线，"
+            f"以及挂单参考曲线（峰值夏普 {curve_maker.peak_sharpe_annual:.2f}，"
+            "假设挂单全部成交且无逆向选择，仅作上限参照）。"
         ),
         SECTIONS[8]: (
             "适用范围：Binance U 本位中小永续合约周度横截面资金费率套利。"
             "当前证据等级为 `E1_provisional_pool`（仅探索集 + 预承诺入池），"
             "须待整体统一模型完成前向追踪（自 2026-12-01 起）"
             "并通过单侧 Page CUSUM 与前向门槛后方可升档。"
+            "报告中单列的 1% 不交易区间变体仅用于实盘可执行容量测算，不替代冻结 T-0006 规格。"
         ),
     }
 

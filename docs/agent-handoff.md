@@ -11,18 +11,19 @@
   - **同源无风险利率 IPC**：新增 `PointInTime.risk_free_returns(return_dates, frequency=..., segment_start=...)` 及沙箱帧 `MSG_REQ_RF` / `MSG_RESP_RF`，经同一 `_authorize` 后直接调用运行器 `calendar.compute_risk_free_returns`，保证研究代码拿到的 3M CMT 与运行器逐位一致。
   - **准入指纹强绑定**：`evaluate_signal_admission` 新增可选 `expected_risk_free_sha256`、`AdmissionResult` 新增 `risk_free_sha256` 字段，直接封死“传全零 RF 绕过非零检查”的理论残余（模型 B 第 22 轮 §3）。
 - **2. 任务 A（直冲 G4 验收）：`T-0008`（`src/sqp/research/studies/h0009_capacity_admission.py`）**：
-  - 严格只读 U1 探索集（`read_until = 2024-01-31T23:59:59`，零偷看确认集/金库/前向），逐字复现决策 0030 冻结的 `T-0006` 周度资金费率组合，逐合约构造与 `engine.portfolio_returns` 换手率 `1e-12` 对齐的 `PeriodExecution`/`TradeLeg`。
-  - 并列输出 4 条 `$1k–$50M` 固定本金容量曲线：① `protocol_taker`（严格未滤微漂移 exact T-0006 换手，如实暴露无死区微漂移在 `$10` 最小下单额上的拦截）；② `protocol_taker_clean_drift`（默认 `micro_drift_band = 0.01`，过滤同向 `< 1%` 价格微漂移碎单、100% 保留建仓/清仓/反手，输出真实可执行最小可行本金/最佳资金区间/容量上限，并在 `leg_diagnostics` 留痕 `filtered_turnover_share`）；③ `empirical_spread_taker`（实测 Abdi-Ranaldo 中位半价差压力，可执行腿）；④ `maker_reference`（2 bps 挂单参考，可执行腿）。
-  - 走冻结白名单 `evaluate_signal_admission(mode="precommitted_pool")` 检验 `H-0009 -> ("0030", "T-0006")` 并输出全部 9 节中文报告（探索试验 `verdict = None`）。
+  - 严格只读 U1 探索集（`read_until = 2024-01-31T23:59:59`，零偷看确认集/金库/前向），逐字复现决策 0030 冻结的 `T-0006` 周度资金费率组合，并走冻结白名单 `evaluate_signal_admission(mode="precommitted_pool")` 检验 `H-0009 -> ("0030", "T-0006")`（严格仅基于冻结 `T-0006` 原版，探索试验 `verdict = None`）。
+  - **已按模型 B 第 23 轮 B1 方案 A 重写 `simulate_band_executions` / `build_executions`**：逐合约状态机真实模拟 1% 不交易区间（建仓/清仓/反手必成交；同向偏离 `< 1%` 时保留实际漂移持仓并跨期累积漂移，毛收益、资金费与成交腿均来自同一真实持仓路径，`band = 0` 逐期与冻结 `T-0006` 对齐至 `1e-12`，`band > 0` 逐期与实际持仓传入 `engine.portfolio_returns` 对齐至 `1e-12`，完整复现模型 B 单合约 12 周场景：4 笔成交、换手 `0.0865`、毛收益 `0.05172`）。
+  - 并列输出 4 条 `$1k–$50M` 固定本金容量曲线，并明确区分冻结原版与预登记变体：① `frozen_t0006_protocol_taker`（冻结 `T-0006` 原版 `band=0`）；② `variant_band_1pct_protocol_taker`（预登记 1% 不交易区间变体，非冻结 `T-0006`）；③ `variant_band_1pct_empirical_spread_taker`（同变体 + 探索集全样本实测 Abdi-Ranaldo 中位半价差压力，已注明 N1 全样本估计）；④ `variant_band_1pct_maker_reference`（同变体 + 2 bps 挂单参考，已注明 N5 假设 100% 成交且无逆向选择）。
 - **3. 任务 B（`$0` 协助拍板商业 ETF 数据采购）：`T-0009`（`src/sqp/research/studies/u2_proxy_stress.py` + 草稿假说卡 `registry/hypotheses/H-0011.toml`）**：
   - 严格只读 U2 探索段（`knowable_time <= 2015-12-31T23:59:59Z`，零触碰 2016–2023 确认段与 2024–2026-11 金库段），全程显式标注 `proxy_only_not_real_etf = True`。
-  - 三轨输出：① 1926–2015 Kenneth French 百年美股 TSMOM 代理 vs 买入持有（含大萧条/1970s 滞胀/互联网泡沫/2008 危机/2010–2015 QE 五大体制）；② 1993–2015 U2 美股 + 严格滞后久期/凸性合成 10 年美债统一模型，全部经 `pit.risk_free_returns` 取同源 3M CMT，并列输出 `0% vs 30%` 非美股息预扣税 × 三种闲置现金（`ibkr_cash`/`tbill_etf`/`tbill_direct`）× 1 倍/2 倍成本 × 10 bps 合成管理费容量套件；③ 49 行业广度 TSMOM 探索段边际贡献预演（强传 `expected_risk_free_sha256`）。
-- **踩到的坑（均已通过端到端沙箱测试拦截并修复）**：① 探索试验 `Outcome.verdict` 必须为 `None`（`run.py` 仅允许正式裁决返回四值之一）；② `engine.summarize` 不含 `total_return`，已补 `_summarize_with_total`；③ 无死区微漂移会在 `$1k–$100k` 触发单腿 `< $10` 拦截，因此把实测半价差与挂单参考统一落在可执行腿并保留未滤原始曲线并列对照；④ 主动发现并封堵了 U1 探索段跨宇宙读取 `kenneth-french/*` 泄露 U2 确认段的潜在漏洞。
+  - 三轨输出：① 1926–2015 Kenneth French 百年美股 TSMOM 代理 vs 买入持有（含大萧条/1970s 滞胀/互联网泡沫/2008 危机/2010–2015 QE 五大体制）；② 1993–2015 U2 美股 + 严格滞后久期/凸性合成 10 年美债统一模型，全部经 `pit.risk_free_returns` 取同源 3M CMT，并列输出 `0% vs 30%` 非美股息预扣税（注 N4：美债 ETF 合格利息收入 QII 在美国税法下可能免扣，30% 为保守上限）× 三种闲置现金（`ibkr_cash`/`tbill_etf`/`tbill_direct`）× 1 倍/2 倍成本 × 10 bps 合成管理费容量套件；③ 49 行业广度 TSMOM 探索段边际贡献预演（强传 `expected_risk_free_sha256`；注 N3：探索预演传 `existing_family_roles={}`，将来正式准入必传真实家族角色表）。
+- **运营备忘（模型 B 第 23 轮 N2）**：未来启动确认段/金库段 U2 正式试验时，试验卡中须通过 `@YYYYMMDD` 显式钉住 Kenneth French 快照日期以确保长期可复现。
+- **踩到的坑（均已通过测试与模型 B 第 23 轮拦截并修复）**：① 探索试验 `Outcome.verdict` 必须为 `None`；② `engine.summarize` 不含 `total_return`，已补 `_summarize_with_total`；③ 主动封堵 U1 探索段跨宇宙读取 `kenneth-french/*` 泄露 U2 确认段的漏洞；④ 按模型 B 第 23 轮 B1 将“只滤成交腿不改持仓”升级为真实状态机不交易区间执行模拟。
 
 **下一步**
-- 将 **第 23 轮复审包（`review_package_b23_pr49_g4_step2.md`）** 交模型 B 独立复核 PR #49；
+- 将 **第 24 轮极小复审包（`review_package_b24_pr49_b1.md`，仅 3 文件增量 `93db340..HEAD`）** 交模型 B 复核 B1；
 - 模型 B 签字放行后，所有者在 GitHub 上用 **`Create a merge commit`** 合并 PR #49；
-- 合并进 `main` 后，所有者在 GitHub Actions 手动触发 `.github/workflows/trial.yml`（或等待 UTC `01:23` 定时）依次跑 **`T-0008`** 与 **`T-0009`**，由云端 `strict` 沙箱在真实私有桶数据上生成 `derived/trials/T-0008/` 与 `derived/trials/T-0009/` 完整报告；随后所有者导出两份报告核心结论（私有桶内容不进公共仓库）或由下一步按真实容量曲线与代理税后结果拍板：**① 是否采纳 `H-0009` 正式验收 G4 真实容量门槛；② 是否采购商业美股 ETF 数据源（Sharadar SFP / Norgate Platinum）进入 U2 真实 ETF 统一模型**。
+- 合并进 `main` 后，所有者在 GitHub Actions 手动触发 `.github/workflows/trial.yml`（或等待 UTC `01:23` 定时）依次跑 **`T-0008`** 与 **`T-0009`**，由云端 `strict` 沙箱在真实私有桶数据上生成 `derived/trials/T-0008/` 与 `derived/trials/T-0009/` 完整报告；随后按真实容量曲线与代理税后结果拍板：**① 是否采纳 `H-0009` 正式验收 G4 真实容量门槛；② 是否采购商业美股 ETF 数据源（Sharadar SFP / Norgate Platinum）进入 U2 真实 ETF 统一模型**。
 
 ## 2026-12-07（PR #48，决策 0045，叠在已签字 PR #47 之上）· Antigravity · 闭合模型 B 第 21 轮硬性前置 R4（准入/自评强制无风险利率）与 R5（门禁 E 必填 `risk_free_sha256`）
 

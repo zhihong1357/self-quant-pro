@@ -508,11 +508,24 @@ def test_task_a_h0009_capacity_admission_end_to_end_subprocess(
     wts = engine.quantile_weights(sig, tradable, groups=5, long="low", min_names=10)
     cry = h0009_capacity_admission.funding_carry(fn, times)
     eng_net = engine.portfolio_returns(wts, rets, carry=cry, cost_rate=0.0)
-    execs_raw, _, _ = h0009_capacity_admission.build_executions(
+    execs_raw, execs_band, _ = h0009_capacity_admission.build_executions(
         wts, rets, cry, liq, vol_t, min_volume=1_000_000.0, micro_drift_band=0.01
     )
     assert len(execs_raw) == eng_net.height
     for ex, row in zip(execs_raw, eng_net.iter_rows(named=True), strict=True):
+        assert math.isclose(ex.gross_return, float(row["gross"]), abs_tol=1e-12)
+        assert math.isclose(ex.funding_return, float(row["carry"]), abs_tol=1e-12)
+        assert math.isclose(
+            sum(leg.weight_delta for leg in ex.legs), float(row["turnover"]), abs_tol=1e-12
+        )
+
+    # 1b) Stateful 1% no-trade-band variant matches engine.portfolio_returns on realized weights!
+    execs_band_chk, actual_wts, _ = h0009_capacity_admission.simulate_band_executions(
+        wts, rets, cry, liq, vol_t, min_volume=1_000_000.0, micro_drift_band=0.01
+    )
+    eng_band = engine.portfolio_returns(actual_wts, rets, carry=cry, cost_rate=0.0)
+    assert len(execs_band) == len(execs_band_chk) == eng_band.height
+    for ex, row in zip(execs_band_chk, eng_band.iter_rows(named=True), strict=True):
         assert math.isclose(ex.gross_return, float(row["gross"]), abs_tol=1e-12)
         assert math.isclose(ex.funding_return, float(row["carry"]), abs_tol=1e-12)
         assert math.isclose(
@@ -524,30 +537,145 @@ def test_task_a_h0009_capacity_admission_end_to_end_subprocess(
     assert done.trial == "T-0001"
     report_md = store.get("derived/trials/T-0001/report.md").decode("utf-8")
     assert "准入候选池（E1_provisional_pool）" in report_md
+    assert "非冻结 T-0006" in report_md
+    assert "探索集全样本" in report_md
+    assert "无逆向选择" in report_md
     res_doc = json.loads(store.get("derived/trials/T-0001/result.json"))
     assert res_doc.get("verdict") is None
     m = res_doc["metrics"]
     assert m["admission"]["admitted"] is True
     assert m["admission"]["evidence_level"] == "E1_provisional_pool"
     assert m["admission"]["forward_data_inspected"] is False
-    proto_curve = m["capacity_curves"]["protocol_taker"]
-    clean_curve = m["capacity_curves"]["protocol_taker_clean_drift"]
-    emp_curve = m["capacity_curves"]["empirical_spread_taker"]
+    proto_curve = m["capacity_curves"]["frozen_t0006_protocol_taker"]
+    band_curve = m["capacity_curves"]["variant_band_1pct_protocol_taker"]
+    emp_curve = m["capacity_curves"]["variant_band_1pct_empirical_spread_taker"]
     assert len(proto_curve["points"]) == 5
-    # Exact un-banded drifted weights expose <$10 micro-drift legs at small AUM, while $50M breaches
-    # the 5% ADV cap; filtering <1% same-direction micro-drift produces executable viable landmarks.
+    # Exact frozen T-0006 (band=0) exposes <$10 micro-drift legs at small AUM, while $50M breaches
+    # the 5% ADV cap; stateful 1% no-trade-band variant produces executable viable landmarks.
     assert proto_curve["points"][0]["below_min_notional_legs"] > 0
     assert proto_curve["points"][-1]["participation_breach_fraction"] > 0.0
-    assert clean_curve["min_viable_capital_usd"] is not None
-    assert clean_curve["optimal_capital_range_usd"] is not None
-    assert clean_curve["max_capacity_usd"] is not None
-    assert clean_curve["points"][-1]["participation_breach_fraction"] > 0.0
+    assert band_curve["min_viable_capital_usd"] is not None
+    assert band_curve["optimal_capital_range_usd"] is not None
+    assert band_curve["max_capacity_usd"] is not None
+    assert band_curve["points"][-1]["participation_breach_fraction"] > 0.0
     assert emp_curve["min_viable_capital_usd"] is not None
-    assert 0.0 <= m["leg_diagnostics"]["filtered_turnover_share"] <= 1.0
+    assert m["leg_diagnostics"]["band_total_turnover"] <= m["leg_diagnostics"]["raw_total_turnover"]
 
     # 3) Attempting to read past U1 exploration limit fails closed!
     with pytest.raises(ValueError, match="严禁读取 U1 探索集"):
         h0009_capacity_admission.run(pit_dir, dict(params, read_until="2024-02-10T00:00:00"))
+
+
+def test_b1_stateful_no_trade_band_execution_exact_accounting() -> None:
+    """Model B Round-23 B1-A: exact stateful drift accumulation, band=0 parity & engine match."""
+    # Scenario 1 (Model B /tmp/r23/clean_drift.py): 1 contract long, target=5%, +8%/wk, 12 weeks.
+    t0 = datetime(2022, 1, 1, 0, 1, tzinfo=UTC)
+    times = [t0 + timedelta(days=7 * k) for k in range(13)]
+    weights = pl.DataFrame(
+        {
+            "symbol": ["TESTUSDT"] * 12,
+            "time": pl.Series(times[:12]).cast(pl.Datetime("us", "UTC")),
+            "weight": [0.05] * 12,
+        }
+    )
+    returns = pl.DataFrame(
+        {
+            "symbol": ["TESTUSDT"] * 12,
+            "time": pl.Series(times[:12]).cast(pl.Datetime("us", "UTC")),
+            "next_time": pl.Series(times[1:13]).cast(pl.Datetime("us", "UTC")),
+            "ret": [0.08] * 12,
+        }
+    )
+    carry = pl.DataFrame(
+        schema={"symbol": pl.String, "time": pl.Datetime("us", "UTC"), "carry": pl.Float64}
+    )
+    liq = pl.DataFrame(
+        schema={"symbol": pl.String, "day": pl.Datetime("us", "UTC"), "liquidity": pl.Float64}
+    )
+    vol_tbl = pl.DataFrame(
+        schema={"symbol": pl.String, "day": pl.Datetime("us", "UTC"), "daily_vol": pl.Float64}
+    )
+
+    execs_band, actual_wts, diag_band = h0009_capacity_admission.simulate_band_executions(
+        weights, returns, carry, liq, vol_tbl, min_volume=10_000_000.0, micro_drift_band=0.01
+    )
+    all_legs = [leg for ex in execs_band for leg in ex.legs]
+    total_turnover = sum(leg.weight_delta for leg in all_legs)
+    total_gross = sum(ex.gross_return for ex in execs_band)
+    assert len(all_legs) == 4  # 1 entry + 3 rebalances back to 5%
+    assert math.isclose(total_turnover, 0.08653466, abs_tol=1e-5)
+    assert math.isclose(total_gross, 0.0517196, abs_tol=1e-5)
+    assert diag_band["total_legs"] == 4.0
+
+    # Check (3): realized-weight engine.portfolio_returns matches stateful variant to 1e-12.
+    eng_actual = engine.portfolio_returns(actual_wts, returns, carry=carry, cost_rate=0.0)
+    assert len(execs_band) == eng_actual.height
+    for ex, row in zip(execs_band, eng_actual.iter_rows(named=True), strict=True):
+        assert math.isclose(ex.gross_return, float(row["gross"]), abs_tol=1e-12)
+        assert math.isclose(ex.funding_return, float(row["carry"]), abs_tol=1e-12)
+        assert math.isclose(
+            sum(leg.weight_delta for leg in ex.legs), float(row["turnover"]), abs_tol=1e-12
+        )
+
+    # Check (2): band=0.0 matches frozen T-0006 (`execs_raw` & engine) period-by-period to 1e-12.
+    execs_zero, zero_wts, _ = h0009_capacity_admission.simulate_band_executions(
+        weights, returns, carry, liq, vol_tbl, min_volume=10_000_000.0, micro_drift_band=0.0
+    )
+    execs_raw, _, _ = h0009_capacity_admission.build_executions(
+        weights, returns, carry, liq, vol_tbl, min_volume=10_000_000.0, micro_drift_band=0.01
+    )
+    eng_raw = engine.portfolio_returns(weights, returns, carry=carry, cost_rate=0.0)
+    assert zero_wts.equals(weights)
+    for ex_z, ex_r, row in zip(execs_zero, execs_raw, eng_raw.iter_rows(named=True), strict=True):
+        assert math.isclose(ex_z.gross_return, ex_r.gross_return, abs_tol=1e-12)
+        assert math.isclose(ex_z.gross_return, float(row["gross"]), abs_tol=1e-12)
+        assert math.isclose(
+            sum(leg.weight_delta for leg in ex_z.legs), float(row["turnover"]), abs_tol=1e-12
+        )
+
+    # Multi-contract check with entries, exits, sign flips, and funding carry.
+    multi_w = pl.DataFrame(
+        {
+            "symbol": ["A", "B", "A", "B", "A", "C", "A", "C"],
+            "time": pl.Series(
+                [times[0], times[0], times[1], times[1], times[2], times[2], times[3], times[3]]
+            ).cast(pl.Datetime("us", "UTC")),
+            "weight": [0.25, -0.25, 0.25, -0.25, -0.25, 0.25, -0.25, 0.25],
+        }
+    )
+    multi_r = pl.DataFrame(
+        {
+            "symbol": ["A", "B", "A", "B", "A", "C", "A", "C"],
+            "time": pl.Series(
+                [times[0], times[0], times[1], times[1], times[2], times[2], times[3], times[3]]
+            ).cast(pl.Datetime("us", "UTC")),
+            "next_time": pl.Series(
+                [times[1], times[1], times[2], times[2], times[3], times[3], times[4], times[4]]
+            ).cast(pl.Datetime("us", "UTC")),
+            "ret": [0.02, -0.01, 0.015, -0.005, -0.03, 0.04, -0.01, 0.02],
+        }
+    )
+    multi_c = pl.DataFrame(
+        {
+            "symbol": ["A", "B", "A", "B", "A", "C", "A", "C"],
+            "time": pl.Series(
+                [times[0], times[0], times[1], times[1], times[2], times[2], times[3], times[3]]
+            ).cast(pl.Datetime("us", "UTC")),
+            "carry": [0.002, -0.003, 0.002, -0.003, -0.004, 0.001, -0.004, 0.001],
+        }
+    )
+    ex_m, w_m, _ = h0009_capacity_admission.simulate_band_executions(
+        multi_w, multi_r, multi_c, liq, vol_tbl, min_volume=10_000_000.0, micro_drift_band=0.01
+    )
+    eng_m = engine.portfolio_returns(w_m, multi_r, carry=multi_c, cost_rate=0.0)
+    # Period 2 flips A (+ -> -) and exits B -> enters C, so period 2 MUST execute all 3 legs!
+    assert len(ex_m[2].legs) == 3
+    for ex, row in zip(ex_m, eng_m.iter_rows(named=True), strict=True):
+        assert math.isclose(ex.gross_return, float(row["gross"]), abs_tol=1e-12)
+        assert math.isclose(ex.funding_return, float(row["carry"]), abs_tol=1e-12)
+        assert math.isclose(
+            sum(leg.weight_delta for leg in ex.legs), float(row["turnover"]), abs_tol=1e-12
+        )
 
 
 def test_task_b_u2_proxy_stress_end_to_end_subprocess(
