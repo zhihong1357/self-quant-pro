@@ -819,6 +819,167 @@ def test_b4_small_cap_invariance_p3_cash_absorber_and_s1_s2_s3_guards():
         min_vol_periods=15,
     )
     assert ts_no_rf.total_returns_idle_at_rf is None
+    assert ts_no_rf.risk_free_sha256 == "none"
+
+
+def test_r1_r2_r3_baseline_fingerprint_rf_fail_closed_and_weight_bound():
+    """Model B Round-20 R1 (P7), R2 (#1 & #2), and R3 cheap weight bound regression suite."""
+    rng = random.Random(20261205)
+    n = 300
+    dates = _biz_dates(n)
+    rf_daily = 0.04 / 252.0
+    rf_list = [rf_daily] * n
+    rf_map = dict(zip(dates, rf_list, strict=True))
+
+    base_5 = [
+        model.SleeveSeries(
+            sleeve_id=f"good{i}",
+            track="track_s",
+            role="return_driver",
+            dates=dates,
+            returns=tuple(0.10 / 252.0 + rng.gauss(0.0, 0.16 / math.sqrt(252.0)) for _ in range(n)),
+        )
+        for i in range(4)
+    ] + [
+        model.SleeveSeries(
+            sleeve_id="zzz_weak",
+            track="track_s",
+            role="return_driver",
+            dates=dates,
+            returns=tuple(
+                -0.10 / 252.0 + rng.gauss(0.0, 0.16 / math.sqrt(252.0)) for _ in range(n)
+            ),
+            risk_budget=1.0,
+        )
+    ]
+    cand = model.SleeveSeries(
+        sleeve_id="aaa_cash_absorber",
+        track="track_a",
+        role="return_driver",
+        dates=dates,
+        returns=tuple(rf_daily + rng.gauss(0.0, 0.004) for _ in range(n)),
+    )
+    cfg = model.UnifiedModelConfig(min_vol_periods=20, idle_cash_model="ibkr_cash")
+    spec = model.AdmissionSpec(
+        hypothesis_id="H-0097",
+        family="u2.r1-test",
+        role="return_driver",
+        mode="marginal_contribution",
+        periods_per_year=252.0,
+    )
+
+    rb = model.combine_sleeves(base_5, config=cfg, capital_usd=10_000.0, risk_free_returns=rf_map)
+
+    # R1 P7a: altering baseline `zzz_weak` risk_budget from 1.0 -> 1e-6 MUST raise ValueError!
+    weak_tampered = model.SleeveSeries(
+        sleeve_id="zzz_weak",
+        track="track_s",
+        role="return_driver",
+        dates=dates,
+        returns=base_5[-1].returns,
+        risk_budget=1e-6,
+    )
+    ra_tampered_budget = model.combine_sleeves(
+        [*base_5[:-1], weak_tampered, cand],
+        config=cfg,
+        capital_usd=10_000.0,
+        risk_free_returns=rf_map,
+    )
+    with pytest.raises(ValueError, match="内容或参数已变更"):
+        model.evaluate_signal_admission(
+            spec,
+            existing_family_roles={},
+            baseline_result=rb,
+            augmented_result=ra_tampered_budget,
+        )
+
+    # R1 P7b: revising a single baseline return by 1e-9 (e.g. data snapshot drift) -> ValueError!
+    rev_rets = list(base_5[0].returns)
+    rev_rets[10] += 1e-9
+    good0_revised = model.SleeveSeries(
+        sleeve_id="good0",
+        track="track_s",
+        role="return_driver",
+        dates=dates,
+        returns=tuple(rev_rets),
+    )
+    ra_revised = model.combine_sleeves(
+        [good0_revised, *base_5[1:], cand],
+        config=cfg,
+        capital_usd=10_000.0,
+        risk_free_returns=rf_map,
+    )
+    with pytest.raises(ValueError, match="内容或参数已变更"):
+        model.evaluate_signal_admission(
+            spec,
+            existing_family_roles={},
+            baseline_result=rb,
+            augmented_result=ra_revised,
+        )
+
+    # R1 P7c: dropping a baseline sleeve (`zzz_weak`) in augmented -> ValueError!
+    ra_dropped = model.combine_sleeves(
+        [*base_5[:-1], cand],
+        config=cfg,
+        capital_usd=10_000.0,
+        risk_free_returns=rf_map,
+    )
+    with pytest.raises(ValueError, match="缺少基线原有槽位"):
+        model.evaluate_signal_admission(
+            spec,
+            existing_family_roles={},
+            baseline_result=rb,
+            augmented_result=ra_dropped,
+        )
+
+    # R1 normal case: exact same baseline sleeves + new candidate -> runs cleanly!
+    ra_honest = model.combine_sleeves(
+        [*base_5, cand],
+        config=cfg,
+        capital_usd=10_000.0,
+        risk_free_returns=rf_map,
+    )
+    adm_honest = model.evaluate_signal_admission(
+        spec,
+        existing_family_roles={},
+        baseline_result=rb,
+        augmented_result=ra_honest,
+    )
+    assert adm_honest.admitted is False
+
+    # R2 #1: combine_sleeves without risk_free_returns sets skill_total_returns = None (both caps).
+    for cap in (2_000.0, 10_000.0):
+        res_no_rf = model.combine_sleeves(
+            base_5, config=cfg, capital_usd=cap, risk_free_returns=None
+        )
+        assert res_no_rf.skill_total_returns is None
+        assert res_no_rf.run_settings is not None
+        assert res_no_rf.run_settings.risk_free_sha256 == "none"
+
+    # R2 #2: TSMOM and UnifiedModel produce identical canonical risk_free_sha256 for the same RF.
+    ts = model.tsmom_sleeve_returns(
+        dates,
+        list(base_5[0].returns),
+        risk_free_returns=rf_list,
+        lookbacks_periods=(10, 20, 40),
+        min_vol_periods=15,
+    )
+    expected_rf_sha = model.hash_risk_free_series(dates, rf_list)
+    assert ts.risk_free_sha256 == expected_rf_sha
+    assert rb.run_settings is not None
+    assert rb.run_settings.risk_free_sha256 == expected_rf_sha
+
+    # R3: tiny fake internal_invested_weights (1e-9 or 1e-6) with cash-absorber returns -> blocked!
+    for eps_w in (1e-9, 1e-6):
+        with pytest.raises(ValueError, match="超过已投资权重"):
+            model.SleeveSeries(
+                sleeve_id="tiny_weight_bypass",
+                track="track_a",
+                role="return_driver",
+                dates=dates,
+                returns=cand.returns,
+                internal_invested_weights=(eps_w,) * n,
+            )
 
 
 def test_compute_pbo_cscv_noise_vs_true_edge_and_duplicate_attack():

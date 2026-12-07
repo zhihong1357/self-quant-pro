@@ -979,3 +979,87 @@ def test_r4_runner_cscv_pbo_floor_overrides_underreported_study_pbo(tmp_path) ->
         replay.prepare_adjudication_inputs(
             adj_forged, store=store, universe_card=ucard, segment="confirmation"
         )
+
+
+def test_r2_runner_verifies_study_risk_free_sha256_against_frozen_cmt(tmp_path) -> None:
+    """Model B Round-20 R2 #2: Gate E machine-verifies study `risk_free_sha256` against runner."""
+    from sqp.research import model
+
+    store = LocalStore(tmp_path / "store")
+    _write_treasury_rf_store(store, start_year=2023, end_year=2024, annual_rate=0.04)
+
+    ucard = {
+        "id": "U2",
+        "calendar": {"id": "nyse_trading_days"},
+        "segments": {"confirmation": {"start": date(2024, 1, 2), "end": date(2024, 3, 28)}},
+        "risk_free": {
+            "series_id": "us_treasury_3m_cmt",
+            "dataset": "datasets/us-treasury/ust-par-yield-curve/v1",
+            "column": "3 Mo",
+            "day_count": 365.0,
+        },
+    }
+    dates = calendar.expected_segment_dates(
+        "nyse_trading_days", date(2024, 1, 2), date(2024, 3, 28), "daily"
+    )
+    rf_cfg = calendar.parse_universe_risk_free(ucard)
+    rf = calendar.compute_risk_free_returns(
+        store,
+        rf_cfg,
+        calendar_id="nyse_trading_days",
+        frequency="daily",
+        segment_start=date(2024, 1, 2),
+        return_dates=dates,
+    )
+    ts = model.tsmom_sleeve_returns(
+        dates,
+        [0.002 if i % 2 == 0 else -0.001 for i in range(len(dates))],
+        risk_free_returns=rf.returns,
+        lookbacks_periods=(5, 10),
+        min_vol_periods=5,
+        rebalance_every_n_periods=5,
+    )
+    assert ts.total_returns_idle_at_rf is not None
+
+    base_adj = {
+        "return_basis": "excess_over_risk_free",
+        "evaluation_frequency": "daily",
+        "return_dates": [d.isoformat() for d in dates],
+        "total_returns": list(ts.total_returns_idle_at_rf),
+        "stressed_cost_total_returns": list(ts.total_returns_idle_at_rf),
+        "stressed_cost_multiplier": 2.0,
+        "param_perturbation_sign_preserved": True,
+        "pbo": None,
+        "risk_free_sha256": ts.risk_free_sha256,
+    }
+    prepared = replay.prepare_adjudication_inputs(
+        base_adj, store=store, universe_card=ucard, segment="confirmation"
+    )
+    assert prepared.study_risk_free_sha256 == ts.risk_free_sha256
+    payload = replay.build_returns_document(
+        trial_id="T-0001",
+        hypothesis_id="H-0001",
+        universe="U2",
+        segment="confirmation",
+        prepared=prepared,
+    )
+    assert payload["study_risk_free_sha256"] == ts.risk_free_sha256
+
+    # Mismatched RF series (e.g. shifted by 1 bp) -> rejected fail-closed!
+    wrong_sha = model.hash_risk_free_series(dates, [r + 1e-4 for r in rf.returns])
+    with pytest.raises(ValueError, match="无风险利率指纹"):
+        replay.prepare_adjudication_inputs(
+            dict(base_adj, risk_free_sha256=wrong_sha),
+            store=store,
+            universe_card=ucard,
+            segment="confirmation",
+        )
+
+    # Omitting RF inside study (`risk_free_sha256 == "none"`) -> rejected fail-closed!
+    with pytest.raises(ValueError, match="64 位小写十六进制"):
+        replay.prepare_adjudication_inputs(
+            dict(base_adj, risk_free_sha256="none"),
+            store=store,
+            universe_card=ucard,
+            segment="confirmation",
+        )
