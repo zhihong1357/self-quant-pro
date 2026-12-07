@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -32,6 +33,7 @@ from sqp.research import calibration, costs, gates
 
 VALID_TRACKS = frozenset({"track_s", "track_a"})
 VALID_ADMISSION_MODES = frozenset({"marginal_contribution", "precommitted_pool"})
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _check_finite(value: float, label: str) -> float:
@@ -78,8 +80,14 @@ class SleeveSeries:
       `1 - internal_invested_weights` portion of a long-only sleeve) MUST provide pure
       self-financing excess returns with ZERO embedded risk-free interest (otherwise
       `combine_sleeves` would double-count RF on the idle-cash leg).
-    - Consequently, whenever `internal_invested_weights[t] == 0`, `returns[t]` MUST equal `0.0`
-      (checked fail-closed in `__post_init__`).
+    - Consequently, whenever `internal_invested_weights[t] == 0`, `returns[t]` MUST equal `0.0`,
+      and `|returns[t]| <= internal_invested_weights[t] + 1e-12` (checked fail-closed in
+      `__post_init__`, S1/R3).
+    - **R3 single-period move premise (Model B Round-21 N2)**: the bound
+      `|returns[t]| <= internal_invested_weights[t]` assumes single-period risky-asset price moves
+      do not exceed 100% (`|r_t| <= 1.0`). This holds for U2 daily broad-market ETFs, and MUST be
+      re-evaluated before introducing leveraged/volatility products, lower-frequency bars, or
+      crypto sleeves using `internal_invested_weights`.
     - For U2 dynamic sleeves (e.g. `TsmomSleeveResult`), use `.to_sleeve_series()`, which passes
       pure risky returns `w * r`, `internal_turnovers`, and `internal_invested_weights = w`.
     - For U1 perpetual sleeves, funding carry may either be included in `returns` or passed
@@ -210,7 +218,12 @@ class UnifiedModelConfig:
 
 
 def _hash_sleeve_series(sleeve: SleeveSeries) -> str:
-    """Canonical SHA-256 fingerprint over ALL fields of a `SleeveSeries` (Model B Round-20 R1)."""
+    """Canonical SHA-256 fingerprint over ALL fields of a `SleeveSeries` (Model B Round-20 R1).
+
+    Intentional strictness (Model B Round-21 N3): hashes all 14 `SleeveSeries` fields — including
+    account-layer metadata (`adv_usd`, `share_price_usd`, `dividend_yield_annual`) — plus all 6
+    `CusumSpec` fields, ensuring baseline and augmented admission runs use identical data snapshots.
+    """
     h = hashlib.sha256()
 
     def _u(s: str) -> None:
@@ -319,13 +332,15 @@ def hash_risk_free_series(
 class UnifiedModelResult:
     """Output of `combine_sleeves`: account returns, fixed skill returns, and executions.
 
-    Two-basis separation (Model B Round-18 B3, Round-19 B4/S3, Round-20 R1/R2):
+    Two-basis separation (Model B Round-18 B3, Round-19 B4/S3, Round-20 R1/R2, Round-21 R4):
     - `skill_total_returns`, `skill_excess_returns`, `skill_stressed_excess_returns`, and
       `evaluation` ALWAYS reflect the standard portfolio unconstrained by the small-capital
       position cap (`idle_cash_model="risk_free"`, idle cash earns `idle_weight * rf` with zero
       idle fees) — strictly invariant to `capital_usd` (including `< $3,000`) and account
-      `idle_cash_model`. When `risk_free_returns is None`, `skill_total_returns` is `None`
-      (failing closed per R2 #1 so omitted RF cannot silently understate Gate E total returns).
+      `idle_cash_model`. When `risk_free_returns is None`, ALL FOUR statistical-basis outputs
+      (`skill_total_returns`, `skill_excess_returns`, `skill_stressed_excess_returns`, and
+      `evaluation`) fail closed to `None` (per R2 #1 & R4 / Decision 0045 so omitted RF can never
+      silently understate Gate E total returns or resurrect B3 in admission / self-evaluation).
       Multi-sleeve Gate E guarded adjudication MUST pass frozen 3M CMT `risk_free_returns` and
       submit `skill_total_returns` plus `run_settings.risk_free_sha256` (NEVER `net_total_returns`).
     - `weights_history`, `executions`, `net_total_returns`, `net_excess_returns`, and
@@ -340,8 +355,8 @@ class UnifiedModelResult:
     net_excess_returns: tuple[float, ...]
     stressed_excess_returns: tuple[float, ...]
     skill_total_returns: tuple[float, ...] | None
-    skill_excess_returns: tuple[float, ...]
-    skill_stressed_excess_returns: tuple[float, ...]
+    skill_excess_returns: tuple[float, ...] | None
+    skill_stressed_excess_returns: tuple[float, ...] | None
     turnovers: tuple[float, ...]
     idle_cash_weights: tuple[float, ...]
     weights_history: tuple[dict[str, float], ...]
@@ -766,10 +781,13 @@ def combine_sleeves(
         else:
             drifted_weights = {}
 
-    # B4: Statistical basis (`skill_*` & `evaluation`) ALWAYS uses the standard portfolio
-    # unconstrained by the `< small_capital_threshold_usd` position cap, while account-level
-    # `weights_history`, `executions`, and `net_*` preserve the small-capital position cap.
+    # B4 + R2 #1 + R4 (Decision 0045): Statistical basis (`skill_*` & `evaluation`) ALWAYS uses
+    # the standard portfolio unconstrained by the `< small_capital_threshold_usd` position cap,
+    # and fails closed to `None` when `risk_free_returns is None` (preventing B3 recurrence via
+    # omitted RF while keeping account-level `weights_history`, `executions`, and `net_*` intact).
     skill_total_out: tuple[float, ...] | None
+    skill_excess_out: tuple[float, ...] | None
+    skill_stressed_out: tuple[float, ...] | None
     if cap < config.small_capital_threshold_usd:
         ref = combine_sleeves(
             sleeves,
@@ -781,11 +799,18 @@ def combine_sleeves(
             idle_cash_cost_model=costs.EtfCostModel.ibkr_pro_tiered(idle_cash_model="risk_free"),
         )
         skill_total_out = ref.skill_total_returns
-        skill_excess_list = list(ref.skill_excess_returns)
-        skill_stressed_excess_list = list(ref.skill_stressed_excess_returns)
+        skill_excess_out = ref.skill_excess_returns
+        skill_stressed_out = ref.skill_stressed_excess_returns
         ev = ref.evaluation
+    elif risk_free_returns is None:
+        skill_total_out = None
+        skill_excess_out = None
+        skill_stressed_out = None
+        ev = None
     else:
-        skill_total_out = None if risk_free_returns is None else tuple(skill_total_list)
+        skill_total_out = tuple(skill_total_list)
+        skill_excess_out = tuple(skill_excess_list)
+        skill_stressed_out = tuple(skill_stressed_excess_list)
         ev = (
             calibration.evaluate_return_series(
                 skill_excess_list,
@@ -820,8 +845,8 @@ def combine_sleeves(
         net_excess_returns=tuple(net_excess_list),
         stressed_excess_returns=tuple(stressed_excess_list),
         skill_total_returns=skill_total_out,
-        skill_excess_returns=tuple(skill_excess_list),
-        skill_stressed_excess_returns=tuple(skill_stressed_excess_list),
+        skill_excess_returns=skill_excess_out,
+        skill_stressed_excess_returns=skill_stressed_out,
         turnovers=tuple(turnover_list),
         idle_cash_weights=tuple(idle_list),
         weights_history=tuple(weights_hist),
@@ -1166,16 +1191,18 @@ def evaluate_signal_admission(
     exploration_stressed_cost_positive: bool | None = None,
     exploration_mechanism_consistent: bool | None = None,
 ) -> AdmissionResult:
-    """Evaluate whether a signal enters the G4 unified model (Protocol §7, Decision 0030/0044).
+    """Evaluate whether a signal enters the G4 unified model (Protocol §7, Decision 0030/0044/0045).
 
     Always enforces anti-role-laundering (`gates.check_role_registration`) first.
     Supports two explicit, non-overlapping admission paths:
     1. `marginal_contribution`: accepts ONLY two `UnifiedModelResult` instances (`baseline_result`
-       and `augmented_result`) with identical dates and matching `run_settings.skill_basis_key()`
-       (config, cost rate, stress multiplier, RF SHA-256; S2), reads ONLY their capital-invariant
-       `skill_excess_returns` / `skill_stressed_excess_returns` (`idle_cash_model="risk_free"`,
-       unconstrained by small-capital cap; B3/B4), and rejects newly added `is_long_only=False`
-       sleeves unless `spec.family` is in frozen `self_financing_allowlist` (S1c).
+       and `augmented_result`) with identical dates, matching `run_settings.skill_basis_key()`
+       (config, cost rate, stress multiplier, RF SHA-256; S2), an explicit non-`"none"` frozen RF
+       fingerprint (R4 / Decision 0045), identical baseline sleeve fingerprints (R1), reads ONLY
+       their capital-invariant `skill_excess_returns` / `skill_stressed_excess_returns`
+       (`idle_cash_model="risk_free"`, unconstrained by small-capital cap; B3/B4), and rejects
+       newly added `is_long_only=False` sleeves unless `spec.family` is in frozen
+       `self_financing_allowlist` (S1c).
     2. `precommitted_pool`: Decision 0030 §2-3 unconditional G4 pool admission (e.g. `H-0009`).
        REQUIRES `precommitted_allowlist` read from frozen `config/protocol.toml` mapping
        `hypothesis_id -> (decision_id, frozen_trial_id)`; all three MUST match verbatim or
@@ -1291,6 +1318,14 @@ def evaluate_signal_admission(
             "baseline_result 与 augmented_result 的模型配置、单边成本率、"
             "压力倍数或无风险利率序列不一致，拒绝跨口径比较（S2）"
         )
+    # R4 (Decision 0045): marginal_contribution admission REQUIRES an explicit frozen RF series;
+    # omitting RF (`risk_free_sha256 == "none"`) treats idle cash as 0% and resurrects B3.
+    rf_sha = baseline_result.run_settings.risk_free_sha256
+    if type(rf_sha) is not str or rf_sha == "none" or not _SHA256_RE.match(rf_sha):
+        raise ValueError(
+            "marginal_contribution 准入必须传入冻结 3M CMT 无风险利率，拒绝无 rf 对比"
+            f"（门禁 R4 / 决策 0045，当前 risk_free_sha256={rf_sha!r}）"
+        )
     # R1: every baseline sleeve MUST remain present with an identical content fingerprint.
     base_fps = dict(baseline_result.run_settings.sleeve_fingerprints)
     aug_fps = dict(augmented_result.run_settings.sleeve_fingerprints)
@@ -1310,6 +1345,10 @@ def evaluate_signal_admission(
     base_skill = baseline_result.skill_excess_returns
     aug_skill = augmented_result.skill_excess_returns
     aug_skill_stressed = augmented_result.skill_stressed_excess_returns
+    if base_skill is None or aug_skill is None or aug_skill_stressed is None:
+        raise ValueError(
+            "UnifiedModelResult 缺少统计口径 skill_excess_returns（请传入冻结无风险利率，门禁 R4）"
+        )
     if len(base_skill) != n or len(aug_skill) != n or len(aug_skill_stressed) != n:
         raise ValueError("UnifiedModelResult 的 skill_excess_returns 长度与日期不一致")
 

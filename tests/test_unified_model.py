@@ -270,20 +270,27 @@ def test_tsmom_b1_no_baked_rf_causality_and_capacity_handoff():
 
 def _make_stub_unified_result(
     dates: tuple[date, ...],
-    skill_excess: list[float],
-    skill_stressed: list[float],
+    skill_excess: list[float] | None,
+    skill_stressed: list[float] | None,
+    *,
+    risk_free_sha256: str | None = None,
 ) -> model.UnifiedModelResult:
     n = len(dates)
     zeros = (0.0,) * n
+    rf_sha = (
+        model.hash_risk_free_series(dates, [0.04 / 252.0] * n)
+        if risk_free_sha256 is None
+        else risk_free_sha256
+    )
     return model.UnifiedModelResult(
         dates=tuple(dates),
         gross_returns=zeros,
         net_total_returns=zeros,
         net_excess_returns=zeros,
         stressed_excess_returns=zeros,
-        skill_total_returns=tuple(skill_excess),
-        skill_excess_returns=tuple(skill_excess),
-        skill_stressed_excess_returns=tuple(skill_stressed),
+        skill_total_returns=None if skill_excess is None else tuple(skill_excess),
+        skill_excess_returns=None if skill_excess is None else tuple(skill_excess),
+        skill_stressed_excess_returns=None if skill_stressed is None else tuple(skill_stressed),
         turnovers=zeros,
         idle_cash_weights=zeros,
         weights_history=tuple({} for _ in range(n)),
@@ -298,7 +305,7 @@ def _make_stub_unified_result(
             config=model.UnifiedModelConfig(),
             one_way_cost_rate=0.0005,
             stressed_cost_multiplier=2.0,
-            risk_free_sha256="none",
+            risk_free_sha256=rf_sha,
         ),
     )
 
@@ -947,12 +954,15 @@ def test_r1_r2_r3_baseline_fingerprint_rf_fail_closed_and_weight_bound():
     )
     assert adm_honest.admitted is False
 
-    # R2 #1: combine_sleeves without risk_free_returns sets skill_total_returns = None (both caps).
+    # R2 #1 + R4: omitting risk_free_returns fails closed for ALL skill_* & evaluation.
     for cap in (2_000.0, 10_000.0):
         res_no_rf = model.combine_sleeves(
             base_5, config=cfg, capital_usd=cap, risk_free_returns=None
         )
         assert res_no_rf.skill_total_returns is None
+        assert res_no_rf.skill_excess_returns is None
+        assert res_no_rf.skill_stressed_excess_returns is None
+        assert res_no_rf.evaluation is None
         assert res_no_rf.run_settings is not None
         assert res_no_rf.run_settings.risk_free_sha256 == "none"
 
@@ -980,6 +990,117 @@ def test_r1_r2_r3_baseline_fingerprint_rf_fail_closed_and_weight_bound():
                 returns=cand.returns,
                 internal_invested_weights=(eps_w,) * n,
             )
+
+
+def test_r4_admission_and_evaluation_require_risk_free_series():
+    """Model B Round-21 R4 (Decision 0045): omitting RF MUST fail closed for admission & evaluation.
+
+    Reproduces Model B's `/tmp/r21/r4.py` probe: profitable TSMOM baseline + zero-skill T-bill-like
+    cash absorber (`rf + 0.05%` daily noise). Previously omitting `risk_free_returns` defaulted RF
+    to 0% and ADMITTED the cash absorber; under R4 it raises ValueError and `evaluation is None`.
+    """
+    rng = random.Random(20261207)
+    n = 600
+    dates = _biz_dates(n)
+    rf_daily = 0.045 / 252.0
+    rf_list = [rf_daily] * n
+    rf_map = dict(zip(dates, rf_list, strict=True))
+
+    asset_rets = [
+        (0.0014 if (i % 240) < 100 else -0.0010) + rng.gauss(0.0, 0.011) for i in range(n)
+    ]
+    ts = model.tsmom_sleeve_returns(
+        dates,
+        asset_rets,
+        risk_free_returns=rf_list,
+        lookbacks_periods=(10, 20, 40),
+        min_vol_periods=15,
+        rebalance_every_n_periods=5,
+    )
+    base_sleeve = ts.to_sleeve_series(sleeve_id="tsmom_base", risk_budget=1.0)
+    noise_raw = [rng.gauss(0.0, 0.0005) for _ in range(n)]
+    noise_mean = sum(noise_raw) / n
+    absorber_sleeve = model.SleeveSeries(
+        sleeve_id="tbill_cash_absorber",
+        track="track_a",
+        role="return_driver",
+        dates=dates,
+        returns=tuple(rf_daily + (x - noise_mean) for x in noise_raw),
+        risk_budget=1.0,
+        is_long_only=True,
+    )
+    spec = model.AdmissionSpec(
+        hypothesis_id="H-0096",
+        family="u2.r4-probe",
+        role="return_driver",
+        mode="marginal_contribution",
+        periods_per_year=252.0,
+    )
+    cfg = model.UnifiedModelConfig(
+        min_vol_periods=20,
+        max_single_sleeve_weight=0.50,
+        idle_cash_model="ibkr_cash",
+    )
+
+    # 1) Omitting RF (`risk_free_returns=None`) -> evaluation & skill_* None, admission raises!
+    for cap in (2_000.0, 3_000.0, 1_000_000.0):
+        rb_no_rf = model.combine_sleeves([base_sleeve], config=cfg, capital_usd=cap)
+        ra_no_rf = model.combine_sleeves(
+            [base_sleeve, absorber_sleeve], config=cfg, capital_usd=cap
+        )
+        assert rb_no_rf.evaluation is None
+        assert rb_no_rf.skill_total_returns is None
+        assert rb_no_rf.skill_excess_returns is None
+        assert rb_no_rf.skill_stressed_excess_returns is None
+        assert ra_no_rf.evaluation is None
+        with pytest.raises(ValueError, match="无风险利率"):
+            model.evaluate_signal_admission(
+                spec,
+                existing_family_roles={},
+                baseline_result=rb_no_rf,
+                augmented_result=ra_no_rf,
+            )
+
+    # 2) Passing frozen RF -> evaluation populated & absorber rejected identically across caps!
+    deltas: list[tuple[float | None, float | None]] = []
+    for cap in (2_000.0, 3_000.0, 1_000_000.0):
+        rb_rf = model.combine_sleeves(
+            [base_sleeve], config=cfg, capital_usd=cap, risk_free_returns=rf_map
+        )
+        ra_rf = model.combine_sleeves(
+            [base_sleeve, absorber_sleeve], config=cfg, capital_usd=cap, risk_free_returns=rf_map
+        )
+        assert rb_rf.evaluation is not None
+        assert rb_rf.skill_total_returns is not None
+        assert rb_rf.skill_excess_returns is not None
+        adm = model.evaluate_signal_admission(
+            spec,
+            existing_family_roles={},
+            baseline_result=rb_rf,
+            augmented_result=ra_rf,
+        )
+        assert adm.admitted is False
+        deltas.append((adm.delta_sharpe_annual, adm.delta_t_stat_hac))
+    assert deltas[0] == deltas[1] == deltas[2]
+
+    # 3) Forged stubs with risk_free_sha256="none" / bad hex OR skill_excess_returns=None -> fail!
+    dummy = [0.001] * n
+    for bad_sha in ("none", "", "not-a-sha256"):
+        stub_b = _make_stub_unified_result(dates, dummy, dummy, risk_free_sha256=bad_sha)
+        stub_a = _make_stub_unified_result(dates, dummy, dummy, risk_free_sha256=bad_sha)
+        with pytest.raises(ValueError, match="无风险利率"):
+            model.evaluate_signal_admission(
+                spec, existing_family_roles={}, baseline_result=stub_b, augmented_result=stub_a
+            )
+    stub_none_b = _make_stub_unified_result(dates, None, None)
+    stub_none_a = _make_stub_unified_result(dates, None, None)
+    with pytest.raises(ValueError, match="缺少统计口径"):
+        model.evaluate_signal_admission(
+            spec,
+            existing_family_roles={},
+            baseline_result=stub_none_b,
+            augmented_result=stub_none_a,
+        )
 
 
 def test_compute_pbo_cscv_noise_vs_true_edge_and_duplicate_attack():

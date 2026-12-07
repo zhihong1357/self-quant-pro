@@ -151,6 +151,8 @@ def run(pit, params):
             "stressed_cost_multiplier": 2.0,
             "param_perturbation_sign_preserved": True,
         }
+        if "risk_free_sha256" in params:
+            adj["risk_free_sha256"] = params["risk_free_sha256"]
         if "pbo" in params:
             adj["pbo"] = params["pbo"]
         return Outcome(metrics={"n": n}, sections=full, verdict=None, adjudication=adj)
@@ -376,12 +378,27 @@ def test_e2_e3_e4_e5_runner_adjudication_and_out_of_process_commit_replay(
     store = LocalStore(tmp_path / "lake")
     _write_treasury_rf_store(store, start_year=2015, end_year=2023, annual_rate=0.05)
 
-    u2_dates_iso = [
-        d.isoformat()
-        for d in calendar.expected_segment_dates(
-            "nyse_trading_days", date(2016, 1, 1), date(2023, 12, 31)
-        )
-    ]
+    from sqp.research import model
+
+    u2_dates = calendar.expected_segment_dates(
+        "nyse_trading_days", date(2016, 1, 1), date(2023, 12, 31)
+    )
+    u2_dates_iso = [d.isoformat() for d in u2_dates]
+    rf_expected = calendar.compute_risk_free_returns(
+        store,
+        calendar.RiskFreeConfig(
+            series_id="us_treasury_3m_cmt",
+            dataset="datasets/us-treasury/ust-par-yield-curve/v1",
+            column="3 Mo",
+            day_count=365.0,
+            max_staleness_days=10,
+        ),
+        calendar_id="nyse_trading_days",
+        frequency="daily",
+        segment_start=date(2016, 1, 1),
+        return_dates=u2_dates,
+    )
+    expected_rf_sha = model.hash_risk_free_series(u2_dates, rf_expected.returns)
 
     # Register BOTH T-0001 and T-0002 in the SAME commit (tests same-commit timestamp guard!).
     ledger.append(
@@ -419,6 +436,7 @@ def test_e2_e3_e4_e5_runner_adjudication_and_out_of_process_commit_replay(
                 "drift": 0.045 / 252.0,
                 "vol": 0.0002,
                 "pbo": 0.02,
+                "risk_free_sha256": expected_rf_sha,
             },
             "note": "T-0002 T-bill-like total return defeated by E3 runner RF subtraction",
         },
@@ -442,6 +460,8 @@ def test_e2_e3_e4_e5_runner_adjudication_and_out_of_process_commit_replay(
     assert comp2["peer_trials_included"] == ["T-0001"]
     assert comp2["peer_returns_sha256"] == [comp1["returns_sha256"]]
     assert len(comp2["rf_inputs_sha256"]) == 64
+    rdoc2 = json.loads(store.get(verdict_mod.returns_key("T-0002")))
+    assert rdoc2["study_risk_free_sha256"] == expected_rf_sha
     vdoc2 = json.loads(store.get(verdict_mod.verdict_key("T-0002")))
     assert vdoc2["t_stat_hac"] < 0.0  # 4.5% total - 5.0% RF < 0!
     assert "t_stat_hac" in vdoc2["failed_gates"]
@@ -501,6 +521,19 @@ def test_e2_e3_e4_e5_runner_adjudication_and_out_of_process_commit_replay(
     tampered_r2["returns"][0] += 0.001
     r2_path.write_bytes(ledger.canonical(tampered_r2))
     with pytest.raises(replay.ReplayMismatchError, match="收益哈希"):
+        replay.replay_trial(repo, store, "T-0002")
+    r2_path.write_bytes(orig_r2)
+
+    # (b2) R5: deleting or altering study_risk_free_sha256 in returns.json -> caught on replay!
+    tampered_r2_no_rfsha = json.loads(orig_r2)
+    tampered_r2_no_rfsha.pop("study_risk_free_sha256")
+    r2_path.write_bytes(ledger.canonical(tampered_r2_no_rfsha))
+    with pytest.raises(replay.ReplayMismatchError, match="study_risk_free_sha256"):
+        replay.replay_trial(repo, store, "T-0002")
+    tampered_r2_bad_rfsha = json.loads(orig_r2)
+    tampered_r2_bad_rfsha["study_risk_free_sha256"] = "0" * 64
+    r2_path.write_bytes(ledger.canonical(tampered_r2_bad_rfsha))
+    with pytest.raises(replay.ReplayMismatchError, match="study_risk_free_sha256"):
         replay.replay_trial(repo, store, "T-0002")
     r2_path.write_bytes(orig_r2)
 
@@ -1063,3 +1096,88 @@ def test_r2_runner_verifies_study_risk_free_sha256_against_frozen_cmt(tmp_path) 
             universe_card=ucard,
             segment="confirmation",
         )
+
+    # R5 (Decision 0045): omitting `risk_free_sha256` (e.g. 25%-inflated RF attack without hash)
+    # or setting it to None / "" MUST fail closed!
+    ts_inflated = model.tsmom_sleeve_returns(
+        dates,
+        [0.002 if i % 2 == 0 else -0.001 for i in range(len(dates))],
+        risk_free_returns=[1.25 * r for r in rf.returns],
+        lookbacks_periods=(5, 10),
+        min_vol_periods=5,
+        rebalance_every_n_periods=5,
+    )
+    assert ts_inflated.total_returns_idle_at_rf is not None
+    adj_omitted = {k: v for k, v in base_adj.items() if k != "risk_free_sha256"}
+    adj_omitted["total_returns"] = list(ts_inflated.total_returns_idle_at_rf)
+    adj_omitted["stressed_cost_total_returns"] = list(ts_inflated.total_returns_idle_at_rf)
+    with pytest.raises(ValueError, match=r"必须提供 Outcome\.adjudication\.risk_free_sha256"):
+        replay.prepare_adjudication_inputs(
+            adj_omitted, store=store, universe_card=ucard, segment="confirmation"
+        )
+    with pytest.raises(ValueError, match=r"必须提供 Outcome\.adjudication\.risk_free_sha256"):
+        replay.prepare_adjudication_inputs(
+            dict(base_adj, risk_free_sha256=None),
+            store=store,
+            universe_card=ucard,
+            segment="confirmation",
+        )
+    with pytest.raises(ValueError, match="64 位小写十六进制"):
+        replay.prepare_adjudication_inputs(
+            dict(base_adj, risk_free_sha256=""),
+            store=store,
+            universe_card=ucard,
+            segment="confirmation",
+        )
+
+    # Defensive guard: build_returns_document also refuses excess_over_risk_free without RF hash.
+    from dataclasses import replace
+
+    with pytest.raises(ValueError, match="study_risk_free_sha256"):
+        replay.build_returns_document(
+            trial_id="T-0001",
+            hypothesis_id="H-0001",
+            universe="U2",
+            segment="confirmation",
+            prepared=replace(prepared, study_risk_free_sha256=None),
+        )
+
+
+def test_r5_runner_rejects_excess_over_rf_without_rf_sha256(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end R5 (Decision 0045): `run.run_trial` rejects excess_over_risk_free without hash."""
+    repo, pkg = _build_full_git_repo(tmp_path, monkeypatch)
+    store = LocalStore(tmp_path / "lake_r5")
+    _write_treasury_rf_store(store, start_year=2015, end_year=2023, annual_rate=0.05)
+
+    u2_dates_iso = [
+        d.isoformat()
+        for d in calendar.expected_segment_dates(
+            "nyse_trading_days", date(2016, 1, 1), date(2023, 12, 31)
+        )
+    ]
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9002",
+            "study": "gate_e_study",
+            "segment": "confirmation",
+            "params": {
+                "mode": "excess_ok",
+                "dates": u2_dates_iso,
+                "seed": 77,
+                "drift": 0.001,
+                "vol": 0.005,
+                # Deliberately omit `risk_free_sha256` -> R5 must fail closed!
+            },
+            "note": "R5 end-to-end missing risk_free_sha256",
+        },
+    )
+    _merge(repo, "register R5 missing rf_sha256 test")
+
+    with pytest.raises(ValueError, match=r"必须提供 Outcome\.adjudication\.risk_free_sha256"):
+        run.run_trial(repo, store, "T-0001", package=pkg, isolation="subprocess")
+    assert store.exists("ledger/trials/T-0001.failed.json")
+    assert not store.exists(run.completed_key("T-0001"))
