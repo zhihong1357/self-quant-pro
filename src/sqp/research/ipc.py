@@ -26,8 +26,8 @@ import re
 import socket
 import struct
 import urllib.error
-from collections.abc import Mapping
-from datetime import UTC, datetime, timezone
+from collections.abc import Mapping, Sequence
+from datetime import UTC, date, datetime, timezone
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
@@ -46,10 +46,14 @@ MSG_RESP_ERROR = 0x04  # Parent -> Child (JSON, fixed error code enum)
 MSG_REQ_RESULT = 0x05  # Child -> Parent (JSON, Outcome or BlindMetrics)
 MSG_REQ_STUDY_ERROR = 0x06  # Child -> Parent (JSON, allowlisted exception class only)
 MSG_RESP_PROBE = 0x07  # Child -> Parent (JSON, preflight probe report)
+MSG_REQ_RF = 0x08  # Child -> Parent (JSON, PIT risk-free series request)
+MSG_RESP_RF = 0x09  # Parent -> Child (JSON, PIT risk-free series + SHA-256)
 
 MAX_INIT_BYTES = 256 * 1024  # 256 KiB
 MAX_TABLE_REQ_BYTES = 64 * 1024  # 64 KiB
 MAX_TABLE_RESP_BYTES = 512 * 1024 * 1024  # 512 MiB
+MAX_RF_REQ_BYTES = 512 * 1024  # 512 KiB (up to ~30,000 ISO dates)
+MAX_RF_RESP_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_ERROR_BYTES = 4 * 1024  # 4 KiB
 MAX_RESULT_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_PROBE_BYTES = 16 * 1024  # 16 KiB
@@ -68,8 +72,13 @@ ERROR_CODES = frozenset(
     }
 )
 
-_DATASET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_DATASET_RE = re.compile(
+    r"^(?:[a-z0-9][a-z0-9-]{0,63}"
+    r"|us-treasury/[a-z0-9][a-z0-9-]{0,63}"
+    r"|kenneth-french/[a-z0-9][a-z0-9-]{0,63}(?:@\d{8})?)$"
+)
 _COLUMN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _BUILTIN_EXCEPTIONS: dict[str, type[Exception]] = {
     name: obj
@@ -362,6 +371,131 @@ def decode_table_ipc(payload: bytes) -> pl.DataFrame:
     import polars as pl
 
     return pl.read_ipc_stream(io.BytesIO(payload))
+
+
+# --- Risk-free request & response (parent computes via calendar.py, Model B §3) -
+
+
+def encode_rf_request(
+    return_dates: Sequence[date],
+    *,
+    frequency: str = "daily",
+    segment_start: date | None = None,
+) -> bytes:
+    """Validate and encode a worker -> parent `PointInTime.risk_free_returns` call."""
+    if not return_dates:
+        raise ValueError("return_dates 不能为空")
+    if type(frequency) is not str or frequency not in ("daily", "weekly", "monthly"):
+        raise ValueError("frequency 必须是 daily/weekly/monthly")
+    iso_dates: list[str] = []
+    prev: date | None = None
+    for idx, d in enumerate(return_dates):
+        if type(d) is not date:
+            raise TypeError(f"return_dates[{idx}] 必须是内置 datetime.date")
+        if prev is not None and d <= prev:
+            raise ValueError("return_dates 必须严格递增且无重复日期")
+        iso_dates.append(d.isoformat())
+        prev = d
+    seg_iso: str | None = None
+    if segment_start is not None:
+        if type(segment_start) is not date:
+            raise TypeError("segment_start 必须是内置 datetime.date 或 None")
+        if segment_start > return_dates[0]:
+            raise ValueError("segment_start 不能晚于 return_dates[0]")
+        seg_iso = segment_start.isoformat()
+    doc = {
+        "return_dates": iso_dates,
+        "frequency": frequency,
+        "segment_start": seg_iso,
+    }
+    return dumps_strict(
+        doc,
+        max_bytes=MAX_RF_REQ_BYTES,
+        max_depth=3,
+        max_nodes=len(iso_dates) + 16,
+    )
+
+
+def decode_rf_request(payload: bytes) -> tuple[list[date], str, date | None]:
+    """Strictly decode and validate a `MSG_REQ_RF` frame on the parent side."""
+    raw = loads_strict(payload, max_bytes=MAX_RF_REQ_BYTES, max_depth=3, max_nodes=40_000)
+    if type(raw) is not dict or set(raw) != {"return_dates", "frequency", "segment_start"}:
+        raise ValueError("无风险利率请求字段不合法")
+    freq = raw["frequency"]
+    if type(freq) is not str or freq not in ("daily", "weekly", "monthly"):
+        raise ValueError("frequency 必须是 daily/weekly/monthly")
+    raw_dates = raw["return_dates"]
+    if type(raw_dates) is not list or not raw_dates:
+        raise ValueError("return_dates 必须是非空日期列表")
+    dates: list[date] = []
+    prev: date | None = None
+    for idx, item in enumerate(raw_dates):
+        if type(item) is not str or len(item) != 10:
+            raise ValueError(f"return_dates[{idx}] 必须是 YYYY-MM-DD 字符串")
+        d = date.fromisoformat(item)
+        if prev is not None and d <= prev:
+            raise ValueError("return_dates 必须严格递增且无重复日期")
+        dates.append(d)
+        prev = d
+    seg_raw = raw["segment_start"]
+    seg_start: date | None = None
+    if seg_raw is not None:
+        if type(seg_raw) is not str or len(seg_raw) != 10:
+            raise ValueError("segment_start 必须是 YYYY-MM-DD 字符串或 null")
+        seg_start = date.fromisoformat(seg_raw)
+        if seg_start > dates[0]:
+            raise ValueError("segment_start 不能晚于 return_dates[0]")
+    return dates, freq, seg_start
+
+
+def encode_rf_response(rf_doc: Mapping[str, object]) -> bytes:
+    """Encode parent `PointInTime.risk_free_returns` output for the worker."""
+    returns_raw = rf_doc["returns"]
+    if not isinstance(returns_raw, list):
+        raise ValueError("rf returns 必须是列表")
+    doc = {
+        "series_id": str(rf_doc["series_id"]),
+        "returns": [float(x) for x in returns_raw],
+        "risk_free_sha256": str(rf_doc["risk_free_sha256"]),
+        "rf_inputs_sha256": str(rf_doc["rf_inputs_sha256"]),
+    }
+    return dumps_strict(
+        doc,
+        max_bytes=MAX_RF_RESP_BYTES,
+        max_depth=3,
+        max_nodes=len(returns_raw) + 16,
+    )
+
+
+def decode_rf_response(payload: bytes, return_dates: Sequence[date]) -> dict[str, Any]:
+    """Decode `MSG_RESP_RF` on the worker side and rebuild `returns_by_date`."""
+    raw = loads_strict(payload, max_bytes=MAX_RF_RESP_BYTES, max_depth=3, max_nodes=40_000)
+    if type(raw) is not dict or set(raw) != {
+        "series_id",
+        "returns",
+        "risk_free_sha256",
+        "rf_inputs_sha256",
+    }:
+        raise ProtocolError("无风险利率响应字段不合法")
+    returns = raw["returns"]
+    if type(returns) is not list or len(returns) != len(return_dates):
+        raise ProtocolError("无风险利率响应长度与请求日期不一致")
+    if (
+        type(raw["series_id"]) is not str
+        or type(raw["risk_free_sha256"]) is not str
+        or not _SHA256_RE.match(raw["risk_free_sha256"])
+        or type(raw["rf_inputs_sha256"]) is not str
+        or not _SHA256_RE.match(raw["rf_inputs_sha256"])
+    ):
+        raise ProtocolError("无风险利率响应元数据非法")
+    vals = [float(x) for x in returns]
+    return {
+        "series_id": raw["series_id"],
+        "returns": vals,
+        "returns_by_date": dict(zip(return_dates, vals, strict=True)),
+        "risk_free_sha256": raw["risk_free_sha256"],
+        "rf_inputs_sha256": raw["rf_inputs_sha256"],
+    }
 
 
 # --- Result serialization & reconstruction (child -> parent, JSON only) -------

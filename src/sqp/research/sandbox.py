@@ -727,6 +727,7 @@ def run_study_isolated(
 
         recv_limits = {
             ipc.MSG_REQ_TABLE: ipc.MAX_TABLE_REQ_BYTES,
+            ipc.MSG_REQ_RF: ipc.MAX_RF_REQ_BYTES,
             ipc.MSG_REQ_RESULT: config.max_result_bytes,
             ipc.MSG_REQ_STUDY_ERROR: ipc.MAX_ERROR_BYTES,
         }
@@ -826,6 +827,83 @@ def run_study_isolated(
                     ipc.MSG_RESP_TABLE,
                     table_bytes,
                     max_bytes=config.max_table_bytes,
+                )
+                continue
+
+            if msg_type == ipc.MSG_REQ_RF:
+                table_requests += 1
+                if table_requests > config.max_table_requests:
+                    ipc.send_frame(
+                        conn,
+                        ipc.MSG_RESP_ERROR,
+                        ipc.encode_resp_error("LIMIT_EXCEEDED"),
+                        max_bytes=ipc.MAX_ERROR_BYTES,
+                    )
+                    continue
+                if pit is None:
+                    ipc.send_frame(
+                        conn,
+                        ipc.MSG_RESP_ERROR,
+                        ipc.encode_resp_error("NOT_AVAILABLE"),
+                        max_bytes=ipc.MAX_ERROR_BYTES,
+                    )
+                    continue
+                try:
+                    rf_dates, rf_freq, rf_seg_start = ipc.decode_rf_request(payload)
+                except (ValueError, ipc.ProtocolError):
+                    ipc.send_frame(
+                        conn,
+                        ipc.MSG_RESP_ERROR,
+                        ipc.encode_resp_error("INVALID_ARGUMENT"),
+                        max_bytes=ipc.MAX_ERROR_BYTES,
+                    )
+                    continue
+                try:
+                    rf_doc = pit.risk_free_returns(
+                        rf_dates, frequency=rf_freq, segment_start=rf_seg_start
+                    )
+                except AccessRefused as exc:
+                    last_pit_error = exc
+                    ipc.send_frame(
+                        conn,
+                        ipc.MSG_RESP_ERROR,
+                        ipc.encode_resp_error("ACCESS_REFUSED"),
+                        max_bytes=ipc.MAX_ERROR_BYTES,
+                    )
+                    continue
+                except IntegrityError as exc:
+                    last_pit_error = exc
+                    ipc.send_frame(
+                        conn,
+                        ipc.MSG_RESP_ERROR,
+                        ipc.encode_resp_error("INTEGRITY_ERROR"),
+                        max_bytes=ipc.MAX_ERROR_BYTES,
+                    )
+                    continue
+                except (ValueError, TypeError) as exc:
+                    last_pit_error = exc
+                    ipc.send_frame(
+                        conn,
+                        ipc.MSG_RESP_ERROR,
+                        ipc.encode_resp_error("INVALID_ARGUMENT"),
+                        max_bytes=ipc.MAX_ERROR_BYTES,
+                    )
+                    continue
+                try:
+                    rf_bytes = ipc.encode_rf_response(rf_doc)
+                except (ValueError, ipc.ProtocolError):
+                    ipc.send_frame(
+                        conn,
+                        ipc.MSG_RESP_ERROR,
+                        ipc.encode_resp_error("LIMIT_EXCEEDED"),
+                        max_bytes=ipc.MAX_ERROR_BYTES,
+                    )
+                    continue
+                ipc.send_frame(
+                    conn,
+                    ipc.MSG_RESP_RF,
+                    rf_bytes,
+                    max_bytes=ipc.MAX_RF_RESP_BYTES,
                 )
                 continue
 

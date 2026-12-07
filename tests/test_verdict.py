@@ -951,7 +951,21 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
     tmp_path: Path,
 ) -> None:
     """Comprehensive verification of B2, S1, S3, S4, S5, C1, plus Gate E1/E2/E3/E5 invariants."""
-    # 1) Live integration against REAL repo (T-0004 / H-0002, U1, exploration: 7 ledger trials).
+    # 1) Live integration against REAL repo (T-0004 / H-0002, U1, exploration).
+    import tomllib
+
+    u1_exp_total = 0
+    for item in trials.parse((_REPO_ROOT / trials.TRIALS).read_text(encoding="utf-8")):
+        if item.segment != "exploration":
+            continue
+        hcard = tomllib.loads(
+            (_REPO_ROOT / f"registry/hypotheses/{item.hypothesis}.toml").read_text(encoding="utf-8")
+        )
+        if hcard.get("universe") == "U1":
+            u1_exp_total += int(item.record.get("tests", 1))
+    assert u1_exp_total >= 8  # T-0003(4) + T-0004(1) + T-0005(1) + T-0006(1) + T-0008(1) + ...
+    missing_u1_exp = u1_exp_total - 1
+
     u1_exp_dates = _U1_EXP_DATES
     u1_series = _series_with_target_t_hac(
         n=len(u1_exp_dates), periods_per_year=365.0, phi=0.0, target_t_hac=4.20, seed=701
@@ -967,7 +981,7 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
         periods_per_year=365.0,
         return_basis="self_financing_long_short",
         peer_return_series=(),
-        missing_series_trials=6,  # T-0003(4) + T-0005(1) + T-0006(1) have no completed returns
+        missing_series_trials=missing_u1_exp,
         stressed_cost_returns=[x - 0.0001 for x in u1_series],
         stressed_cost_multiplier=2.0,
         param_perturbation_sign_preserved=True,
@@ -977,8 +991,8 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
     assert live_res.calendar_id == "crypto_utc_daily"
     assert live_res.evaluation_frequency == "daily"
     assert live_res.inherited_trials == 9
-    assert live_res.ledger_segment_trials == 7
-    assert live_res.effective_trials_total == 9 + live_res.effective_trials_mc + 6
+    assert live_res.ledger_segment_trials == u1_exp_total
+    assert live_res.effective_trials_total == 9 + live_res.effective_trials_mc + missing_u1_exp
     assert len(live_res.returns_sha256) == 64
 
     # 2) U2 multi-trial repo (inherited tradfi=10, 5 ledger trials, 3 completed peers + 1 missing).
