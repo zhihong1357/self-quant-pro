@@ -1171,6 +1171,7 @@ class AdmissionResult:
     baseline_sharpe_annual: float | None = None
     augmented_sharpe_annual: float | None = None
     forward_data_inspected: bool = False
+    risk_free_sha256: str | None = None
 
 
 def evaluate_signal_admission(
@@ -1185,6 +1186,7 @@ def evaluate_signal_admission(
     # Required for `mode == "marginal_contribution"` (Model B Round-18 B3 & Round-19 B4/S2):
     baseline_result: UnifiedModelResult | None = None,
     augmented_result: UnifiedModelResult | None = None,
+    expected_risk_free_sha256: str | None = None,
     crisis_window_returns: Mapping[str, float] | None = None,
     # Inputs for `mode == "precommitted_pool"` (Decision 0030):
     exploration_net_positive: bool | None = None,
@@ -1326,6 +1328,19 @@ def evaluate_signal_admission(
             "marginal_contribution 准入必须传入冻结 3M CMT 无风险利率，拒绝无 rf 对比"
             f"（门禁 R4 / 决策 0045，当前 risk_free_sha256={rf_sha!r}）"
         )
+    # Model B Round-22 §3: optional machine check against runner/PIT-computed frozen 3M CMT hash.
+    if expected_risk_free_sha256 is not None:
+        if type(expected_risk_free_sha256) is not str or not _SHA256_RE.match(
+            expected_risk_free_sha256
+        ):
+            raise ValueError(
+                "expected_risk_free_sha256 必须是 64 位小写十六进制 SHA-256（模型 B 第 22 轮 §3）"
+            )
+        if rf_sha != expected_risk_free_sha256:
+            raise ValueError(
+                f"准入所用无风险利率指纹 ({rf_sha[:12]}) 与冻结 3M CMT 预期指纹 "
+                f"({expected_risk_free_sha256[:12]}) 不一致，拒绝错误或全零 RF 序列"
+            )
     # R1: every baseline sleeve MUST remain present with an identical content fingerprint.
     base_fps = dict(baseline_result.run_settings.sleeve_fingerprints)
     aug_fps = dict(augmented_result.run_settings.sleeve_fingerprints)
@@ -1466,4 +1481,5 @@ def evaluate_signal_admission(
         baseline_sharpe_annual=base_ev.sharpe_annual,
         augmented_sharpe_annual=aug_ev.sharpe_annual,
         forward_data_inspected=False,
+        risk_free_sha256=rf_sha,
     )

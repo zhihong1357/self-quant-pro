@@ -42,7 +42,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -64,10 +64,16 @@ READABLE_STATUSES = frozenset({"registered", "confirmed"})
 SEGMENT_NAMES = ("exploration", "confirmation", "vault", "forward")
 GUARDED_EVENTS = frozenset({"schedule", "workflow_dispatch"})  # as in the bucket's identity rule
 _PART = re.compile(r"/(?P<month>\d{4}-\d{2})\.r\d{2,}\.parquet$")
+_YEAR_PART = re.compile(r"/(?P<year>\d{4})\.r(?P<rev>\d{2,})\.parquet$")
+_SNAPSHOT_PART = re.compile(r"/snapshot_(?P<snap>\d{8})\.r(?P<rev>\d{2,})\.parquet$")
 _INPUTS_PART = re.compile(r"/(?P<month>\d{4}-\d{2})\.r(?P<part>\d{2,})\.inputs\.json$")
 _MONTH_RE = re.compile(r"^(?P<year>\d{4})-(?P<month>0[1-9]|1[0-2])$")
 _TRIAL_ID = re.compile(r"^T-\d{4,}$")
 _DATASET_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_QUALIFIED_DATASET = re.compile(
+    r"^(?P<source>us-treasury|kenneth-french)/(?P<name>[a-z0-9][a-z0-9-]{0,63})"
+    r"(?:@(?P<snapshot>\d{8}))?$"
+)
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 BLIND_CODE_FILE = "src/sqp/research/blind.py"
 STATS_CODE_FILE = "src/sqp/stats.py"
@@ -890,6 +896,83 @@ class PointInTime:
             raise IntegrityError(f"同一个分块两次读到的内容不一样：{key}")
         return data
 
+    def _read_yearly_source(
+        self,
+        source: str,
+        name: str,
+        *,
+        start: datetime | None,
+        end: datetime,
+        wanted_columns: list[str] | None,
+    ) -> pl.DataFrame:
+        prefix = f"datasets/{source}/{name}/{VERSION}/"
+        keys = self._store.keys(prefix)
+        present = set(keys)
+        committed = {k.removesuffix(".inputs.json") for k in keys if k.endswith(".inputs.json")}
+        min_year = (start - timedelta(days=366)).year if start is not None else 0
+        max_year = end.year
+        latest_by_year: dict[int, tuple[int, str]] = {}
+        for key in keys:
+            match = _YEAR_PART.search(key)
+            if match is None or key.removesuffix(".parquet") not in committed:
+                continue
+            yr = int(match.group("year"))
+            rev = int(match.group("rev"))
+            if yr < min_year or yr > max_year:
+                continue
+            prev = latest_by_year.get(yr)
+            if prev is None or rev > prev[0]:
+                latest_by_year[yr] = (rev, key)
+        frames = []
+        for yr in sorted(latest_by_year):
+            key = latest_by_year[yr][1]
+            data = self._get(key, self._expected_sha256(key, present))
+            frames.append(pl.read_parquet(io.BytesIO(data), columns=wanted_columns))
+        if not frames:
+            return pl.DataFrame()
+        rows = pl.concat(frames).filter(pl.col("knowable_time") <= end)
+        if start is not None:
+            rows = rows.filter(pl.col("knowable_time") >= start)
+        return rows
+
+    def _read_snapshot_source(
+        self,
+        source: str,
+        name: str,
+        *,
+        snapshot: str | None,
+        start: datetime | None,
+        end: datetime,
+        wanted_columns: list[str] | None,
+    ) -> pl.DataFrame:
+        prefix = f"datasets/{source}/{name}/{VERSION}/"
+        keys = self._store.keys(prefix)
+        present = set(keys)
+        committed = {k.removesuffix(".inputs.json") for k in keys if k.endswith(".inputs.json")}
+        chosen: tuple[str, int, str] | None = None
+        for key in keys:
+            match = _SNAPSHOT_PART.search(key)
+            if match is None or key.removesuffix(".parquet") not in committed:
+                continue
+            snap = match.group("snap")
+            rev = int(match.group("rev"))
+            if snapshot is not None and snap != snapshot:
+                continue
+            if chosen is None or (snap, rev) > (chosen[0], chosen[1]):
+                chosen = (snap, rev, key)
+        if chosen is None:
+            if snapshot is not None:
+                raise ValueError(f"找不到已提交的 {source}/{name}@{snapshot} 快照")
+            return pl.DataFrame()
+        key = chosen[2]
+        data = self._get(key, self._expected_sha256(key, present))
+        rows = pl.read_parquet(io.BytesIO(data), columns=wanted_columns).filter(
+            pl.col("knowable_time") <= end
+        )
+        if start is not None:
+            rows = rows.filter(pl.col("knowable_time") >= start)
+        return rows
+
     def table(
         self,
         dataset: str,
@@ -898,10 +981,59 @@ class PointInTime:
         start: datetime | None = None,
         columns: list[str] | None = None,
     ) -> pl.DataFrame:
-        """Rows whose knowable_time lies in [start, end]. Never anything after `end`."""
-        if type(dataset) is not str or not _DATASET_ID.match(dataset):
+        """Rows whose knowable_time lies in [start, end]. Never anything after `end`.
+
+        Supports bare Binance dataset names (`um-klines-1h`, `um-funding`) as well as
+        allowlisted U2 base sources (`us-treasury/<dataset>`, `kenneth-french/<dataset>`
+        with optional `@YYYYMMDD` snapshot pin).
+        """
+        if type(dataset) is not str:
             raise ValueError("dataset 名称不合法（仅允许小写字母、数字和连字符，1～64 字符）")
-        start, end = self._authorize(dataset, start, end)
+        wanted_columns = (
+            None if columns is None else list(dict.fromkeys([*columns, "knowable_time"]))
+        )
+        qmatch = _QUALIFIED_DATASET.match(dataset)
+        if qmatch is not None:
+            source = qmatch.group("source")
+            name = qmatch.group("name")
+            snap = qmatch.group("snapshot")
+            if source == "us-treasury" and snap is not None:
+                raise ValueError("us-treasury 数据集按年度分块，不支持 @YYYYMMDD 快照后缀")
+            norm_end = _utc(end, "end")
+            norm_start = None if start is None else _utc(start, "start")
+            if self._universe != "U2":
+                self._refuse(
+                    dataset,
+                    norm_start,
+                    norm_end,
+                    f"数据源 {source} 仅限研究宇宙 U2 读取，禁止在 {self._universe} 跨宇宙读取",
+                )
+            start, end = self._authorize(dataset, norm_start, norm_end)
+            if source == "us-treasury":
+                return self._read_yearly_source(
+                    source, name, start=start, end=end, wanted_columns=wanted_columns
+                )
+            return self._read_snapshot_source(
+                source,
+                name,
+                snapshot=snap,
+                start=start,
+                end=end,
+                wanted_columns=wanted_columns,
+            )
+        if not _DATASET_ID.match(dataset):
+            raise ValueError("dataset 名称不合法（仅允许小写字母、数字和连字符，1～64 字符）")
+        norm_end = _utc(end, "end")
+        norm_start = None if start is None else _utc(start, "start")
+        if self._universe != "U1":
+            self._refuse(
+                dataset,
+                norm_start,
+                norm_end,
+                f"币安永续数据集 {dataset} 仅限研究宇宙 U1 读取，"
+                f"禁止在 {self._universe} 跨宇宙读取",
+            )
+        start, end = self._authorize(dataset, norm_start, norm_end)
         prefix = f"{DATASET_PREFIX}{dataset}/{VERSION}/"
         keys = self._store.keys(prefix)
         present = set(keys)
@@ -912,9 +1044,6 @@ class PointInTime:
         # a wider look-back.
         first = _previous_month(start) if start else "0000-00"
         last = _month(end)
-        wanted_columns = (
-            None if columns is None else list(dict.fromkeys([*columns, "knowable_time"]))
-        )
         frames = []
         for key in keys:
             match = _PART.search(key)
@@ -928,3 +1057,62 @@ class PointInTime:
         if start is not None:
             rows = rows.filter(pl.col("knowable_time") >= start)
         return rows
+
+    def risk_free_returns(
+        self,
+        return_dates: Sequence[date],
+        *,
+        frequency: str = "daily",
+        segment_start: date | None = None,
+    ) -> dict[str, object]:
+        """Compute PIT risk-free returns using the exact runner `calendar` source (Model B §3).
+
+        Authorizes `[segment_start 00:00Z, return_dates[-1] 00:00Z]` through the same segment
+        guard as `table()`, loads the universe's frozen `[risk_free]` dataset directly via
+        `sqp.research.calendar.compute_risk_free_returns`, records all verified part SHA-256s in
+        `self.inputs`, and returns both the aligned RF series and its canonical `risk_free_sha256`.
+        """
+        if not return_dates:
+            raise ValueError("return_dates 不能为空")
+        clean_dates: list[date] = []
+        prev_d: date | None = None
+        for idx, d in enumerate(return_dates):
+            if type(d) is not date:
+                raise ValueError(f"return_dates[{idx}] 必须是 datetime.date")
+            if prev_d is not None and d <= prev_d:
+                raise ValueError("return_dates 必须严格递增且无重复日期")
+            clean_dates.append(d)
+            prev_d = d
+        seg_start = clean_dates[0] if segment_start is None else segment_start
+        if type(seg_start) is not date:
+            raise ValueError("segment_start 必须是 datetime.date 或 None")
+        if seg_start > clean_dates[0]:
+            raise ValueError("segment_start 不能晚于 return_dates[0]")
+
+        self._authorize("risk_free", _midnight(seg_start), _midnight(clean_dates[-1]))
+
+        from sqp.research import calendar as cal_mod
+        from sqp.research import model as model_mod
+
+        ucard = _universe_table(self._repo_root, self._universe)
+        cal_id = cal_mod.parse_universe_calendar(ucard)
+        rf_cfg = cal_mod.parse_universe_risk_free(ucard)
+        rf = cal_mod.compute_risk_free_returns(
+            self._store,
+            rf_cfg,
+            calendar_id=cal_id,
+            frequency=frequency,
+            segment_start=seg_start,
+            return_dates=clean_dates,
+        )
+        for key, digest in rf.part_hashes.items():
+            if self._inputs.setdefault(key, digest) != digest:
+                raise IntegrityError(f"同一个无风险利率分块两次读到的内容不一样：{key}")
+        rf_sha = model_mod.hash_risk_free_series(clean_dates, rf.returns)
+        return {
+            "series_id": rf.series_id,
+            "returns": list(rf.returns),
+            "returns_by_date": dict(zip(clean_dates, rf.returns, strict=True)),
+            "risk_free_sha256": rf_sha,
+            "rf_inputs_sha256": rf.rf_inputs_sha256,
+        }

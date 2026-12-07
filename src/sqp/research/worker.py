@@ -18,7 +18,8 @@ import re
 import resource
 import socket
 import sys
-from datetime import datetime
+from collections.abc import Sequence
+from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -33,6 +34,7 @@ _BUILTIN_PACKAGE = "sqp.research.studies"
 
 _WORKER_RECV_LIMITS = {
     ipc.MSG_RESP_TABLE: ipc.MAX_TABLE_RESP_BYTES,
+    ipc.MSG_RESP_RF: ipc.MAX_RF_RESP_BYTES,
     ipc.MSG_RESP_ERROR: ipc.MAX_ERROR_BYTES,
 }
 
@@ -44,6 +46,22 @@ class ProxyPointInTime:
 
     def __init__(self, sock: socket.socket) -> None:
         self._sock = sock
+
+    def _raise_error(self, resp: bytes) -> None:
+        code = ipc.decode_resp_error(resp)
+        if code == "ACCESS_REFUSED":
+            from sqp.data.pit import AccessRefused
+
+            raise AccessRefused("数据访问被拒绝")
+        if code == "INTEGRITY_ERROR":
+            from sqp.data.pit import IntegrityError
+
+            raise IntegrityError("数据完整性校验失败")
+        if code == "INVALID_ARGUMENT":
+            raise ValueError("数据请求参数不合法")
+        if code == "LIMIT_EXCEEDED":
+            raise RuntimeError("数据请求超出允许上限")
+        raise RuntimeError("当前试验不可读数据")
 
     def table(
         self,
@@ -63,20 +81,32 @@ class ProxyPointInTime:
         msg_type, resp = ipc.recv_frame(self._sock, max_bytes_by_type=_WORKER_RECV_LIMITS)
         if msg_type == ipc.MSG_RESP_TABLE:
             return ipc.decode_table_ipc(resp)
-        code = ipc.decode_resp_error(resp)
-        if code == "ACCESS_REFUSED":
-            from sqp.data.pit import AccessRefused
+        if msg_type == ipc.MSG_RESP_ERROR:
+            self._raise_error(resp)
+        raise ipc.ProtocolError(f"意外的数据响应帧类型：0x{msg_type:02x}")
 
-            raise AccessRefused("数据访问被拒绝")
-        if code == "INTEGRITY_ERROR":
-            from sqp.data.pit import IntegrityError
-
-            raise IntegrityError("数据完整性校验失败")
-        if code == "INVALID_ARGUMENT":
-            raise ValueError("数据请求参数不合法")
-        if code == "LIMIT_EXCEEDED":
-            raise RuntimeError("数据请求超出允许上限")
-        raise RuntimeError("当前试验不可读数据")
+    def risk_free_returns(
+        self,
+        return_dates: Sequence[date],
+        *,
+        frequency: str = "daily",
+        segment_start: date | None = None,
+    ) -> dict[str, Any]:
+        payload = ipc.encode_rf_request(
+            return_dates, frequency=frequency, segment_start=segment_start
+        )
+        ipc.send_frame(
+            self._sock,
+            ipc.MSG_REQ_RF,
+            payload,
+            max_bytes=ipc.MAX_RF_REQ_BYTES,
+        )
+        msg_type, resp = ipc.recv_frame(self._sock, max_bytes_by_type=_WORKER_RECV_LIMITS)
+        if msg_type == ipc.MSG_RESP_RF:
+            return ipc.decode_rf_response(resp, return_dates)
+        if msg_type == ipc.MSG_RESP_ERROR:
+            self._raise_error(resp)
+        raise ipc.ProtocolError(f"意外的无风险利率响应帧类型：0x{msg_type:02x}")
 
 
 def _clamp_rlimit(kind: int, desired: int) -> None:
