@@ -261,20 +261,26 @@ def prepare_adjudication_inputs(
             segment_start=seg_start,
             return_dates=dates,
         )
-        # R2 #2: when study supplies `risk_free_sha256` (from UnifiedRunSettings or
-        # TsmomSleeveResult), machine-verify date-for-date equality with runner's frozen 3M CMT.
+        # R2 #2 + R5 (Decision 0045): `risk_free_sha256` is MANDATORY for `excess_over_risk_free`.
+        # Machine-verify date-for-date equality between study RF (from UnifiedRunSettings or
+        # TsmomSleeveResult) and the runner's checksum-verified frozen 3M CMT series.
         study_rf_sha = adjudication_raw.get("risk_free_sha256")
-        if study_rf_sha is not None:
-            if type(study_rf_sha) is not str or not _SHA256_RE.match(study_rf_sha):
-                raise ValueError(
-                    "Outcome.adjudication.risk_free_sha256 必须是 64 位小写十六进制 SHA-256（R2）"
-                )
-            runner_rf_sha = model.hash_risk_free_series(dates, rf.returns)
-            if study_rf_sha != runner_rf_sha:
-                raise ValueError(
-                    f"研究代码使用的无风险利率指纹 ({study_rf_sha[:12]}) 与运行器冻结 3M CMT 序列 "
-                    f"({runner_rf_sha[:12]}) 不一致（门禁 R2）"
-                )
+        if study_rf_sha is None:
+            raise ValueError(
+                "excess_over_risk_free 口径必须提供 Outcome.adjudication.risk_free_sha256"
+                "（由研究代码所用冻结无风险利率序列算出的 64 位 SHA-256，门禁 R5 / 决策 0045）"
+            )
+        if type(study_rf_sha) is not str or not _SHA256_RE.match(study_rf_sha):
+            raise ValueError(
+                "Outcome.adjudication.risk_free_sha256 必须是 64 位小写十六进制 "
+                "SHA-256（门禁 R2/R5）"
+            )
+        runner_rf_sha = model.hash_risk_free_series(dates, rf.returns)
+        if study_rf_sha != runner_rf_sha:
+            raise ValueError(
+                f"研究代码使用的无风险利率指纹 ({study_rf_sha[:12]}) 与运行器冻结 3M CMT 序列 "
+                f"({runner_rf_sha[:12]}) 不一致（门禁 R2/R5）"
+            )
         eff_returns = tuple(r - rf_i for r, rf_i in zip(raw_total, rf.returns, strict=True))
         eff_stressed = tuple(
             sr - rf_i for sr, rf_i in zip(raw_stressed_total, rf.returns, strict=True)
@@ -440,7 +446,15 @@ def build_returns_document(
             verdict.canonical_series_sha256(arm) for arm in prepared.intra_card_peer_returns
         ],
     }
-    if prepared.study_risk_free_sha256 is not None:
+    if prepared.return_basis == "excess_over_risk_free":
+        if type(prepared.study_risk_free_sha256) is not str or not _SHA256_RE.match(
+            prepared.study_risk_free_sha256
+        ):
+            raise ValueError(
+                "excess_over_risk_free 口径缺少合法的 study_risk_free_sha256（门禁 R5 / 决策 0045）"
+            )
+        doc["study_risk_free_sha256"] = prepared.study_risk_free_sha256
+    elif prepared.study_risk_free_sha256 is not None:
         doc["study_risk_free_sha256"] = prepared.study_risk_free_sha256
     return doc
 
@@ -673,13 +687,19 @@ def _recompute_in_current_process(store: Store, tid: str) -> bytes:
             raise ReplayMismatchError(
                 "按冻结无风险利率重算的压力成本超额收益与 returns.json 不一致"
             )
+        # R5 (Decision 0045): new commits enforce mandatory `study_risk_free_sha256` on replay
+        # (historical pre-0045 verdicts still replay cleanly at their original `code_commit`).
         rec_study_rf_sha = rdoc.get("study_risk_free_sha256")
-        if rec_study_rf_sha is not None:
-            runner_rf_sha = model.hash_risk_free_series(dates, rf.returns)
-            if rec_study_rf_sha != runner_rf_sha:
-                raise ReplayMismatchError(
-                    "returns.json 记录的 study_risk_free_sha256 与重算冻结无风险利率不一致（R2）"
-                )
+        if type(rec_study_rf_sha) is not str or not _SHA256_RE.match(rec_study_rf_sha):
+            raise ReplayMismatchError(
+                "returns.json 缺少合法的 study_risk_free_sha256（门禁 R5 / 决策 0045）"
+            )
+        runner_rf_sha = model.hash_risk_free_series(dates, rf.returns)
+        if rec_study_rf_sha != runner_rf_sha:
+            raise ReplayMismatchError(
+                "returns.json 记录的 study_risk_free_sha256 与重算冻结无风险利率"
+                "不一致（门禁 R2/R5）"
+            )
         rf_id = rf.series_id
         rf_hash = rf.rf_inputs_sha256
     else:

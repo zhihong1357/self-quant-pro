@@ -2,6 +2,20 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-07（PR #48，决策 0045，叠在已签字 PR #47 之上）· Antigravity · 闭合模型 B 第 21 轮硬性前置 R4（准入/自评强制无风险利率）与 R5（门禁 E 必填 `risk_free_sha256`）
+
+**进展**
+- **PR #46（决策 0044）已合入 `main`（`061fb94`）**；**模型 B 第 21 轮复核（`review_result_b21_pr47_r1_r2.md`）正式签字同意合并 PR #47（`589fc3d`）**（R1、R2 #1、R3 全部闭合），并提出启动 G4 第 2 步真实研究前的两项硬性前置 **R4、R5** 及两项文档说明 **N2、N3**。
+- 严格遵守铁律“已签字 PR 绝不追加新提交”，保持 PR #47（`589fc3d`）一字未动，在其上新建分支 `antigravity/g4-r4-r5-mandatory-rf`（PR #48，零改动任何冻结文件），立 **[决策 0045](decisions/0045-g4-mandatory-rf-for-admission-and-gate-e.md)** 并一次性闭合全部 R4、R5、N2、N3：
+  1. **R4（准入与统一模型统计口径强制无风险利率，`src/sqp/research/model.py`）**：`evaluate_signal_admission(mode="marginal_contribution")` 强制校验 `run_settings.risk_free_sha256` 为合法 64 位 SHA-256（为 `"none"` 或非法值立即 `ValueError`）；`combine_sleeves(..., risk_free_returns=None)` 时全部四项统计输出（`skill_total_returns`、`skill_excess_returns`、`skill_stressed_excess_returns`、`evaluation`）统一失败即停为 `None`（跨全部本金档位）。
+  2. **R5（门禁 E `excess_over_risk_free` 强制 `risk_free_sha256`，`src/sqp/research/replay.py`）**：`prepare_adjudication_inputs` 在 `excess_over_risk_free` 下将 `risk_free_sha256` 升级为必填字段（省略、`None`、`""`、`"none"` 或与运行器冻结 3M CMT 不一致一律 `ValueError`）；`build_returns_document` 与新提交进程外重放 `_recompute_in_current_process` 同步强制校验合法且一致的 `study_risk_free_sha256`（历史旧提交裁决仍按原 `code_commit` 重放，完全兼容）。
+  3. **N2 & N3 文档与规程同步**：在 `SleeveSeries` docstring 写明 R3 的单期涨跌 `≤ 100%` 适用前提（N2），在 `_hash_sleeve_series` docstring 写明 R1 覆盖全部 14+6 字段以锁定数据快照（N3），同步更新 `docs/protocol.md` §5/§7 与 `docs/decisions/README.md`。
+  4. **测试补齐**：`tests/test_unified_model.py` 复现模型 B `r4.py` 零技能国库券现金吸收器攻击（缺 rf 报错且 `evaluation is None`，传 rf 跨 `$2k/$3k/$1M` 一致拒收）；`tests/test_gate_e.py` 更新 `T-0002` 并补充 25% 虚高 rf 省略指纹拒收、端到端 `run_trial` 拒收及 `returns.json` 删改 `study_risk_free_sha256` 重放拦停测试。
+
+**下一步**
+- 所有者先在 GitHub 上确认 PR #47 显示 `into main` 且 CI 双绿后，用 **`Create a merge commit`** 合并已签字的 **PR #47（`589fc3d`）**；
+- 将 **第 22 轮极小复审包（`review_package_b22_pr48_r4_r5.md`）** 交模型 B 复核 PR #48；签字合并后立即全面展开 **G4 第 2 步（`$0` 成本）**：① `H-0009`（`T-0006`）冻结白名单 `precommitted_pool` 准入 + 第一条真实数据容量曲线与最佳资金区间（直冲 G4 验收）；② U2 百年零成本代理双税制 × 三闲置现金口径压测。
+
 ## 2026-12-07（PR #47，叠在已签字 PR #46 之上）· Antigravity · 闭合模型 B 第 20 轮全部后续项 R1、R2（含运行器机器校验）与 R3
 
 **进展**
