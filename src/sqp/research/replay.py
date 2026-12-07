@@ -41,7 +41,7 @@ from pathlib import Path
 from sqp import ledger, storage
 from sqp.data.pit import MAIN as ORIGIN_MAIN_REF
 from sqp.data.pit import _on_main
-from sqp.research import calendar, calibration, trials, verdict
+from sqp.research import calendar, calibration, model, trials, verdict
 from sqp.storage import LocalStore, Store
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -84,6 +84,7 @@ class PreparedAdjudication:
     net_exposures: tuple[float, ...] | None
     intra_card_peer_returns: tuple[tuple[float, ...], ...]
     intra_card_peer_raw_total_returns: tuple[tuple[float, ...], ...] | None
+    study_risk_free_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -186,6 +187,7 @@ def prepare_adjudication_inputs(
         "net_exposures",
         "intra_card_peer_returns",
         "intra_card_peer_total_returns",
+        "risk_free_sha256",
     }
     extra = sorted(set(adjudication_raw) - allowed_keys)
     if extra:
@@ -259,6 +261,20 @@ def prepare_adjudication_inputs(
             segment_start=seg_start,
             return_dates=dates,
         )
+        # R2 #2: when study supplies `risk_free_sha256` (from UnifiedRunSettings or
+        # TsmomSleeveResult), machine-verify date-for-date equality with runner's frozen 3M CMT.
+        study_rf_sha = adjudication_raw.get("risk_free_sha256")
+        if study_rf_sha is not None:
+            if type(study_rf_sha) is not str or not _SHA256_RE.match(study_rf_sha):
+                raise ValueError(
+                    "Outcome.adjudication.risk_free_sha256 必须是 64 位小写十六进制 SHA-256（R2）"
+                )
+            runner_rf_sha = model.hash_risk_free_series(dates, rf.returns)
+            if study_rf_sha != runner_rf_sha:
+                raise ValueError(
+                    f"研究代码使用的无风险利率指纹 ({study_rf_sha[:12]}) 与运行器冻结 3M CMT 序列 "
+                    f"({runner_rf_sha[:12]}) 不一致（门禁 R2）"
+                )
         eff_returns = tuple(r - rf_i for r, rf_i in zip(raw_total, rf.returns, strict=True))
         eff_stressed = tuple(
             sr - rf_i for sr, rf_i in zip(raw_stressed_total, rf.returns, strict=True)
@@ -310,11 +326,14 @@ def prepare_adjudication_inputs(
             net_exposures=None,
             intra_card_peer_returns=tuple(intra_eff_list),
             intra_card_peer_raw_total_returns=tuple(intra_raw_list) if intra_raw_list else None,
+            study_risk_free_sha256=study_rf_sha,
         )
 
     # self_financing_long_short
     if "total_returns" in adjudication_raw or "stressed_cost_total_returns" in adjudication_raw:
         raise ValueError("self_financing_long_short 口径须使用 returns 与 stressed_cost_returns")
+    if "risk_free_sha256" in adjudication_raw and adjudication_raw["risk_free_sha256"] is not None:
+        raise ValueError("self_financing_long_short 口径不应携带 risk_free_sha256")
     eff_returns_list = _parse_float_list(adjudication_raw.get("returns"), "adjudication.returns", n)
     eff_stressed_list = _parse_float_list(
         adjudication_raw.get("stressed_cost_returns"), "adjudication.stressed_cost_returns", n
@@ -421,6 +440,8 @@ def build_returns_document(
             verdict.canonical_series_sha256(arm) for arm in prepared.intra_card_peer_returns
         ],
     }
+    if prepared.study_risk_free_sha256 is not None:
+        doc["study_risk_free_sha256"] = prepared.study_risk_free_sha256
     return doc
 
 
@@ -652,6 +673,13 @@ def _recompute_in_current_process(store: Store, tid: str) -> bytes:
             raise ReplayMismatchError(
                 "按冻结无风险利率重算的压力成本超额收益与 returns.json 不一致"
             )
+        rec_study_rf_sha = rdoc.get("study_risk_free_sha256")
+        if rec_study_rf_sha is not None:
+            runner_rf_sha = model.hash_risk_free_series(dates, rf.returns)
+            if rec_study_rf_sha != runner_rf_sha:
+                raise ReplayMismatchError(
+                    "returns.json 记录的 study_risk_free_sha256 与重算冻结无风险利率不一致（R2）"
+                )
         rf_id = rf.series_id
         rf_hash = rf.rf_inputs_sha256
     else:

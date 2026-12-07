@@ -2,6 +2,20 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-07（PR #47，叠在已签字 PR #46 之上）· Antigravity · 闭合模型 B 第 20 轮全部后续项 R1、R2（含运行器机器校验）与 R3
+
+**进展**
+- **模型 B 第 20 轮复核（`review_result_b20_pr46_b4.md`）正式签字同意合并 PR #46（`ca7f4c1`）**，B4 及 S1/S2/S3/N1 全部闭合；同时给出 3 项非阻塞加固项 **R1、R2、R3**，建议将 R1/R2 作为 G4 第 2 步的第一个小 PR 在真实信号准入前合并。
+- 按 AGENTS.md §4“别让项目空等”，保持已签字的 PR #46（`ca7f4c1`）一字未动，在其上新建分支 `antigravity/g4-r1-r2-admission-and-rf-binding`（PR #47，零改动任何冻结文件），一次性完成 **R1、R2（两条全做）与 R3**：
+  1. **R1（基线槽位内容指纹全锁，封死 P7 偷改原有槽参数/数据漂移）**：`model.py` 新增 `_hash_sleeve_series` 对 `SleeveSeries` 全部字段（浮点按 `.17g`）取 SHA-256，写入 `UnifiedRunSettings.sleeve_fingerprints`；`evaluate_signal_admission(mode="marginal_contribution")` 强校验基线每个槽在增强组合中均存在且指纹逐位一致（修改 `risk_budget`、修订收益或删槽一律 `ValueError`）。
+  2. **R2（双保险消除无风险利率缺省与错配）**：① `combine_sleeves(..., risk_free_returns=None)` 时 `UnifiedModelResult.skill_total_returns` 置为 `None`（与 S3b 对齐，失败即停）；② `model.py` 导出共享函数 `hash_risk_free_series` 并为 `TsmomSleeveResult` 补 `risk_free_sha256`；`replay.py` 在 `prepare_adjudication_inputs` 与进程外重放 `_recompute_in_current_process` 中，对 `excess_over_risk_free` 上报的 `risk_free_sha256` 机器核验与运行器冻结 3M CMT 序列逐期一致（错配或 `"none"` 一律拒收）。
+  3. **R3（廉价边界防线）**：`SleeveSeries.__post_init__` 对含 `internal_invested_weights` 的槽位追加 `|returns[t]| <= internal_invested_weights[t] + 1e-12` 校验，拦截 `1e-9`/`1e-6` 微小权重现金吸收器绕过。
+  4. 补齐 `tests/test_unified_model.py`（R1 P7 改 `risk_budget`/改收益/删槽、R2 #1/#2、R3 `1e-9`/`1e-6`）与 `tests/test_gate_e.py`（R2 #2 运行器核验通过与错配/`"none"` 拒收）。
+
+**下一步**
+- 所有者先用 **`Create a merge commit`** 合并已签字的 **PR #46（`ca7f4c1`）**；
+- 将 **第 21 轮极小复审包（`review_package_b21_pr47_r1_r2.md`）** 交模型 B 核对 PR #47（仅看 R1/R2/R3），签字后合并 PR #47，随即全面展开 **G4 第 2 步（`$0` 成本 U2 百年免费代理压测 + `H-0009` 真实容量曲线与准入）**。
+
 ## 2026-12-04（PR #46 终稿，决策 0044，G4 盈利主线第 1 步）· Antigravity · 闭合模型 B 第 19 轮唯一阻塞项 B4 及全部建议项（S1/S2/S3/N1）
 
 **进展**

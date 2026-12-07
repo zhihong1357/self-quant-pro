@@ -137,6 +137,11 @@ class SleeveSeries:
                         f"{self.sleeve_id} 在第 {idx} 期已投资权重为 0，但 returns[{idx}]="
                         f"{self.returns[idx]} 非零（槽内闲置部分不得混入无风险利率，门禁 S1）"
                     )
+                if abs(self.returns[idx]) > v + 1e-12:
+                    raise ValueError(
+                        f"{self.sleeve_id} 在第 {idx} 期 |returns[{idx}]|={abs(self.returns[idx])}"
+                        f" 超过已投资权重 {v}（单期非杠杆槽收益不可能超过 100% × 已投资权重，R3）"
+                    )
         if self.dividend_yield_annual is not None:
             _check_non_negative(
                 self.dividend_yield_annual, f"{self.sleeve_id}.dividend_yield_annual"
@@ -204,15 +209,64 @@ class UnifiedModelConfig:
             raise ValueError("trials 必须是正整数")
 
 
+def _hash_sleeve_series(sleeve: SleeveSeries) -> str:
+    """Canonical SHA-256 fingerprint over ALL fields of a `SleeveSeries` (Model B Round-20 R1)."""
+    h = hashlib.sha256()
+
+    def _u(s: str) -> None:
+        h.update(s.encode("utf-8"))
+        h.update(b"\n")
+
+    _u(f"sleeve_id={sleeve.sleeve_id}")
+    _u(f"track={sleeve.track}")
+    _u(f"role={sleeve.role}")
+    _u(f"risk_budget={float(sleeve.risk_budget):.17g}")
+    _u(f"is_long_only={int(sleeve.is_long_only)}")
+    _u(f"adv_usd={float(sleeve.adv_usd):.17g}")
+    _u(f"share_price_usd={float(sleeve.share_price_usd):.17g}")
+    if sleeve.dividend_yield_annual is None:
+        _u("dividend_yield_annual=none")
+    else:
+        _u(f"dividend_yield_annual={float(sleeve.dividend_yield_annual):.17g}")
+    if sleeve.cusum_spec is None:
+        _u("cusum_spec=none")
+    else:
+        cs = sleeve.cusum_spec
+        _u(
+            f"cusum_spec={float(cs.baseline_sharpe_annual):.17g},"
+            f"{float(cs.periods_per_year):.17g},"
+            f"{float(cs.warn_h):.17g},"
+            f"{float(cs.retire_h):.17g},"
+            f"{float(cs.haircut):.17g},"
+            f"{float(cs.slack_fraction):.17g}"
+        )
+    _u(f"n={len(sleeve.dates)}")
+    for dt, r in zip(sleeve.dates, sleeve.returns, strict=True):
+        _u(f"d={dt.isoformat()}:{float(r):.17g}")
+    for name, seq in (
+        ("internal_turnovers", sleeve.internal_turnovers),
+        ("internal_invested_weights", sleeve.internal_invested_weights),
+        ("funding_returns", sleeve.funding_returns),
+    ):
+        if seq is None:
+            _u(f"{name}=none")
+        else:
+            _u(f"{name}=present")
+            for val in seq:
+                _u(f"{float(val):.17g}")
+    return h.hexdigest()
+
+
 @dataclass(frozen=True)
 class UnifiedRunSettings:
-    """Recorded run settings for `UnifiedModelResult` apples-to-apples verification (S2/S1c)."""
+    """Recorded run settings & sleeve fingerprints for admission verification (S2/S1c/R1)."""
 
     config: UnifiedModelConfig
     one_way_cost_rate: float
     stressed_cost_multiplier: float
     risk_free_sha256: str
     non_long_only_sleeves: tuple[str, ...] = ()
+    sleeve_fingerprints: tuple[tuple[str, str], ...] = ()
 
     def skill_basis_key(self) -> tuple[object, ...]:
         """Settings that govern `skill_*` returns (excludes account-only capital/idle choices)."""
@@ -238,16 +292,26 @@ class UnifiedRunSettings:
         )
 
 
-def _hash_risk_free_series(
+def hash_risk_free_series(
     timeline: Sequence[date],
-    risk_free_returns: Mapping[date, float] | None,
+    risk_free_returns: Mapping[date, float] | Sequence[float] | None,
 ) -> str:
-    """Canonical SHA-256 fingerprint of the RF series on `timeline` (`'none'` if omitted)."""
+    """Canonical SHA-256 fingerprint of an RF series aligned to `timeline` (`'none'` if omitted).
+
+    Shared by `combine_sleeves`, `tsmom_sleeve_returns`, and `replay.py` so Gate E can
+    machine-verify date-for-date RF equality between study code and runner (Model B R2 #2).
+    """
     if risk_free_returns is None:
         return "none"
     h = hashlib.sha256()
-    for dt in timeline:
-        h.update(f"{dt.isoformat()}:{float(risk_free_returns[dt]):.17g}\n".encode("ascii"))
+    if isinstance(risk_free_returns, Mapping):
+        for dt in timeline:
+            h.update(f"{dt.isoformat()}:{float(risk_free_returns[dt]):.17g}\n".encode("ascii"))
+    else:
+        if len(risk_free_returns) != len(timeline):
+            raise ValueError("risk_free_returns 长度与 timeline 不一致")
+        for dt, val in zip(timeline, risk_free_returns, strict=True):
+            h.update(f"{dt.isoformat()}:{float(val):.17g}\n".encode("ascii"))
     return h.hexdigest()
 
 
@@ -255,13 +319,15 @@ def _hash_risk_free_series(
 class UnifiedModelResult:
     """Output of `combine_sleeves`: account returns, fixed skill returns, and executions.
 
-    Two-basis separation (Model B Round-18 B3 & Round-19 B4/S3):
+    Two-basis separation (Model B Round-18 B3, Round-19 B4/S3, Round-20 R1/R2):
     - `skill_total_returns`, `skill_excess_returns`, `skill_stressed_excess_returns`, and
       `evaluation` ALWAYS reflect the standard portfolio unconstrained by the small-capital
       position cap (`idle_cash_model="risk_free"`, idle cash earns `idle_weight * rf` with zero
       idle fees) — strictly invariant to `capital_usd` (including `< $3,000`) and account
-      `idle_cash_model`. Multi-sleeve Gate E guarded adjudication MUST submit
-      `skill_total_returns` as `Outcome.adjudication["total_returns"]` (NEVER `net_total_returns`).
+      `idle_cash_model`. When `risk_free_returns is None`, `skill_total_returns` is `None`
+      (failing closed per R2 #1 so omitted RF cannot silently understate Gate E total returns).
+      Multi-sleeve Gate E guarded adjudication MUST pass frozen 3M CMT `risk_free_returns` and
+      submit `skill_total_returns` plus `run_settings.risk_free_sha256` (NEVER `net_total_returns`).
     - `weights_history`, `executions`, `net_total_returns`, `net_excess_returns`, and
       `stressed_excess_returns` reflect the real account portfolio under `(capital_usd,
       idle_cash_model)` — INCLUDING the `< $3,000` small-capital position cap — strictly for
@@ -273,7 +339,7 @@ class UnifiedModelResult:
     net_total_returns: tuple[float, ...]
     net_excess_returns: tuple[float, ...]
     stressed_excess_returns: tuple[float, ...]
-    skill_total_returns: tuple[float, ...]
+    skill_total_returns: tuple[float, ...] | None
     skill_excess_returns: tuple[float, ...]
     skill_stressed_excess_returns: tuple[float, ...]
     turnovers: tuple[float, ...]
@@ -703,6 +769,7 @@ def combine_sleeves(
     # B4: Statistical basis (`skill_*` & `evaluation`) ALWAYS uses the standard portfolio
     # unconstrained by the `< small_capital_threshold_usd` position cap, while account-level
     # `weights_history`, `executions`, and `net_*` preserve the small-capital position cap.
+    skill_total_out: tuple[float, ...] | None
     if cap < config.small_capital_threshold_usd:
         ref = combine_sleeves(
             sleeves,
@@ -713,11 +780,12 @@ def combine_sleeves(
             stressed_cost_multiplier=stressed_cost_multiplier,
             idle_cash_cost_model=costs.EtfCostModel.ibkr_pro_tiered(idle_cash_model="risk_free"),
         )
-        skill_total_list = list(ref.skill_total_returns)
+        skill_total_out = ref.skill_total_returns
         skill_excess_list = list(ref.skill_excess_returns)
         skill_stressed_excess_list = list(ref.skill_stressed_excess_returns)
         ev = ref.evaluation
     else:
+        skill_total_out = None if risk_free_returns is None else tuple(skill_total_list)
         ev = (
             calibration.evaluate_return_series(
                 skill_excess_list,
@@ -740,8 +808,9 @@ def combine_sleeves(
         config=config,
         one_way_cost_rate=cost_rate,
         stressed_cost_multiplier=stress_mult,
-        risk_free_sha256=_hash_risk_free_series(timeline, risk_free_returns),
+        risk_free_sha256=hash_risk_free_series(timeline, risk_free_returns),
         non_long_only_sleeves=tuple(sorted(s.sleeve_id for s in sleeves if not s.is_long_only)),
+        sleeve_fingerprints=tuple(sorted((s.sleeve_id, _hash_sleeve_series(s)) for s in sleeves)),
     )
 
     return UnifiedModelResult(
@@ -750,7 +819,7 @@ def combine_sleeves(
         net_total_returns=tuple(net_total_list),
         net_excess_returns=tuple(net_excess_list),
         stressed_excess_returns=tuple(stressed_excess_list),
-        skill_total_returns=tuple(skill_total_list),
+        skill_total_returns=skill_total_out,
         skill_excess_returns=tuple(skill_excess_list),
         skill_stressed_excess_returns=tuple(skill_stressed_excess_list),
         turnovers=tuple(turnover_list),
@@ -792,6 +861,7 @@ class TsmomSleeveResult:
     gross_returns: tuple[float, ...]
     risky_excess_returns: tuple[float, ...]
     total_returns_idle_at_rf: tuple[float, ...] | None
+    risk_free_sha256: str = "none"
 
     def to_sleeve_series(
         self,
@@ -969,6 +1039,7 @@ def tsmom_sleeve_returns(
         gross_returns=tuple(gross_out),
         risky_excess_returns=tuple(risky_excess_out),
         total_returns_idle_at_rf=(None if risk_free_returns is None else tuple(total_idle_rf_out)),
+        risk_free_sha256=hash_risk_free_series(clean_dates, risk_free_returns),
     )
 
 
@@ -1220,6 +1291,18 @@ def evaluate_signal_admission(
             "baseline_result 与 augmented_result 的模型配置、单边成本率、"
             "压力倍数或无风险利率序列不一致，拒绝跨口径比较（S2）"
         )
+    # R1: every baseline sleeve MUST remain present with an identical content fingerprint.
+    base_fps = dict(baseline_result.run_settings.sleeve_fingerprints)
+    aug_fps = dict(augmented_result.run_settings.sleeve_fingerprints)
+    for sid, fp in base_fps.items():
+        if sid not in aug_fps:
+            raise ValueError(
+                f"增强组合缺少基线原有槽位 {sid!r}，边际贡献对比只允许在原槽位上新增候选（R1）"
+            )
+        if aug_fps[sid] != fp:
+            raise ValueError(
+                f"基线原有槽位 {sid!r} 在增强组合中内容或参数已变更，拒绝跨组合边际贡献比较（R1）"
+            )
     n = len(baseline_result.dates)
     if n < 4:
         raise ValueError("准入对比序列至少需要 4 期")
