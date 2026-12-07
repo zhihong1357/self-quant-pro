@@ -2,6 +2,24 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-07（PR #50，决策 0046 + 决策 0047，G4 验收与进入 G5）· Antigravity · 立 U1 退市风控与 G5 盘口实测决策，按改良版路径 2 验收 G4 并将 `STAGE` 推进至 `G5`
+
+**进展**
+- **PR #49 已合入 `main`（`f4a324d`）并完成真实数据单次实跑**：
+  - `T-0008`（`H-0009`，U1 探索集，Actions run `47926472156`，输入指纹 `2ff9c05b...`）与 `T-0009`（`H-0011`，U2 探索段 `$0` 免费代理，Actions run `47926549425`，输入指纹 `df2f2b69...`，3M CMT 指纹 `c7f27a7b...`）均在云端 `strict` 沙箱一次跑通，全部第三方派生指标严格仅存于私有存储桶（规则 3）。
+  - **模型 B 第 25 轮独立复审（`review_result_b25_real_results_t0008_t0009.md`）**核对全部数字自洽性通过，确认两项真实异常成因（历史退市/停牌合约离场零成交额引发参与率越线；1h Abdi-Ranaldo 半价差失真），补充 Binance 在马来西亚当前无牌照监管状态，并建议 Q1 立规不重跑、Q2 做 `$0` 数据条款预检、Q3 走“改良版路径 2”进入 G5。所有者 2026-12-07 拍板批准改良版路径 2 与 `$0` 优先预检。
+- **PR #50（分支 `antigravity/g4-acceptance-and-u1-delisting-control`，零改动 `config/`、`registry/`、`.github/` 等其他冻结文件）**：
+  1. **[决策 0046](decisions/0046-u1-delisting-risk-control-and-g5-spread-measurement.md)**：`T-0008` 保持原样不重跑且普通成交违规容忍度维持 `0.0`；确立 G5 每日 U1 持仓退市/流动性枯竭（滞后 30 日中位 `< $1M` 或连续 3 日 `< $500k` 或下架/状态离 `TRADING`/距交割 `< 72h`）提前清仓风控；今后回测零成交额下架按“交易所交割结算”单独计数披露；前向裁决仍严格按冻结 `T-0006` 口径，风控版并列列示；G5 盘口价差/深度强制由谷歌云东京区（`asia-northeast1`，决策 0027）公开只读采集 `bookTicker`/`depth` 并辅以 `data.binance.vision` `bookDepth` 归档核验（严禁美区访问或绕过地区限制）；在交易渠道合规解决前暂停一切面向 Binance 实盘的 G6/G7 工程。
+  2. **[决策 0047](decisions/0047-g4-accepted.md) + `STAGE`（`G4` → `G5`）**：按改良版路径 2 正式验收 G4 并推进至 G5，如实写明三项现状（机制全闭；U1 真实曲线冻结零容忍地标为“无”；U2 当前仅免费代理结果），记明 G4 复杂度预算（`src/` 51 文件 / 24,074 行、`tests/` 42 文件 / 17,319 行，运行时依赖仍仅 2 个）与 G5 启动硬前置。
+  3. **完成 `$0` U2 数据源条款预检与 `openmarket.xyz` 核查，同步更新 [合规](compliance.md)**（全部 2026-12-07 一手核实）：确认无任何 `$0` 免费源满足冻结 12 槽位含退市选品规则；Norgate Platinum 与 Tiingo Power 退订后均禁留存（与只增桶冲突）；Sharadar SFP 公开页面未见退订留存条文（按规则从严）；IBKR API 明确无退市证券历史且滤除大宗量；**EODHD 全市场日线（`$19.99/月`，可随时退订）官方 FAQ 明确允许订阅 1 个月下载后永久留存供个人非商业研究**（须按拆股复权价 × 拆股复权量算成交额，并用 SEC EDGAR 补指数全名），备作未来若愿花 `$20` 一次性归档时的唯一首选；OpenMarket（`openmarket.xyz`）免费仅限网页看盘、Data API `$99–$599/月` 且无 30 年退市 ETF 归档，不接入流水线。
+  4. **顺手闭合模型 B 第 24 轮 §3 三项非阻塞清理**：`tests/test_g4_step2_studies.py` 换手常数改为精确值 `0.08653454`（`abs_tol=1e-7`）；`h0009_capacity_admission.py` 局部变量 `execs_clean` 改名 `execs_band`；`simulate_band_executions` 新增 `max_portfolio_gross_exposure_drift` 与 `max_portfolio_net_exposure_drift` 诊断披露并补齐单/多合约回归单测。
+  5. 同步更新 `docs/decisions/README.md`、`docs/roadmap.md` 与 `docs/lineage.md`。
+
+**下一步**
+- 将 **第 26 轮复审包（`review_package_b26_pr50_g4_acceptance.md`）** 交模型 B 独立复核 PR #50（决策 0046/0047、`STAGE -> G5`、合规表核验、零派生数值合规及第 24 轮 §3 清理）；
+- 模型 B 签字放行后，所有者在 GitHub 用 **`Create a merge commit`** 合并 PR #50，正式进入 **G5（前向影子运行）**；
+- 进入 G5 后的第一个工程 PR（G5 Step 1）：在现有东京录制器与新影子模块中落地 **决策 0046 第 2 条（每日 U1 持仓退市/低量提前清仓风控）+ 第 5 条（东京区 Cloud Run 公开只读 `bookTicker`/`depth` 盘口采集 + `data.binance.vision` `bookDepth` 核验）+ 冻结 `T-0006` / 风控可执行版双栏影子预测与只增前向账本**，经 GitHub Actions `production` 环境审批部署上谷歌云东京区并启动 30 天连续无人工干预运行计时；同时在 `$0` 预算下维持 U2 免费基础源每日/每周同步，并按所有者意愿决定是否继续做免费代理深化（如美联储 DDP H.15 长历史利率）或未来择机立项 EODHD `$19.99` 一次性归档。
+
 ## 2026-12-07（PR #49，G4 第 2 步真实研究：`T-0008` + `T-0009` + 模型 B 第 22 轮 §3 脚手架）· Antigravity · 落地 `H-0009` 预承诺准入与真实容量曲线、`$0` 成本 U2 百年代理压测、多源 PIT 与同源无风险利率 IPC
 
 **进展**

@@ -329,6 +329,8 @@ def simulate_band_executions(
     trade_records: list[tuple[datetime, datetime, str, float]] = []
     skipped_within_band = 0
     max_abs_drift = 0.0
+    max_portfolio_gross_drift = 0.0
+    max_portfolio_net_drift = 0.0
 
     for t in active_times:
         before_map = drifted_at.pop(t, {})
@@ -350,6 +352,15 @@ def simulate_band_executions(
             if abs(w_act) > 1e-15:
                 actual_map[sym] = w_act
                 actual_weight_rows.append((sym, t, w_act))
+
+        target_gross_t = sum(abs(w) for w in target_map.values())
+        actual_gross_t = sum(abs(w) for w in actual_map.values())
+        target_net_t = sum(target_map.values())
+        actual_net_t = sum(actual_map.values())
+        max_portfolio_gross_drift = max(
+            max_portfolio_gross_drift, abs(actual_gross_t - target_gross_t)
+        )
+        max_portfolio_net_drift = max(max_portfolio_net_drift, abs(actual_net_t - target_net_t))
 
         gross_t = 0.0
         carry_t = 0.0
@@ -448,6 +459,8 @@ def simulate_band_executions(
         "total_turnover": rounded(total_dw) or 0.0,
         "skipped_within_band_checks": float(skipped_within_band),
         "max_abs_drift_from_target": rounded(max_abs_drift) or 0.0,
+        "max_portfolio_gross_exposure_drift": rounded(max_portfolio_gross_drift) or 0.0,
+        "max_portfolio_net_exposure_drift": rounded(max_portfolio_net_drift) or 0.0,
         "median_leg_adv_usd": rounded(mid_adv) or 0.0,
         "median_leg_daily_vol": rounded(mid_vol) or 0.0,
     }
@@ -490,6 +503,8 @@ def build_executions(
         "band_total_turnover": band_diag["total_turnover"],
         "band_skipped_within_band_checks": band_diag["skipped_within_band_checks"],
         "band_max_abs_drift_from_target": band_diag["max_abs_drift_from_target"],
+        "band_max_portfolio_gross_exposure_drift": band_diag["max_portfolio_gross_exposure_drift"],
+        "band_max_portfolio_net_exposure_drift": band_diag["max_portfolio_net_exposure_drift"],
         "median_leg_adv_usd": raw_diag["median_leg_adv_usd"],
         "median_leg_daily_vol": raw_diag["median_leg_daily_vol"],
     }
@@ -559,7 +574,7 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
     if not math.isfinite(emp_spread_bps) or emp_spread_bps < 0.0:
         emp_spread_bps = float(params["half_spread_bps"])
 
-    execs_raw, execs_clean, leg_diag = build_executions(
+    execs_raw, execs_band, leg_diag = build_executions(
         weights,
         returns,
         carry,
@@ -613,7 +628,7 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
         label="冻结 T-0006 原版规程标准吃单（不交易区间=0%，5 bps + 2 bps 半价差 + 平方根冲击）",
     )
     curve_band = build_capacity_curve(
-        execs_clean,
+        execs_band,
         proto_model,
         periods_per_year=ppy,
         capital_grid_usd=cap_grid,
@@ -626,7 +641,7 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
         ),
     )
     curve_emp = build_capacity_curve(
-        execs_clean,
+        execs_band,
         emp_model,
         periods_per_year=ppy,
         capital_grid_usd=cap_grid,
@@ -639,7 +654,7 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
         ),
     )
     curve_maker = build_capacity_curve(
-        execs_clean,
+        execs_band,
         maker_model,
         periods_per_year=ppy,
         capital_grid_usd=cap_grid,
@@ -782,7 +797,9 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
             f"（总换手 {leg_diag['raw_total_turnover']:.2f}），"
             f"预登记 {band_pct:.0f}% 不交易区间变体实成交 {int(leg_diag['band_total_legs'])} 条腿"
             f"（总换手 {leg_diag['band_total_turnover']:.2f}，"
-            f"最大单合约偏离 {leg_diag['band_max_abs_drift_from_target']:.4f}），"
+            f"最大单合约偏离 {leg_diag['band_max_abs_drift_from_target']:.4f}，"
+            f"组合总敞口最大偏离 {leg_diag['band_max_portfolio_gross_exposure_drift']:.4f}，"
+            f"净敞口最大偏离 {leg_diag['band_max_portfolio_net_exposure_drift']:.4f}），"
             f"中位单合约 30 日成交额 ${leg_diag['median_leg_adv_usd']:,.0f}，"
             f"探索集全样本实测持仓 Abdi-Ranaldo 半价差中位数估计为 {emp_spread_bps:.1f} bps"
             "（仅作压力测试参数）。"

@@ -49,3 +49,5 @@
 | [0043](0043-gate-e-runner-binding-and-replay.md) | 门禁 E：运行器边界输入绑定（E1 冻结交易日历、E2 存储账本序列哈希核对、E3 实算超额收益与 ≤1% 净敞口、E4 `run.py` 唯一裁决入口与 `sqp check` 指纹、E5 父进程独立验真 + `origin/main` 祖先核验 + `trial.yml` 自动进程外重放替代 E6，明示完整信任边界） |
 | [0044](0044-g4-unified-model-costs-capacity-and-admission.md) | G4 统一模型、双端成本/税与容量曲线、信号准入规则及运行器侧 CSCV PBO 下限（更新 `config/protocol.toml`，前向裁决仍暂闭待另立校准决策） |
 | [0045](0045-g4-mandatory-rf-for-admission-and-gate-e.md) | 信号准入与门禁 E 超额收益口径强制绑定冻结无风险利率（闭合 R4 缺 rf 准入/自评失败即停与 R5 门禁 E 必填 `risk_free_sha256`，零改冻结文件） |
+| [0046](0046-u1-delisting-risk-control-and-g5-spread-measurement.md) | U1 退市与低流动性提前清仓风控、零成交额交易所交割单独口径、前向裁决保冻结 `T-0006`、G5 东京区合规盘口价差实测，以及渠道合规前暂停 Binance 实盘 G6/G7 工程 |
+| [0047](0047-g4-accepted.md) | G4 验收，STAGE 进入 G5（改良版路径 2：如实记明机制全闭、U1 冻结零容忍地标为“无”及 U2 当前仅免费代理三项现状，附 G5 硬前置） |

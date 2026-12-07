@@ -603,9 +603,19 @@ def test_b1_stateful_no_trade_band_execution_exact_accounting() -> None:
     total_turnover = sum(leg.weight_delta for leg in all_legs)
     total_gross = sum(ex.gross_return for ex in execs_band)
     assert len(all_legs) == 4  # 1 entry + 3 rebalances back to 5%
-    assert math.isclose(total_turnover, 0.08653466, abs_tol=1e-5)
-    assert math.isclose(total_gross, 0.0517196, abs_tol=1e-5)
+    assert math.isclose(total_turnover, 0.08653454, abs_tol=1e-7)
+    assert math.isclose(total_gross, 0.05171957, abs_tol=1e-7)
     assert diag_band["total_legs"] == 4.0
+    assert math.isclose(
+        diag_band["max_portfolio_gross_exposure_drift"],
+        diag_band["max_abs_drift_from_target"],
+        abs_tol=1e-6,
+    )
+    assert math.isclose(
+        diag_band["max_portfolio_net_exposure_drift"],
+        diag_band["max_abs_drift_from_target"],
+        abs_tol=1e-6,
+    )
 
     # Check (3): realized-weight engine.portfolio_returns matches stateful variant to 1e-12.
     eng_actual = engine.portfolio_returns(actual_wts, returns, carry=carry, cost_rate=0.0)
@@ -618,9 +628,11 @@ def test_b1_stateful_no_trade_band_execution_exact_accounting() -> None:
         )
 
     # Check (2): band=0.0 matches frozen T-0006 (`execs_raw` & engine) period-by-period to 1e-12.
-    execs_zero, zero_wts, _ = h0009_capacity_admission.simulate_band_executions(
+    execs_zero, zero_wts, diag_zero = h0009_capacity_admission.simulate_band_executions(
         weights, returns, carry, liq, vol_tbl, min_volume=10_000_000.0, micro_drift_band=0.0
     )
+    assert diag_zero["max_portfolio_gross_exposure_drift"] == 0.0
+    assert diag_zero["max_portfolio_net_exposure_drift"] == 0.0
     execs_raw, _, _ = h0009_capacity_admission.build_executions(
         weights, returns, carry, liq, vol_tbl, min_volume=10_000_000.0, micro_drift_band=0.01
     )
@@ -664,9 +676,12 @@ def test_b1_stateful_no_trade_band_execution_exact_accounting() -> None:
             "carry": [0.002, -0.003, 0.002, -0.003, -0.004, 0.001, -0.004, 0.001],
         }
     )
-    ex_m, w_m, _ = h0009_capacity_admission.simulate_band_executions(
+    ex_m, w_m, diag_m = h0009_capacity_admission.simulate_band_executions(
         multi_w, multi_r, multi_c, liq, vol_tbl, min_volume=10_000_000.0, micro_drift_band=0.01
     )
+    assert diag_m["max_portfolio_gross_exposure_drift"] >= 0.0
+    assert diag_m["max_portfolio_net_exposure_drift"] > 0.0
+    assert diag_m["max_portfolio_net_exposure_drift"] <= 2 * 0.01 + 1e-9
     eng_m = engine.portfolio_returns(w_m, multi_r, carry=multi_c, cost_rate=0.0)
     # Period 2 flips A (+ -> -) and exits B -> enters C, so period 2 MUST execute all 3 legs!
     assert len(ex_m[2].legs) == 3
