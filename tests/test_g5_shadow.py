@@ -612,8 +612,17 @@ def test_run_daily_shadow_end_to_end_and_vision_depth_cross_check(tmp_path: Path
     assert held_syms
 
     def fake_vision_fetch(url: str) -> bytes:
-        # Make first symbol ok (2 min gap + ±1% depth ratio ~1.0),
+        # Make first symbol ok (bookDepth 2 min gap + ±1% depth ratio ~1.0, aggTrades BBO exact),
         # second symbol stale (45 min gap), rest missing.
+        if "/aggTrades/" in url:
+            if f"/{held_syms[0]}/" in url:
+                agg_csv = (
+                    f"agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+                    f"1,100.02,1.0,1,1,{now_ms + 100},false\n"
+                    f"2,99.98,1.0,2,2,{now_ms + 200},true\n"
+                ).encode()
+                return _make_zip_with_comment("agg.csv", agg_csv, b"")
+            raise OSError("404 not found")
         if f"/{held_syms[0]}/" in url:
             csv_txt = (
                 b"timestamp,percentage,depth,notional\n"
@@ -630,10 +639,16 @@ def test_run_daily_shadow_end_to_end_and_vision_depth_cross_check(tmp_path: Path
             return _make_zip_with_comment("depth.csv", csv_txt, b"")
         raise OSError("404 not found")
 
-    checks, out_key = sh.verify_shadow_day_against_vision(
-        store, "2026-12-09", fetch=fake_vision_fetch, max_time_gap_minutes=15.0
+    outcome = sh.verify_shadow_day_against_vision(
+        store,
+        "2026-12-09",
+        fetch=fake_vision_fetch,
+        max_time_gap_minutes=15.0,
+        code_commit=SHA40,
     )
-    by_sym = {c.symbol: c for c in checks}
+    assert outcome.code_commit == SHA40
+    assert outcome.written is True
+    by_sym = {c.symbol: c for c in outcome.depth_checks}
     assert by_sym[held_syms[0]].status == "ok"
     assert by_sym[held_syms[0]].vision_bid_1pct_notional_usd == 50000.0
     assert by_sym[held_syms[0]].tokyo_bid_1pct_depth_usd == 49846.0
@@ -645,7 +660,9 @@ def test_run_daily_shadow_end_to_end_and_vision_depth_cross_check(tmp_path: Path
         assert by_sym[held_syms[1]].status == "stale_timestamp"
     if len(held_syms) > 2:
         assert by_sym[held_syms[2]].status == "missing_vision_archive"
-    assert store.exists(out_key)
+    bbo_by_sym = {c.symbol: c for c in outcome.bbo_checks}
+    assert bbo_by_sym[held_syms[0]].status == "ok"
+    assert store.exists(outcome.out_key)
 
 
 def test_shadow_bootstrap_fails_closed_without_pinned_commit():
@@ -897,7 +914,20 @@ def test_verify_depth_against_vision_numeric_1pct_consistency(tmp_path: Path, mo
     # CLI exit codes: ok + bound_ok passes (0); depth_mismatch fails (1).
     store = LocalStore(tmp_path)
     zip_ok = _make_zip_with_comment("bookDepth.csv", good_csv, b"")
-    monkeypatch.setattr(sh.vision, "http_get", lambda url, **kw: zip_ok)
+    agg_100_zip = _make_zip_with_comment(
+        "aggTrades.csv",
+        (
+            b"agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+            b"1,100.01,1.0,1,1,1700000000100,false\n"
+            b"2,99.99,1.0,2,2,1700000000200,true\n"
+        ),
+        b"",
+    )
+    monkeypatch.setattr(
+        sh.vision,
+        "http_get",
+        lambda url, **kw: agg_100_zip if "/aggTrades/" in url else zip_ok,
+    )
 
     rec_info = {
         "day": "2026-12-09",
@@ -912,6 +942,7 @@ def test_verify_depth_against_vision_numeric_1pct_consistency(tmp_path: Path, mo
     assert (
         "双边通过 1" in out_info and "单侧上界通过 1" in out_info and "深度偏差超限 0" in out_info
     )
+    assert "双向通过 2" in out_info
 
     rec_bad = {
         "day": "2026-12-10",
@@ -931,9 +962,9 @@ def test_verify_depth_against_vision_numeric_1pct_consistency(tmp_path: Path, mo
 def test_n6_btc_20level_adversarial_probe_and_empty_pass_exit_code_2(
     tmp_path: Path, monkeypatch, capsys
 ):
-    """Round-28 N6 regression: BTC 20-level tight book -> bound_ok (0); 1000x inflated ->
-    depth_mismatch (1); empty pass (all missing or levels_insufficient) -> exit 2;
-    0-symbol non-rebalance day -> exit 0; re-run appends .r01.json; unsorted levels sorted."""
+    """Round-28 N6 & Round-29 N7 regression: BTC 20-level tight book -> bound_ok (0);
+    1000x inflated -> depth_mismatch (1); missing archives -> exit 2; legacy/broken
+    levels_insufficient -> exit 1 (N7); 0-symbol day -> exit 0; re-run appends .r01.json."""
     from dataclasses import asdict
 
     from sqp import cli
@@ -973,6 +1004,15 @@ def test_n6_btc_20level_adversarial_probe_and_empty_pass_exit_code_2(
         b"2026-12-09 00:06:00,1,1666.7,150000000\n"
     )
     vision_btc_zip = _make_zip_with_comment("BTCUSDT-bookDepth.csv", vision_btc_csv, b"")
+    vision_btc_agg_zip = _make_zip_with_comment(
+        "BTCUSDT-aggTrades.csv",
+        (
+            b"agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+            b"10,90000.1,0.5,10,10,1700000000100,false\n"
+            b"11,89999.9,0.5,11,11,1700000000200,true\n"
+        ),
+        b"",
+    )
 
     store = LocalStore(tmp_path)
 
@@ -988,27 +1028,34 @@ def test_n6_btc_20level_adversarial_probe_and_empty_pass_exit_code_2(
             }
         ).encode(),
     )
-    # First run BEFORE Vision archive is published -> all missing -> CLI exit 2!
+    # First run BEFORE Vision archives are published -> all missing -> CLI exit 2!
     monkeypatch.setattr(
         sh.vision, "http_get", lambda url, **kw: (_ for _ in ()).throw(OSError("404"))
     )
     rc_miss = cli.main(["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-09"])
     out_miss = capsys.readouterr().out
     assert rc_miss == 2
-    assert "今天没有做任何数值比对，不算通过" in out_miss
+    assert "不算通过" in out_miss
     assert store.exists(f"{sh.SHADOW_DEPTH_CHECKS_PREFIX}2026-12-09.json")
 
-    # Re-run AFTER Vision archive is published -> bound_ok, exit 0, appended as .r01.json!
-    monkeypatch.setattr(sh.vision, "http_get", lambda url, **kw: vision_btc_zip)
+    # Re-run AFTER Vision archives are published -> bound_ok + BBO ok, exit 0, appended .r01.json!
+    monkeypatch.setattr(
+        sh.vision,
+        "http_get",
+        lambda url, **kw: vision_btc_agg_zip if "/aggTrades/" in url else vision_btc_zip,
+    )
     rc_ok = cli.main(["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-09"])
     out_ok = capsys.readouterr().out
     assert rc_ok == 0
     assert "单侧上界通过 1" in out_ok
+    assert "双向通过 1" in out_ok
     r01_key = f"{sh.SHADOW_DEPTH_CHECKS_PREFIX}2026-12-09.r01.json"
     assert store.exists(r01_key)
     r01 = json.loads(store.get(r01_key))
     assert r01["bound_ok_count"] == 1
+    assert r01["bbo_ok_count"] == 1
     assert r01["checks"][0]["status"] == "bound_ok"
+    assert r01["bbo_checks"][0]["status"] == "ok"
 
     # Case 2: 1000x inflated BTC 20-level book (3.6B vs 150M = 24x) -> depth_mismatch, CLI exit 1!
     store.put(
@@ -1031,7 +1078,7 @@ def test_n6_btc_20level_adversarial_probe_and_empty_pass_exit_code_2(
     for canary in ("90000", "150000000", "3599"):
         assert canary not in out_inflated and canary not in out_ok
 
-    # Case 3: All legacy levels_insufficient -> CLI exit 2!
+    # Case 3 (N7): levels_insufficient (missing ±1% fields / broken book) -> hard failure exit 1!
     legacy_rec = {
         "day": "2026-12-11",
         "hash": "c" * 64,
@@ -1049,6 +1096,7 @@ def test_n6_btc_20level_adversarial_probe_and_empty_pass_exit_code_2(
                 "levels_bid": 20,
                 "levels_ask": 20,
                 "sweep_half_spread_bps": {"1000": 0.01},
+                "event_time_ms": 1700000000000,
             }
         },
     }
@@ -1057,8 +1105,8 @@ def test_n6_btc_20level_adversarial_probe_and_empty_pass_exit_code_2(
         ["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-11"]
     )
     out_legacy = capsys.readouterr().out
-    assert rc_legacy == 2
-    assert "今天没有做任何数值比对，不算通过" in out_legacy
+    assert rc_legacy == 1
+    assert "档位缺失 1" in out_legacy
 
     # Case 4: Non-rebalance day (0 symbols) still exits 0!
     empty_rec = {
@@ -1070,6 +1118,280 @@ def test_n6_btc_20level_adversarial_probe_and_empty_pass_exit_code_2(
     store.put("derived/shadow/u1-h0009/days/2026-12-12.json", json.dumps(empty_rec).encode())
     rc_zero = cli.main(["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-12"])
     assert rc_zero == 0
+
+
+def test_r29_aggtrades_bbo_n7_partial_empty_and_n8_code_commit(tmp_path: Path, monkeypatch, capsys):
+    """Round-29 N6(c) + N7 + N8 comprehensive adversarial regression test."""
+    from dataclasses import asdict
+
+    from sqp import cli
+
+    fetched_at = "2026-12-09T00:05:00Z"
+    e_ms = 1_765_238_700_000
+
+    # 1. N6(c) streaming parser: early-stop past E+window+60s + microsecond normalization.
+    agg_stream_csv = (
+        f"agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+        f"1,89990.0,1.0,1,1,{e_ms - 5000},true\n"  # outside window
+        # Same-ms sweep: id=2 hits best_ask 90000.1, id=3 walks to 90050.0 -> id=2 wins tie!
+        f"2,90000.1,1.0,2,2,{e_ms},false\n"
+        f"3,90050.0,5.0,3,3,{e_ms},false\n"
+        # Microsecond timestamp inside window (best_bid 89999.9)
+        f"4,89999.9,2.0,4,4,{(e_ms + 300) * 1000},true\n"
+        f"5,91000.0,1.0,5,5,{e_ms + 70_000},false\n"  # triggers early stop (> E+window+60s)
+        f"6,99999.0,1.0,6,6,{e_ms},false\n"  # trailing row after early-stop is never read
+    ).encode()
+    valid_n, win_rows = sh.extract_agg_trades_in_window(
+        _make_zip_with_comment("agg.csv", agg_stream_csv, b""),
+        center_ms=e_ms,
+        window_ms=2_000,
+    )
+    assert valid_n == 5  # stopped on row 5, never read row 6
+    assert [r.agg_trade_id for r in win_rows] == [2, 3, 4]
+
+    # 2. N6(c) BBO checks: ok, collapsed spread, inflated spread, crossed/invalid BBO, one-sided,
+    #    no_trades_in_window, missing_agg_archive, and parse_error.
+    def _mk_snap(sym: str, bid: float | None, ask: float | None) -> sh.DepthSnapshot:
+        mid = None if (bid is None or ask is None or bid > ask) else 0.5 * (bid + ask)
+        half = (
+            None
+            if (bid is None or ask is None or bid > ask)
+            else 10_000.0 * (ask - bid) / (ask + bid)
+        )
+        return sh.DepthSnapshot(
+            symbol=sym,
+            fetched_at=fetched_at,
+            best_bid=bid,
+            best_ask=ask,
+            mid_price=mid,
+            top_half_spread_bps=half,
+            bid_depth_usd=100_000.0,
+            ask_depth_usd=100_000.0,
+            levels_bid=20,
+            levels_ask=20,
+            sweep_half_spread_bps={"1000": half},
+            event_time_ms=e_ms,
+            bid_depth_1pct_usd=100_000.0 if mid is not None else None,
+            ask_depth_1pct_usd=100_000.0 if mid is not None else None,
+            covers_bid_1pct=False,
+            covers_ask_1pct=False,
+        )
+
+    wide_real_agg = (
+        f"10,100.40,1.0,10,10,{e_ms + 100},false\n11,99.60,1.0,11,11,{e_ms + 200},true\n"
+    ).encode()
+    onesided_agg = f"12,90000.1,1.0,12,12,{e_ms + 50},false\n".encode()
+    quiet_agg = f"13,90000.1,1.0,13,13,{e_ms - 10_000},false\n".encode()
+
+    bbo_checks = sh.verify_bbo_against_agg_trades(
+        {
+            "OKBTC": _mk_snap("OKBTC", 89999.9, 90000.1),
+            # Collapsed spread: real trades 99.60/100.40 (40 bps), Tokyo fakes 99.99/100.01
+            "COLLAPSED": _mk_snap("COLLAPSED", 99.99, 100.01),
+            # Inflated spread attack: real trades at 90000, Tokyo fakes 89640/90360 (±40 bps)
+            "INFLATED": _mk_snap("INFLATED", 89640.0, 90360.0),
+            # Crossed book with missing archive -> invalid_bbo FIRST (never hides behind missing!)
+            "CROSSED": _mk_snap("CROSSED", 101.0, 99.0),
+            "ONESIDED": _mk_snap("ONESIDED", 89999.9, 90000.1),
+            "QUIET": _mk_snap("QUIET", 89999.9, 90000.1),
+            "MISSING": _mk_snap("MISSING", 89999.9, 90000.1),
+            "CORRUPT": _mk_snap("CORRUPT", 89999.9, 90000.1),
+        },
+        {
+            "OKBTC": agg_stream_csv,
+            "COLLAPSED": wide_real_agg,
+            "INFLATED": agg_stream_csv,
+            "CROSSED": None,
+            "ONESIDED": onesided_agg,
+            "QUIET": quiet_agg,
+            "MISSING": None,
+            "CORRUPT": b"PK\x03\x04not-a-valid-zip",
+        },
+        day_str="2026-12-09",
+        window_ms=2_000,
+        tolerance_bps=20.0,
+    )
+    bbo_by_sym = {c.symbol: c for c in bbo_checks}
+    assert bbo_by_sym["OKBTC"].status == "ok"
+    assert bbo_by_sym["OKBTC"].nearest_buy_price == 90000.1  # id=2 beat swept id=3
+    assert bbo_by_sym["OKBTC"].nearest_sell_price == 89999.9
+    assert bbo_by_sym["COLLAPSED"].status == "bbo_mismatch"
+    assert bbo_by_sym["INFLATED"].status == "bbo_mismatch"
+    assert bbo_by_sym["CROSSED"].status == "invalid_bbo"
+    assert bbo_by_sym["ONESIDED"].status == "one_sided_ok"
+    assert bbo_by_sym["QUIET"].status == "no_trades_in_window"
+    assert bbo_by_sym["MISSING"].status == "missing_agg_archive"
+    assert bbo_by_sym["CORRUPT"].status == "parse_error"
+
+    # 3. N7 partial empty pass & crossed book CLI probe (exact Model B Round-29 §4.2 scenario).
+    store = LocalStore(tmp_path)
+    btc_snap = _mk_snap("BTCUSDT", 89999.9, 90000.1)
+    eth_snap = _mk_snap("ETHUSDT", 3000.0, 3000.2)
+    sol_crossed = sh.parse_orderbook_depth(
+        "SOLUSDT",
+        json.dumps({"E": e_ms, "bids": [["151.0", "10"]], "asks": [["150.0", "10"]]}).encode(),
+        fetched_at=fetched_at,
+    )
+    assert sol_crossed.bid_depth_1pct_usd is None
+
+    depth_zip = _make_zip_with_comment(
+        "depth.csv",
+        (
+            b"timestamp,percentage,depth,notional\n"
+            b"2026-12-09 00:06:00,-1,1666.7,150000000\n"
+            b"2026-12-09 00:06:00,1,1666.7,150000000\n"
+        ),
+        b"",
+    )
+    btc_agg_zip = _make_zip_with_comment("agg.csv", agg_stream_csv, b"")
+
+    def _fetch_btc_only(url: str, **kw) -> bytes:
+        if "/BTCUSDT/" in url:
+            return btc_agg_zip if "/aggTrades/" in url else depth_zip
+        raise OSError("404 not found")
+
+    monkeypatch.setattr(sh.vision, "http_get", _fetch_btc_only)
+
+    # Day A: BTC ok, ETH missing, SOL crossed -> hard failure exit 1!
+    store.put(
+        "derived/shadow/u1-h0009/days/2026-12-09.json",
+        json.dumps(
+            {
+                "day": "2026-12-09",
+                "hash": "1" * 64,
+                "prev_hash": sh.GENESIS_HASH,
+                "orderbook_depths": {
+                    "BTCUSDT": asdict(btc_snap),
+                    "ETHUSDT": asdict(eth_snap),
+                    "SOLUSDT": asdict(sol_crossed),
+                },
+            }
+        ).encode(),
+    )
+    rc_a = cli.main(
+        [
+            "shadow",
+            "verify-depth",
+            "--local",
+            str(tmp_path),
+            "--date",
+            "2026-12-09",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    out_a = capsys.readouterr().out
+    assert rc_a == 1
+    assert "BBO无效 1" in out_a
+
+    # Day B: BTC ok, ETH missing (NO crossed book) -> partial empty pass -> exit 2 (never 0!).
+    store.put(
+        "derived/shadow/u1-h0009/days/2026-12-10.json",
+        json.dumps(
+            {
+                "day": "2026-12-10",
+                "hash": "2" * 64,
+                "prev_hash": "1" * 64,
+                "orderbook_depths": {
+                    "BTCUSDT": asdict(btc_snap),
+                    "ETHUSDT": asdict(eth_snap),
+                },
+            }
+        ).encode(),
+    )
+    rc_b = cli.main(
+        [
+            "shadow",
+            "verify-depth",
+            "--local",
+            str(tmp_path),
+            "--date",
+            "2026-12-10",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    out_b = capsys.readouterr().out
+    assert rc_b == 2
+    assert "缺公开归档 1" in out_b
+
+    # 4. N8 code_commit + idempotent message + new commit writes .r01.json.
+    store.put(
+        "derived/shadow/u1-h0009/days/2026-12-11.json",
+        json.dumps(
+            {
+                "day": "2026-12-11",
+                "hash": "3" * 64,
+                "prev_hash": "2" * 64,
+                "orderbook_depths": {"BTCUSDT": asdict(btc_snap)},
+            }
+        ).encode(),
+    )
+    sha_v1 = "1" * 40
+    sha_v2 = "2" * 40
+    rc_v1 = cli.main(
+        [
+            "shadow",
+            "verify-depth",
+            "--local",
+            str(tmp_path),
+            "--date",
+            "2026-12-11",
+            "--code-commit",
+            sha_v1,
+        ]
+    )
+    out_v1 = capsys.readouterr().out
+    assert rc_v1 == 0
+    assert "详细核验结果已写入私有存储" in out_v1
+    rep_v1 = json.loads(store.get(f"{sh.SHADOW_DEPTH_CHECKS_PREFIX}2026-12-11.json"))
+    assert rep_v1["code_commit"] == sha_v1
+
+    # Same commit & same data -> idempotent, prints "与已有报告相同，未新写", no .r01.json.
+    rc_v1_again = cli.main(
+        [
+            "shadow",
+            "verify-depth",
+            "--local",
+            str(tmp_path),
+            "--date",
+            "2026-12-11",
+            "--code-commit",
+            sha_v1,
+        ]
+    )
+    out_v1_again = capsys.readouterr().out
+    assert rc_v1_again == 0
+    assert "与已有报告相同，未新写" in out_v1_again
+    assert not store.exists(f"{sh.SHADOW_DEPTH_CHECKS_PREFIX}2026-12-11.r01.json")
+
+    # Different code_commit -> creates new revision .r01.json carrying sha_v2!
+    rc_v2 = cli.main(
+        [
+            "shadow",
+            "verify-depth",
+            "--local",
+            str(tmp_path),
+            "--date",
+            "2026-12-11",
+            "--code-commit",
+            sha_v2,
+        ]
+    )
+    out_v2 = capsys.readouterr().out
+    assert rc_v2 == 0
+    assert "详细核验结果已写入私有存储" in out_v2
+    rep_v2 = json.loads(store.get(f"{sh.SHADOW_DEPTH_CHECKS_PREFIX}2026-12-11.r01.json"))
+    assert rep_v2["code_commit"] == sha_v2
+
+    # Without --code-commit, GITHUB_SHA env (as in GitHub Actions) is picked up automatically!
+    sha_v3 = "3" * 40
+    monkeypatch.delenv("SQP_CODE_COMMIT", raising=False)
+    monkeypatch.setenv("GITHUB_SHA", sha_v3)
+    rc_v3 = cli.main(["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-11"])
+    assert rc_v3 == 0
+    rep_v3 = json.loads(store.get(f"{sh.SHADOW_DEPTH_CHECKS_PREFIX}2026-12-11.r02.json"))
+    assert rep_v3["code_commit"] == sha_v3
 
 
 def test_shadow_cli_prints_zero_market_values(tmp_path: Path, monkeypatch, capsys):
@@ -1127,10 +1449,21 @@ def test_shadow_cli_prints_zero_market_values(tmp_path: Path, monkeypatch, capsy
         ),
         b"",
     )
-    monkeypatch.setattr(sh.vision, "http_get", lambda url, **kw: csv_zip)
+    agg_zip = _make_zip_with_comment(
+        "AAAUSDT-aggTrades-2026-12-09.csv",
+        (
+            b"agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+            b"1,12346.0,1.0,1,1,1700000000100,false\n"
+            b"2,12345.0,1.0,2,2,1700000000200,true\n"
+        ),
+        b"",
+    )
+    monkeypatch.setattr(
+        sh.vision, "http_get", lambda url, **kw: agg_zip if "/aggTrades/" in url else csv_zip
+    )
     rc = cli.main(["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-09"])
     assert rc == 0
     verify_out = capsys.readouterr().out
-    assert "双边通过 1" in verify_out
-    for canary in ("12345", "987654", "876543", "0.405"):
+    assert "双边通过 1" in verify_out and "双向通过 1" in verify_out
+    for canary in ("12345", "12346", "987654", "876543", "0.405"):
         assert canary not in verify_out
