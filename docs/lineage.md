@@ -12,7 +12,7 @@
 | 1 | VCP 扫描机器人 | 扫描 Binance、Bybit、OKX、Gate 永续合约，推 Telegram，跑在 GitHub Actions | 参考 |
 | 2 | myquant | TypeScript，只做模拟；13 项研究、20 条试验记录、27 份假说登记、21 份决策 | 参考（固定在提交 `feb6a07`） |
 | 2 | finance-research | Python，严格的科研规程、时点数据、金库、27 份决策；停在 Phase 2 | 参考（固定在提交 `a768391`）；它自己继续还是停掉由所有者决定，和第三代脱钩（决策 0015） |
-| 3 | self-quant-pro | 本仓库 | G4（G0–G3 已验收，迁移验收 A 与 G3 纯噪声校准完成） |
+| 3 | self-quant-pro | 本仓库 | G5（G0–G4 已验收，迁移验收 A、G3 纯噪声校准与 G4 统一模型/成本/容量机制完成，进入前向影子运行） |
 
 ## 2. 继承什么：三样不可再生的东西
 
