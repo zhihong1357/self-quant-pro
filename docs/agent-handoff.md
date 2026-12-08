@@ -2,6 +2,22 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-08（PR #52，决策 0049，闭合模型 B 第 28 轮 N6）· Antigravity · G5 东京区已正式开机启动 30 天计时，补齐盘口深度单侧上界核验与空转退出码 2
+
+**进展**
+- **PR #51 已获模型 B 第 28 轮签字并由所有者合并进 `main`（`815d69d`）**；所有者已在 Cloud Shell 建好东京区 `sqp-shadow-u1` 与 GitHub `production` 人工审批环境，并批准跑通首次 **`deploy-g5-shadow`（Actions run `48093311599`，Cloud Run 执行 `sqp-shadow-u1-x7xlm`，钉死提交 `815d69d`）**——**G5 连续 30 天自动影子运行计时已于 2026-12-08 正式开始**（明天周三 UTC `00:05` 将自动触发首个真实周度调仓日与首批前 20 档盘口深度实测）。
+- **本 PR #52（分支 `antigravity/g5-n6-depth-upper-bound`，零改动冻结文件，新增 [决策 0049](decisions/0049-g5-depth-verify-upper-bound-and-no-empty-pass.md)）一次性闭合模型 B 第 28 轮 N6**：
+  1. **单侧上界核验（`bound_ok` / `depth_mismatch`）**：在 `src/sqp/shadow/u1_h0009.py` 的 `verify_depth_against_vision` 中，任一侧前 20 档未覆盖 `±1%` 时，按物理上界强制检验 `东京前 20 档总额 ≤ 公开归档 ±1% 总额 × 2.0`（覆盖侧仍保持 `[0.5, 2.0]` 双边检查），越界判 `depth_mismatch`（退出码 `1`），满足判 `bound_ok`；在 docstring 与决策 0049 明确记载其单侧局限（仅防偏大，不防偏小，偏小缺口由 G5 第 2 步 `aggTrades` 买一/卖一核验补齐）。
+  2. **空转禁绿灯（退出码 `2`）**：`src/sqp/cli.py` 在 `len(checks) > 0` 且 `ok + bound_ok == 0`（无报错前提下）返回退出码 `2` 并打印提示“今天没有做任何数值比对，不算通过（公开归档通常次日发布，可稍后重跑）”；0 合约日仍返回 `0`。
+  3. **只增修订版重跑落盘**：`verify_shadow_day_against_vision` 在已有 `YYYY-MM-DD.json` 且重跑结果不同时自动追加 `YYYY-MM-DD.r01.json`（内容一致则幂等跳过），确保公开归档次日发布后重跑的新核验结果不丢失。
+  4. **回归单测（`tests/test_g5_shadow.py`）**：将模型 B 第 28 轮 BTC 20 档连续盘口对抗探针（正常 → `bound_ok` 退出 `0`；数量放大 1000 倍 → `depth_mismatch` 退出 `1`）、全员 `missing_vision_archive` / `levels_insufficient` 退出 `2`、0 合约日退出 `0`、重跑 `.r01.json` 落盘及乱序档位自动排序全部写为回归测试。
+  5. **核对第 28 轮 §6 nit**：`parse_orderbook_depth` 第 415–416 行原本已显式 `bids.sort(reverse=True)`、`asks.sort()`，并已补乱序输入单测锁定。
+
+**下一步**
+- 将 **第 29 轮极小复审包（`review_package_b29_pr52_n6.md`）** 交模型 B 快速复核签字；
+- 签字后所有者用 **`Create a merge commit`** 合并 PR #52（不需重新部署东京作业，因为 `shadow-depth-verify.yml` 直接跑 `main` 分支代码）；周四（2026-12-10）手动跑一次 `shadow-depth-verify`（日期填 `2026-12-09`）即可用加固后的 N6 规则核验首个周度调仓日盘口；
+- 30 天静默运行期间平滑推进：① G5 第 2 步加固（N2–N5 + N6(c) `aggTrades` 买一/卖一核验）；② 0 美元 U2 美联储 DDP H.15（1962 年高通胀股债双杀）免费压测。
+
 ## 2026-12-08（PR #51，决策 0048，G5 第 1 步，已闭合第 27 轮 B1/B2/N1）· Antigravity · 落地 G5 东京区每日影子作业、退市与低量提前清仓风控、盘口实测与公开归档数值核验
 
 **进展**

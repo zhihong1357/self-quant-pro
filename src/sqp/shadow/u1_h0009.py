@@ -39,7 +39,6 @@ Round-26 §2 #2:
 
 from __future__ import annotations
 
-import contextlib
 import csv
 import gzip
 import hashlib
@@ -198,6 +197,7 @@ class TrackSnapshot:
 
 DepthCheckStatus = Literal[
     "ok",
+    "bound_ok",
     "levels_insufficient",
     "depth_mismatch",
     "stale_timestamp",
@@ -1722,6 +1722,20 @@ def _depth_ratio(tokyo_val: float, vision_val: float) -> float | None:
     return tokyo_val / vision_val
 
 
+def _side_depth_ok(
+    ratio: float | None,
+    *,
+    covered: bool,
+    min_ratio: float,
+    max_ratio: float,
+) -> bool:
+    if ratio is None:
+        return False
+    if covered:
+        return min_ratio <= ratio <= max_ratio
+    return ratio <= max_ratio
+
+
 def verify_depth_against_vision(
     tokyo_depths: dict[str, DepthSnapshot],
     vision_csv_by_symbol: dict[str, bytes | None],
@@ -1734,11 +1748,20 @@ def verify_depth_against_vision(
     """Cross-verify Tokyo live top-20 depth against Binance Vision daily `bookDepth` CSVs.
 
     Checks both timestamp alignment (`<= max_time_gap_minutes`) and cumulative `±1%`
-    orderbook depth consistency:
-    - If top-20 levels do not cover `±1%` on both sides, status is `levels_insufficient`.
-    - If both sides cover `±1%`, both `tokyo / vision` ratios must lie in
-      `[min_depth_ratio, max_depth_ratio]` (default `[0.5, 2.0]`) to be `ok`; otherwise
-      status is `depth_mismatch`.
+    orderbook depth consistency (Decision 0048 & Decision 0049 / N6):
+    - When both sides cover `±1%` (`covers_bid_1pct` and `covers_ask_1pct`), both
+      `tokyo / vision` ratios must lie in `[min_depth_ratio, max_depth_ratio]` (default
+      `[0.5, 2.0]`) to be `ok`; otherwise status is `depth_mismatch`.
+    - When either side does not cover `±1%` (the norm on liquid tight-tick contracts where
+      top-20 spans `< 0.2%`), all 20 levels on that uncovered side lie strictly inside
+      `±1%`, so `tokyo_1pct_depth <= vision_1pct_notional * max_depth_ratio` must still hold
+      (while any covered side still enforces `[min_depth_ratio, max_depth_ratio]`). Violating
+      the bound yields `depth_mismatch`; satisfying it yields `bound_ok`.
+    - Limitation: `bound_ok` is a one-sided upper bound. It catches over-reporting bugs
+      (unit/multiplier mistakes, symbol swaps, inflated quantities), NOT under-reporting
+      bugs; catching under-reporting is deferred to G5 Step 2 (`aggTrades` BBO cross-check).
+    - Snapshots missing `bid_depth_1pct_usd` / `ask_depth_1pct_usd` (legacy or invalid
+      books) yield `levels_insufficient`.
     """
     results: list[DepthCrossCheck] = []
     for sym in sorted(tokyo_depths):
@@ -1804,30 +1827,48 @@ def verify_depth_against_vision(
         elif v_bid_1 is None or v_ask_1 is None:
             status = "parse_error"
             detail = "bookDepth CSV 最近快照缺少 -1% 或 +1% 深度档位"
-        elif (
-            not (snap.covers_bid_1pct and snap.covers_ask_1pct)
-            or snap.bid_depth_1pct_usd is None
-            or snap.ask_depth_1pct_usd is None
-        ):
+        elif snap.bid_depth_1pct_usd is None or snap.ask_depth_1pct_usd is None:
             status = "levels_insufficient"
-            detail = "东京前 20 档盘口未完整覆盖距中间价 ±1% 区间，无法直接同口径比对 ±1% 深度"
+            detail = "东京盘口快照缺少 ±1% 累计深度字段（旧格式或异常盘口），无法做数值比对"
         else:
             bid_ratio = _depth_ratio(snap.bid_depth_1pct_usd, v_bid_1)
             ask_ratio = _depth_ratio(snap.ask_depth_1pct_usd, v_ask_1)
-            if (
-                bid_ratio is None
-                or ask_ratio is None
-                or not (min_depth_ratio <= bid_ratio <= max_depth_ratio)
-                or not (min_depth_ratio <= ask_ratio <= max_depth_ratio)
-            ):
+            both_covered = snap.covers_bid_1pct and snap.covers_ask_1pct
+            bid_ok = _side_depth_ok(
+                bid_ratio,
+                covered=snap.covers_bid_1pct,
+                min_ratio=min_depth_ratio,
+                max_ratio=max_depth_ratio,
+            )
+            ask_ok = _side_depth_ok(
+                ask_ratio,
+                covered=snap.covers_ask_1pct,
+                min_ratio=min_depth_ratio,
+                max_ratio=max_depth_ratio,
+            )
+            if not (bid_ok and ask_ok):
                 status = "depth_mismatch"
+                if both_covered:
+                    detail = (
+                        "东京 ±1% 深度与 Vision bookDepth 偏差超限"
+                        f"（允许比值 [{min_depth_ratio:g}, {max_depth_ratio:g}]）"
+                    )
+                else:
+                    detail = (
+                        "东京前 20 档深度违反 Vision bookDepth 单侧上界或覆盖侧比值约束"
+                        f"（上界倍率 ≤ {max_depth_ratio:g}）"
+                    )
+            elif both_covered:
+                status = "ok"
                 detail = (
-                    "东京 ±1% 深度与 Vision bookDepth 偏差超限"
-                    f"（允许比值 [{min_depth_ratio:g}, {max_depth_ratio:g}]）"
+                    "东京实测盘口与 Binance Vision bookDepth 时间对齐及双侧 ±1% 深度一致性核验通过"
                 )
             else:
-                status = "ok"
-                detail = "东京实测盘口与 Binance Vision bookDepth 时间对齐及 ±1% 深度一致性核验通过"
+                status = "bound_ok"
+                detail = (
+                    "东京前 20 档未完整覆盖 ±1%，已通过单侧上界核验"
+                    f"（比值 ≤ {max_depth_ratio:g}；注：仅防偏大错误）"
+                )
         results.append(
             DepthCrossCheck(
                 symbol=sym,
@@ -1884,7 +1925,6 @@ def verify_shadow_day_against_vision(
         min_depth_ratio=min_depth_ratio,
         max_depth_ratio=max_depth_ratio,
     )
-    out_key = f"{SHADOW_DEPTH_CHECKS_PREFIX}{day_str}.json"
     report_obj = {
         "day": day_str,
         "shadow_record_hash": record["hash"],
@@ -1892,6 +1932,7 @@ def verify_shadow_day_against_vision(
         "depth_ratio_band": [min_depth_ratio, max_depth_ratio],
         "checked_symbols": len(checks),
         "ok_count": sum(1 for c in checks if c.status == "ok"),
+        "bound_ok_count": sum(1 for c in checks if c.status == "bound_ok"),
         "levels_insufficient_count": sum(1 for c in checks if c.status == "levels_insufficient"),
         "depth_mismatch_count": sum(1 for c in checks if c.status == "depth_mismatch"),
         "missing_vision_archive_count": sum(
@@ -1902,6 +1943,16 @@ def verify_shadow_day_against_vision(
         "checks": [asdict(c) for c in checks],
     }
     payload = json.dumps(report_obj, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
-    with contextlib.suppress(ObjectExists):
-        store.put(out_key, payload, content_type="application/json")
+    base_key = f"{SHADOW_DEPTH_CHECKS_PREFIX}{day_str}"
+    out_key = f"{base_key}.json"
+    rev = 0
+    while True:
+        try:
+            store.put(out_key, payload, content_type="application/json")
+            break
+        except ObjectExists:
+            if store.get(out_key) == payload:
+                break
+            rev += 1
+            out_key = f"{base_key}.r{rev:02d}.json"
     return checks, out_key
