@@ -52,3 +52,4 @@
 | [0046](0046-u1-delisting-risk-control-and-g5-spread-measurement.md) | U1 退市与低流动性提前清仓风控、零成交额交易所交割单独口径、前向裁决保冻结 `T-0006`、G5 东京区合规盘口价差实测，以及渠道合规前暂停 Binance 实盘 G6/G7 工程 |
 | [0047](0047-g4-accepted.md) | G4 验收，STAGE 进入 G5（改良版路径 2：如实记明机制全闭、U1 冻结零容忍地标为“无”及 U2 当前仅免费代理三项现状，附 G5 硬前置） |
 | [0048](0048-g5-shadow-runtime-and-objective-settlement-rule.md) | G5 东京区每日影子作业（`sqp-shadow-u1` + 规则 10 `production` 审批部署）、盘口采集与 Vision `bookDepth` 交叉核验、“交易所交割”客观证据硬规则及 EODHD 口径澄清 |
+| [0049](0049-g5-depth-verify-upper-bound-and-no-empty-pass.md) | G5 盘口深度核验单侧上界（`bound_ok`）、空转禁绿灯（退出码 `2`）与只增修订版重跑落盘（闭合模型 B 第 28 轮 N6，明示仅防偏大局限） |

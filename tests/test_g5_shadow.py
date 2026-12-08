@@ -740,7 +740,9 @@ def test_setup_shadow_script_pins_bootstrap_to_deploy_commit_and_isolates_prod_a
 
 
 def test_verify_depth_against_vision_numeric_1pct_consistency(tmp_path: Path, monkeypatch, capsys):
-    """Round-27 B2-B: verify ±1% numeric depth checks across all 6 statuses and CLI exit codes."""
+    """Round-27 B2-B & Round-28 N6: verify all 7 depth statuses and CLI exit codes."""
+    from dataclasses import asdict
+
     from sqp import cli
 
     fetched_at = "2026-12-09T00:05:00Z"
@@ -760,7 +762,7 @@ def test_verify_depth_against_vision_numeric_1pct_consistency(tmp_path: Path, mo
     assert ok_snap.bid_depth_1pct_usd == 40000.0
     assert ok_snap.ask_depth_1pct_usd == 60000.0
 
-    # 2. THINUSDT: tight top-20 spans 99.95..100.05 -> covers_* False -> levels_insufficient.
+    # 2. THINUSDT: tight top-20 spans 99.95..100.05 (inside ±1%), depth ~40k <= 50k*2 -> bound_ok.
     thin_snap = _snap(
         "THINUSDT",
         [["99.98", "200"], ["99.95", "200"]],
@@ -768,13 +770,35 @@ def test_verify_depth_against_vision_numeric_1pct_consistency(tmp_path: Path, mo
     )
     assert not thin_snap.covers_bid_1pct and not thin_snap.covers_ask_1pct
 
-    # 3. ONESIDEUSDT: bids reach 98.9, asks stop at 100.2 -> levels_insufficient.
+    # 3. ONESIDEUSDT: bids cover ±1% (ratio 1.0), asks stop at 100.2 (ratio 1.0 <= 2) -> bound_ok.
     oneside_snap = _snap(
         "ONESIDEUSDT",
         [["100.0", "500"], ["98.9", "10"]],
         [["100.0", "500"], ["100.2", "10"]],
     )
     assert oneside_snap.covers_bid_1pct and not oneside_snap.covers_ask_1pct
+
+    # 3b. ONESIDELOWUSDT: bids cover ±1% with ratio 0.2 (< 0.5), asks uncovered -> depth_mismatch.
+    oneside_low_snap = _snap(
+        "ONESIDELOWUSDT",
+        [["100.0", "100"], ["98.9", "10"]],
+        [["100.0", "200"], ["100.2", "10"]],
+    )
+
+    # 3c. LEGACYUSDT: missing ±1% depth fields (legacy or invalid book) -> levels_insufficient.
+    legacy_snap = sh.DepthSnapshot(
+        symbol="LEGACYUSDT",
+        fetched_at=fetched_at,
+        best_bid=99.98,
+        best_ask=100.02,
+        mid_price=100.0,
+        top_half_spread_bps=2.0,
+        bid_depth_usd=40000.0,
+        ask_depth_usd=40000.0,
+        levels_bid=20,
+        levels_ask=20,
+        sweep_half_spread_bps={"1000": 2.0, "10000": 2.5, "100000": None},
+    )
 
     # 4. LOWMISMATCHUSDT: covers ±1%, bid ±1% = 10,000 vs Vision 50,000 -> ratio 0.2 (< 0.5).
     low_snap = _snap(
@@ -828,6 +852,8 @@ def test_verify_depth_against_vision_numeric_1pct_consistency(tmp_path: Path, mo
             "OKUSDT": ok_snap,
             "THINUSDT": thin_snap,
             "ONESIDEUSDT": oneside_snap,
+            "ONESIDELOWUSDT": oneside_low_snap,
+            "LEGACYUSDT": legacy_snap,
             "LOWMISMATCHUSDT": low_snap,
             "HIGHMISMATCHUSDT": high_snap,
             "STALEUSDT": stale_snap,
@@ -838,6 +864,8 @@ def test_verify_depth_against_vision_numeric_1pct_consistency(tmp_path: Path, mo
             "OKUSDT": good_csv,
             "THINUSDT": good_csv,
             "ONESIDEUSDT": good_csv,
+            "ONESIDELOWUSDT": good_csv,
+            "LEGACYUSDT": good_csv,
             "LOWMISMATCHUSDT": good_csv,
             "HIGHMISMATCHUSDT": good_csv,
             "STALEUSDT": stale_csv,
@@ -851,9 +879,13 @@ def test_verify_depth_against_vision_numeric_1pct_consistency(tmp_path: Path, mo
     assert by_sym["OKUSDT"].status == "ok"
     assert by_sym["OKUSDT"].bid_1pct_ratio == 0.8
     assert by_sym["OKUSDT"].ask_1pct_ratio == 1.2
-    assert by_sym["THINUSDT"].status == "levels_insufficient"
-    assert by_sym["THINUSDT"].bid_1pct_ratio is None
-    assert by_sym["ONESIDEUSDT"].status == "levels_insufficient"
+    assert by_sym["THINUSDT"].status == "bound_ok"
+    assert by_sym["THINUSDT"].bid_1pct_ratio is not None
+    assert by_sym["THINUSDT"].bid_1pct_ratio <= 2.0
+    assert by_sym["ONESIDEUSDT"].status == "bound_ok"
+    assert by_sym["ONESIDELOWUSDT"].status == "depth_mismatch"
+    assert by_sym["LEGACYUSDT"].status == "levels_insufficient"
+    assert by_sym["LEGACYUSDT"].bid_1pct_ratio is None
     assert by_sym["LOWMISMATCHUSDT"].status == "depth_mismatch"
     assert by_sym["LOWMISMATCHUSDT"].bid_1pct_ratio == 0.2
     assert by_sym["HIGHMISMATCHUSDT"].status == "depth_mismatch"
@@ -862,9 +894,7 @@ def test_verify_depth_against_vision_numeric_1pct_consistency(tmp_path: Path, mo
     assert by_sym["NOBANDUSDT"].status == "parse_error"
     assert by_sym["MISSUSDT"].status == "missing_vision_archive"
 
-    # CLI exit codes: levels_insufficient is informational (exit 0); depth_mismatch fails (1).
-    from dataclasses import asdict
-
+    # CLI exit codes: ok + bound_ok passes (0); depth_mismatch fails (1).
     store = LocalStore(tmp_path)
     zip_ok = _make_zip_with_comment("bookDepth.csv", good_csv, b"")
     monkeypatch.setattr(sh.vision, "http_get", lambda url, **kw: zip_ok)
@@ -879,7 +909,9 @@ def test_verify_depth_against_vision_numeric_1pct_consistency(tmp_path: Path, mo
     rc_info = cli.main(["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-09"])
     out_info = capsys.readouterr().out
     assert rc_info == 0
-    assert "通过 1" in out_info and "档位未覆盖±1% 1" in out_info and "深度偏差超限 0" in out_info
+    assert (
+        "双边通过 1" in out_info and "单侧上界通过 1" in out_info and "深度偏差超限 0" in out_info
+    )
 
     rec_bad = {
         "day": "2026-12-10",
@@ -894,6 +926,150 @@ def test_verify_depth_against_vision_numeric_1pct_consistency(tmp_path: Path, mo
     assert "深度偏差超限 1" in out_bad
     for canary in ("10000", "50000", "40000", "60000"):
         assert canary not in out_bad and canary not in out_info
+
+
+def test_n6_btc_20level_adversarial_probe_and_empty_pass_exit_code_2(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """Round-28 N6 regression: BTC 20-level tight book -> bound_ok (0); 1000x inflated ->
+    depth_mismatch (1); empty pass (all missing or levels_insufficient) -> exit 2;
+    0-symbol non-rebalance day -> exit 0; re-run appends .r01.json; unsorted levels sorted."""
+    from dataclasses import asdict
+
+    from sqp import cli
+
+    fetched_at = "2026-12-09T00:05:00Z"
+    # Model B Round-28 adversarial probe: BTC-like 20-level continuous book (0.10 tick = 0.011 bps,
+    # total span 0.0022% << ±1%). Normal ~3.6M/side vs Vision ±1% = 150M; 1000x = 3.6B (24x).
+    mid = 90_000.0
+    bids_normal = [[f"{mid - 0.1 * (i + 1):.1f}", "2.0"] for i in range(20)]
+    asks_normal = [[f"{mid + 0.1 * (i + 1):.1f}", "2.0"] for i in range(20)]
+    # Deliberately scramble level order to verify parse_orderbook_depth explicitly sorts (R28 §6).
+    bids_scrambled = list(reversed(bids_normal))
+    asks_scrambled = list(reversed(asks_normal))
+    btc_normal = sh.parse_orderbook_depth(
+        "BTCUSDT",
+        json.dumps({"E": 1700000000000, "bids": bids_scrambled, "asks": asks_scrambled}).encode(),
+        fetched_at=fetched_at,
+    )
+    assert btc_normal.best_bid == 89999.9
+    assert btc_normal.best_ask == 90000.1
+    assert not btc_normal.covers_bid_1pct and not btc_normal.covers_ask_1pct
+    assert btc_normal.bid_depth_1pct_usd is not None
+    assert 3_500_000.0 < btc_normal.bid_depth_1pct_usd < 3_700_000.0
+
+    bids_1000x = [[p, "2000.0"] for p, _ in bids_normal]
+    asks_1000x = [[p, "2000.0"] for p, _ in asks_normal]
+    btc_1000x = sh.parse_orderbook_depth(
+        "BTCUSDT",
+        json.dumps({"E": 1700000000000, "bids": bids_1000x, "asks": asks_1000x}).encode(),
+        fetched_at=fetched_at,
+    )
+    assert not btc_1000x.covers_bid_1pct and not btc_1000x.covers_ask_1pct
+
+    vision_btc_csv = (
+        b"timestamp,percentage,depth,notional\n"
+        b"2026-12-09 00:06:00,-1,1666.7,150000000\n"
+        b"2026-12-09 00:06:00,1,1666.7,150000000\n"
+    )
+    vision_btc_zip = _make_zip_with_comment("BTCUSDT-bookDepth.csv", vision_btc_csv, b"")
+
+    store = LocalStore(tmp_path)
+
+    # Case 1: Normal BTC 20-level book -> bound_ok, CLI exit 0.
+    store.put(
+        "derived/shadow/u1-h0009/days/2026-12-09.json",
+        json.dumps(
+            {
+                "day": "2026-12-09",
+                "hash": "a" * 64,
+                "prev_hash": sh.GENESIS_HASH,
+                "orderbook_depths": {"BTCUSDT": asdict(btc_normal)},
+            }
+        ).encode(),
+    )
+    # First run BEFORE Vision archive is published -> all missing -> CLI exit 2!
+    monkeypatch.setattr(
+        sh.vision, "http_get", lambda url, **kw: (_ for _ in ()).throw(OSError("404"))
+    )
+    rc_miss = cli.main(["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-09"])
+    out_miss = capsys.readouterr().out
+    assert rc_miss == 2
+    assert "今天没有做任何数值比对，不算通过" in out_miss
+    assert store.exists(f"{sh.SHADOW_DEPTH_CHECKS_PREFIX}2026-12-09.json")
+
+    # Re-run AFTER Vision archive is published -> bound_ok, exit 0, appended as .r01.json!
+    monkeypatch.setattr(sh.vision, "http_get", lambda url, **kw: vision_btc_zip)
+    rc_ok = cli.main(["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-09"])
+    out_ok = capsys.readouterr().out
+    assert rc_ok == 0
+    assert "单侧上界通过 1" in out_ok
+    r01_key = f"{sh.SHADOW_DEPTH_CHECKS_PREFIX}2026-12-09.r01.json"
+    assert store.exists(r01_key)
+    r01 = json.loads(store.get(r01_key))
+    assert r01["bound_ok_count"] == 1
+    assert r01["checks"][0]["status"] == "bound_ok"
+
+    # Case 2: 1000x inflated BTC 20-level book (3.6B vs 150M = 24x) -> depth_mismatch, CLI exit 1!
+    store.put(
+        "derived/shadow/u1-h0009/days/2026-12-10.json",
+        json.dumps(
+            {
+                "day": "2026-12-10",
+                "hash": "b" * 64,
+                "prev_hash": "a" * 64,
+                "orderbook_depths": {"BTCUSDT": asdict(btc_1000x)},
+            }
+        ).encode(),
+    )
+    rc_inflated = cli.main(
+        ["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-10"]
+    )
+    out_inflated = capsys.readouterr().out
+    assert rc_inflated == 1
+    assert "深度偏差超限 1" in out_inflated
+    for canary in ("90000", "150000000", "3599"):
+        assert canary not in out_inflated and canary not in out_ok
+
+    # Case 3: All legacy levels_insufficient -> CLI exit 2!
+    legacy_rec = {
+        "day": "2026-12-11",
+        "hash": "c" * 64,
+        "prev_hash": "b" * 64,
+        "orderbook_depths": {
+            "BTCUSDT": {
+                "symbol": "BTCUSDT",
+                "fetched_at": fetched_at,
+                "best_bid": 89999.9,
+                "best_ask": 90000.1,
+                "mid_price": 90000.0,
+                "top_half_spread_bps": 0.01,
+                "bid_depth_usd": 3600000.0,
+                "ask_depth_usd": 3600000.0,
+                "levels_bid": 20,
+                "levels_ask": 20,
+                "sweep_half_spread_bps": {"1000": 0.01},
+            }
+        },
+    }
+    store.put("derived/shadow/u1-h0009/days/2026-12-11.json", json.dumps(legacy_rec).encode())
+    rc_legacy = cli.main(
+        ["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-11"]
+    )
+    out_legacy = capsys.readouterr().out
+    assert rc_legacy == 2
+    assert "今天没有做任何数值比对，不算通过" in out_legacy
+
+    # Case 4: Non-rebalance day (0 symbols) still exits 0!
+    empty_rec = {
+        "day": "2026-12-12",
+        "hash": "d" * 64,
+        "prev_hash": "c" * 64,
+        "orderbook_depths": {},
+    }
+    store.put("derived/shadow/u1-h0009/days/2026-12-12.json", json.dumps(empty_rec).encode())
+    rc_zero = cli.main(["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-12"])
+    assert rc_zero == 0
 
 
 def test_shadow_cli_prints_zero_market_values(tmp_path: Path, monkeypatch, capsys):
@@ -955,6 +1131,6 @@ def test_shadow_cli_prints_zero_market_values(tmp_path: Path, monkeypatch, capsy
     rc = cli.main(["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-09"])
     assert rc == 0
     verify_out = capsys.readouterr().out
-    assert "通过 1" in verify_out
+    assert "双边通过 1" in verify_out
     for canary in ("12345", "987654", "876543", "0.405"):
         assert canary not in verify_out
