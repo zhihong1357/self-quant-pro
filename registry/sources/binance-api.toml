@@ -55,3 +55,17 @@ path = "/futures/data/openInterestHist"
 content = "USDT 永续合约每 30 分钟的持仓量和持仓价值，逐个合约取（决策 0029）"
 knowable = "统计时刻（timestamp）"
 retention = "接口只保留最近 30 天：不录，接口里就再也拿不到。下载站的 metrics 文件也有持仓量，但 2023 年初还是一天一条，现在多细没有核实，而且只许研究用"
+
+[[datasets]]
+id = "book-ticker"
+kind = "snapshot"
+path = "/fapi/v1/ticker/bookTicker"
+content = "全部 USDT 永续合约的实时最优买一/卖一价与挂单量（用于实测盘口半价差，决策 0046 第 5 条）"
+knowable = "录制时刻（fetched_at）"
+
+[[datasets]]
+id = "orderbook-depth"
+kind = "event_snapshot"
+path = "/fapi/v1/depth"
+content = "G5 影子作业在计划调仓与提前清仓风控触发时，对涉及合约采集的前 20 档盘口深度（用于实测吃单滑点并与 data.binance.vision bookDepth 交叉核验，决策 0046 第 5 条、决策 0048）"
+knowable = "录制时刻（fetched_at）"

@@ -1,0 +1,116 @@
+name: deploy-g5-shadow
+
+# G5 生产部署工作流（规则 10、决策 0046、决策 0048）：
+# 仅限 main 分支手动触发，先跑门禁与影子测试，再停在 GitHub `production` 环境等待所有者人工点批准。
+# 批准后通过硬件绑定 `assertion.environment == 'production'` 的谷歌云联合身份，
+# 将东京区 Cloud Run 作业 `sqp-shadow-u1` 的 `SQP_DEPLOY_COMMIT` 钉死在本次已审查的 40 位提交号。
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_now:
+        description: "部署后立刻在东京区执行一次试跑（默认仅钉死版本，等每天 UTC 00:05 定时触发）"
+        type: boolean
+        default: false
+      probe_only:
+        description: "仅测试东京区能否连通 Binance 公开接口（配合 run_now 使用）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-g5-shadow
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 仅允许从 main 分支部署
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "拒绝：G5 生产部署只能从 main 分支触发，当前为 $GITHUB_REF"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+      - name: 安装依赖
+        run: uv sync --locked
+      - name: 检查阶段与治理规则
+        run: |
+          stage="$(tr -d '[:space:]' < STAGE)"
+          case "$stage" in
+            G5|G6|G7|G8) ;;
+            *) echo "拒绝：STAGE=$stage，尚未达到 G5"; exit 1 ;;
+          esac
+          uv run sqp check
+      - name: 运行影子与录制器测试
+        run: uv run pytest tests/test_g5_shadow.py tests/test_binance_api.py
+
+  deploy:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 读取生产配置
+        id: cfg
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import tomllib
+          with open("config/storage.toml", "rb") as f:
+              gcp = tomllib.load(f)["gcp"]
+          project = gcp["project_id"]
+          prod_provider = gcp["workload_identity_provider"] + "-prod"
+          deployer_sa = f"g5-shadow-deployer@{project}.iam.gserviceaccount.com"
+          print(f"project={project}")
+          print(f"prod_provider={prod_provider}")
+          print(f"deployer_sa={deployer_sa}")
+          PY
+      - name: 连上谷歌云生产部署身份（无密钥，需 production 审批）
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ steps.cfg.outputs.prod_provider }}
+          service_account: ${{ steps.cfg.outputs.deployer_sa }}
+          project_id: ${{ steps.cfg.outputs.project }}
+      - name: 钉死东京区 Cloud Run 作业的提交号
+        env:
+          PROJECT_ID: ${{ steps.cfg.outputs.project }}
+          DEPLOY_SHA: ${{ github.sha }}
+        run: |
+          gcloud run jobs update sqp-shadow-u1 \
+            --project="$PROJECT_ID" \
+            --region="asia-northeast1" \
+            --update-env-vars="SQP_DEPLOY_COMMIT=${DEPLOY_SHA}" \
+            --quiet
+          echo "已将东京区 sqp-shadow-u1 钉死至提交 ${DEPLOY_SHA}"
+      - name: 可选：立即触发一次东京区运行
+        if: ${{ inputs.run_now == true }}
+        env:
+          PROJECT_ID: ${{ steps.cfg.outputs.project }}
+          PROBE_ONLY: ${{ inputs.probe_only }}
+        run: |
+          if [ "$PROBE_ONLY" = "true" ]; then
+            gcloud run jobs execute sqp-shadow-u1 \
+              --project="$PROJECT_ID" \
+              --region="asia-northeast1" \
+              --update-env-vars="SQP_PROBE=1" \
+              --wait
+          else
+            gcloud run jobs execute sqp-shadow-u1 \
+              --project="$PROJECT_ID" \
+              --region="asia-northeast1" \
+              --wait
+          fi

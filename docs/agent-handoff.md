@@ -2,6 +2,21 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-08（PR #51，决策 0048，G5 第 1 步，已闭合第 27 轮 B1/B2/N1）· Antigravity · 落地 G5 东京区每日影子作业、退市与低量提前清仓风控、盘口实测与公开归档数值核验
+
+**进展**
+- **PR #50（决策 0046 + 0047）已由所有者合并进 `main`（`b751442`）**，`STAGE` 正式进入 `G5`，GitHub 已自动将 PR #51 的合并基准改指 `main`。
+- **模型 B 第 27 轮复审（`review_result_b27_pr51_g5_step1.md`）**：治理、联合身份与最小权限、币安白名单、影子引擎正确性与第 26 轮客观交割分类规则全部通过；提出 2 个小阻塞项 **B1、B2** 与 5 项非阻塞改进 **N1–N5**。已一次性闭合 **B1、B2（方案 B：真实数值比对）与 N1**：
+  1. **闭合 B1（全链路零拉取浮动 `main`）**：`scripts/gcp/setup-shadow-u1.sh` 的 Cloud Run 内联加载器改为先校验 `SQP_DEPLOY_COMMIT` 为 40 位小写十六进制（缺省或非法直接失败退出），再从 `raw.githubusercontent.com/.../<SQP_DEPLOY_COMMIT>/scripts/shadow/bootstrap.py` 拉取启动脚本，并通过 `--args="^|^-c|${CODE}"` 传参，彻底消除任何 `/main/` 浮动入口；`tests/test_g5_shadow.py` 新增真实子进程执行与静态解析回归测试。
+  2. **闭合 B2（方案 B：真实 `±1%` 深度数值比对）**：`parse_orderbook_depth` 实算距中间价 `±1%` 累计挂单额与前 20 档覆盖标志（`bid_depth_1pct_usd`、`ask_depth_1pct_usd`、`covers_bid_1pct`、`covers_ask_1pct`）；`verify_depth_against_vision` 在时间对齐后真正核对买/卖侧 `±1%` 深度比值——任一侧前 20 档未触及 `±1%` 标为 `levels_insufficient`，双侧均覆盖但比值超出 `[0.5, 2.0]` 标为 `depth_mismatch`（CLI 返回退出码 `1`），均落入 `[0.5, 2.0]` 才标为 `ok`；`docs/decisions/0048` 同步逐字对齐。
+  3. **顺手闭合 N1（专属属性防池内跨提供方碰撞）**：`setup-shadow-u1.sh` 改用仅在 `self-quant-pro-prod` 上映射的专属属性 `attribute.sqp_prod_env=assertion.environment`，部署身份仅绑定 `attribute.sqp_prod_env/production`。
+  4. **N2–N5 留待 G5 第 2 步（30 天静默运行期间平滑迭代）**：N2（区隔“数据缺失”与“真实低成交额”触发原因并统计丢弃小时数）、N3（T+1 Binance Vision 月归档出来后与影子冻结轨定期对账）、N4（固定 `python:3.12-slim@sha256:...` 与 `uv --require-hashes`）、N5（为运行身份加存储桶前缀 IAM 条件）。
+
+**下一步**
+- 将 **第 28 轮极小复审包（`review_package_b28_pr51_b1_b2.md`，仅看 `1c61943..HEAD` 的 B1/B2/N1 增量）** 交模型 B 核验签字；
+- 模型 B 签字后，所有者用 **`Create a merge commit`** 合并 PR #51，并按 [docs/gcp-shadow-u1.md](gcp-shadow-u1.md) 花约 8 分钟完成 Cloud Shell 设置 + GitHub `production` 审批环境 + 首次点击审批部署，正式启动 G5 30 天连续自动影子运行计时；
+- 30 天自动运行期间并行从容推进：① G5 第 2 步小加固（N2–N4）；② 0 美元 U2 美联储 DDP H.15（1962 年高通胀股债双杀）免费压测。
+
 ## 2026-12-07（PR #50，决策 0046 + 决策 0047，G4 验收与进入 G5）· Antigravity · 立 U1 退市风控与 G5 盘口实测决策，按改良版路径 2 验收 G4 并将 `STAGE` 推进至 `G5`
 
 **进展**

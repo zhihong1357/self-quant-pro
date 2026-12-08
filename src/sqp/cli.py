@@ -20,6 +20,7 @@ from sqp.data import binance_api, build, gen1, inventory, profile, u2_base, visi
 from sqp.data.pit import PointInTime
 from sqp.repo import GitError, Repo
 from sqp.research import calibration, replay, run
+from sqp.shadow import u1_h0009 as shadow_u1
 
 
 def _check(args: argparse.Namespace) -> int:
@@ -162,6 +163,107 @@ def _record_binance(args: argparse.Namespace) -> int:
         for line in report.failed:
             print(f"  {line}")
     return 1 if report.failed else 0
+
+
+def _shadow_run_u1(args: argparse.Namespace) -> int:
+    api = binance_api
+    client = api.Client(api.http_get)
+    try:
+        if args.probe:
+            status = api.probe(client)
+            print(f"G5 影子探针：Binance 公开接口状态码 {status}（200 表示可采集）")
+            return 0 if status == 200 else 1
+        factory, limit = _store_factory(args)
+        if args.date:
+            target = datetime.fromisoformat(f"{args.date}T00:05:00+00:00")
+            now_ms = int(target.timestamp() * 1000)
+        else:
+            now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        commit = os.environ.get("SQP_CODE_COMMIT", "")
+        notices = {
+            s.strip().upper() for s in (args.delisting_notices or "").split(",") if s.strip()
+        }
+        summary = shadow_u1.run_daily_shadow(
+            client,
+            factory(),
+            now_ms=now_ms,
+            limit_bytes=limit,
+            code_commit=commit,
+            external_delisting_notices=notices,
+        )
+    except api.Unreachable as exc:
+        print(f"Binance 公开接口拒绝访问，状态码 {exc}（451 表示地区受限）。未写入影子记录。")
+        return 1
+    except api.Banned:
+        print("Binance 暂时限流封禁（418），影子作业已安全停止。")
+        return 2
+    except api.NotFinal as exc:
+        print(f"上游公开数据暂不完整，本次未写入影子记录：{exc}"[:300])
+        return 1
+    except Exception as exc:
+        print(f"G5 影子运行失败：{type(exc).__name__}: {exc}"[:300])
+        return 1
+    if summary.already_existed:
+        print(
+            f"G5 影子记录已存在（跳过重复写）：日期 {summary.day}，"
+            f"记录 {summary.record_key}，哈希 {summary.record_hash[:12]}"
+        )
+        return 0
+    mode_txt = "周度调仓日" if summary.is_rebalance_day else "日常风控检查日"
+    print(f"G5 影子运行完成：{summary.day}（{mode_txt}），提交 {summary.code_commit or '未设'}")
+    print(
+        f"持仓计数：冻结 T-0006={summary.frozen_holdings}，"
+        f"退市风控版={summary.risk_controlled_holdings}，"
+        f"风控触发={summary.risk_alert_count}"
+    )
+    print(
+        f"盘口实测：记录深度合约 {summary.depth_symbols_recorded} 个"
+        f"（400 已下架拒绝 {summary.depth_refused} 个）"
+    )
+    print(
+        f"私有存储记录：{summary.record_key}（哈希 {summary.record_hash[:12]}，"
+        f"前序 {summary.prev_hash[:12]}）"
+    )
+    if summary.warnings:
+        print(f"告警：{len(summary.warnings)} 项")
+        for line in summary.warnings:
+            print(f"  {line}")
+    return 1 if summary.warnings else 0
+
+
+def _shadow_verify_depth(args: argparse.Namespace) -> int:
+    from datetime import timedelta
+
+    factory, _ = _store_factory(args)
+    day_str = args.date if args.date else (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
+    try:
+        checks, out_key = shadow_u1.verify_shadow_day_against_vision(
+            factory(),
+            day_str,
+            max_time_gap_minutes=args.max_gap_minutes,
+        )
+    except FileNotFoundError as exc:
+        print(str(exc))
+        return 1
+    except Exception as exc:
+        print(f"盘口深度交叉核验失败：{type(exc).__name__}: {exc}"[:300])
+        return 1
+    if not checks:
+        print(f"{day_str} 无调仓或风控触发的盘口深度记录（0 个合约）；核验报告已写 {out_key}")
+        return 0
+    ok_n = sum(1 for c in checks if c.status == "ok")
+    insuff_n = sum(1 for c in checks if c.status == "levels_insufficient")
+    mismatch_n = sum(1 for c in checks if c.status == "depth_mismatch")
+    missing_n = sum(1 for c in checks if c.status == "missing_vision_archive")
+    stale_n = sum(1 for c in checks if c.status == "stale_timestamp")
+    err_n = sum(1 for c in checks if c.status == "parse_error")
+    print(
+        f"Binance Vision bookDepth 核验完成（{day_str}）：共 {len(checks)} 个合约，"
+        f"通过 {ok_n}、档位未覆盖±1% {insuff_n}、深度偏差超限 {mismatch_n}、"
+        f"缺公开归档 {missing_n}、时间差超限 {stale_n}、解析失败 {err_n}"
+    )
+    print(f"详细核验结果已写入私有存储：{out_key}")
+    return 0 if (mismatch_n == 0 and stale_n == 0 and err_n == 0) else 1
 
 
 def _data_sync(args: argparse.Namespace) -> int:
@@ -677,6 +779,40 @@ def main(argv: list[str] | None = None) -> int:
     rb.add_argument("--local", help="存进这个本机目录，而不是谷歌云存储桶")
     rb.add_argument("--probe", action="store_true", help="只测这里能不能连上，打印状态码")
     rb.set_defaults(func=_record_binance)
+
+    p = sub.add_parser("shadow", help="G5 前向影子运行与盘口实测核验（决策 0046、0048）")
+    shadow_sub = p.add_subparsers(dest="shadow_command", required=True)
+    sr = shadow_sub.add_parser(
+        "run-u1",
+        help=(
+            "执行一次 U1（H-0009）每日双轨影子计算、退市风控与盘口实测"
+            "（只增写私有存储，零行情输出）"
+        ),
+    )
+    sr.add_argument("--repo", default=".", help="读哪个仓库的存储配置")
+    sr.add_argument("--local", help="存进这个本机目录，而不是谷歌云存储桶")
+    sr.add_argument("--date", default="", help="指定 UTC 日期（YYYY-MM-DD，默认当前 UTC）")
+    sr.add_argument(
+        "--delisting-notices",
+        default="",
+        help="可选：逗号分隔的交易所下架公告合约列表（例如 ABCUSDT,XYZUSDT）",
+    )
+    sr.add_argument("--probe", action="store_true", help="只测这里能否连上 Binance 公开接口")
+    sr.set_defaults(func=_shadow_run_u1)
+    sv = shadow_sub.add_parser(
+        "verify-depth",
+        help="用 Binance Vision 公开日频 bookDepth 归档交叉核验东京实测盘口深度",
+    )
+    sv.add_argument("--repo", default=".", help="读哪个仓库的存储配置")
+    sv.add_argument("--local", help="读取和写入这个本机目录，而不是谷歌云存储桶")
+    sv.add_argument("--date", default="", help="要核验的 UTC 日期（YYYY-MM-DD，默认昨天）")
+    sv.add_argument(
+        "--max-gap-minutes",
+        type=float,
+        default=15.0,
+        help="东京实测与公开归档快照允许的最大时间差（分钟，默认 15）",
+    )
+    sv.set_defaults(func=_shadow_verify_depth)
 
     p = sub.add_parser("trial", help="试验（决策 0025）：先在 main 上登记，再跑")
     trial_sub = p.add_subparsers(dest="trial_command", required=True)
