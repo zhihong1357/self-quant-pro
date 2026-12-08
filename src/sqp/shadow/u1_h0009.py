@@ -136,6 +136,10 @@ class DepthSnapshot:
     levels_ask: int
     sweep_half_spread_bps: dict[str, float | None]
     event_time_ms: int | None = None
+    bid_depth_1pct_usd: float | None = None
+    ask_depth_1pct_usd: float | None = None
+    covers_bid_1pct: bool = False
+    covers_ask_1pct: bool = False
 
 
 @dataclass(frozen=True)
@@ -192,6 +196,16 @@ class TrackSnapshot:
     exchange_settlement_count: int
 
 
+DepthCheckStatus = Literal[
+    "ok",
+    "levels_insufficient",
+    "depth_mismatch",
+    "stale_timestamp",
+    "missing_vision_archive",
+    "parse_error",
+]
+
+
 @dataclass(frozen=True)
 class DepthCrossCheck:
     symbol: str
@@ -201,9 +215,13 @@ class DepthCrossCheck:
     time_gap_minutes: float | None
     tokyo_bid_depth_usd: float
     tokyo_ask_depth_usd: float
+    tokyo_bid_1pct_depth_usd: float | None
+    tokyo_ask_1pct_depth_usd: float | None
     vision_bid_1pct_notional_usd: float | None
     vision_ask_1pct_notional_usd: float | None
-    status: Literal["ok", "stale_timestamp", "missing_vision_archive", "parse_error"]
+    bid_1pct_ratio: float | None
+    ask_1pct_ratio: float | None
+    status: DepthCheckStatus
     detail: str
 
 
@@ -422,6 +440,12 @@ def parse_orderbook_depth(
 
     mid = 0.5 * (best_bid + best_ask)
     top_half_bps = 10_000.0 * (best_ask - best_bid) / (best_ask + best_bid)
+    bid_floor_1pct = mid * 0.99
+    ask_ceil_1pct = mid * 1.01
+    bid_depth_1pct = sum(p * q for p, q in bids if p >= bid_floor_1pct)
+    ask_depth_1pct = sum(p * q for p, q in asks if p <= ask_ceil_1pct)
+    covers_bid_1pct = bool(bids) and bids[-1][0] <= bid_floor_1pct
+    covers_ask_1pct = bool(asks) and asks[-1][0] >= ask_ceil_1pct
     sweeps: dict[str, float | None] = {}
     for notional in probe_notionals_usd:
         buy_vwap = _sweep_vwap(asks, notional)
@@ -445,6 +469,10 @@ def parse_orderbook_depth(
         levels_ask=len(asks),
         sweep_half_spread_bps=sweeps,
         event_time_ms=event_time_ms,
+        bid_depth_1pct_usd=rounded(bid_depth_1pct) or 0.0,
+        ask_depth_1pct_usd=rounded(ask_depth_1pct) or 0.0,
+        covers_bid_1pct=covers_bid_1pct,
+        covers_ask_1pct=covers_ask_1pct,
     )
 
 
@@ -1684,14 +1712,34 @@ def _extract_single_csv_from_zip(zip_bytes: bytes) -> bytes:
         return zf.read(names[0])
 
 
+DEPTH_RATIO_MIN = 0.5
+DEPTH_RATIO_MAX = 2.0
+
+
+def _depth_ratio(tokyo_val: float, vision_val: float) -> float | None:
+    if vision_val <= 0.0:
+        return 1.0 if (tokyo_val == 0.0 and vision_val == 0.0) else None
+    return tokyo_val / vision_val
+
+
 def verify_depth_against_vision(
     tokyo_depths: dict[str, DepthSnapshot],
     vision_csv_by_symbol: dict[str, bytes | None],
     *,
     day_str: str,
     max_time_gap_minutes: float = 15.0,
+    min_depth_ratio: float = DEPTH_RATIO_MIN,
+    max_depth_ratio: float = DEPTH_RATIO_MAX,
 ) -> list[DepthCrossCheck]:
-    """Cross-verify Tokyo live top-20 depth against Binance Vision daily `bookDepth` CSVs."""
+    """Cross-verify Tokyo live top-20 depth against Binance Vision daily `bookDepth` CSVs.
+
+    Checks both timestamp alignment (`<= max_time_gap_minutes`) and cumulative `±1%`
+    orderbook depth consistency:
+    - If top-20 levels do not cover `±1%` on both sides, status is `levels_insufficient`.
+    - If both sides cover `±1%`, both `tokyo / vision` ratios must lie in
+      `[min_depth_ratio, max_depth_ratio]` (default `[0.5, 2.0]`) to be `ok`; otherwise
+      status is `depth_mismatch`.
+    """
     results: list[DepthCrossCheck] = []
     for sym in sorted(tokyo_depths):
         snap = tokyo_depths[sym]
@@ -1707,8 +1755,12 @@ def verify_depth_against_vision(
                     time_gap_minutes=None,
                     tokyo_bid_depth_usd=snap.bid_depth_usd,
                     tokyo_ask_depth_usd=snap.ask_depth_usd,
+                    tokyo_bid_1pct_depth_usd=snap.bid_depth_1pct_usd,
+                    tokyo_ask_1pct_depth_usd=snap.ask_depth_1pct_usd,
                     vision_bid_1pct_notional_usd=None,
                     vision_ask_1pct_notional_usd=None,
+                    bid_1pct_ratio=None,
+                    ask_1pct_ratio=None,
                     status="missing_vision_archive",
                     detail="Binance Vision 公开归档中缺少该合约当日 bookDepth 文件",
                 )
@@ -1725,8 +1777,12 @@ def verify_depth_against_vision(
                     time_gap_minutes=None,
                     tokyo_bid_depth_usd=snap.bid_depth_usd,
                     tokyo_ask_depth_usd=snap.ask_depth_usd,
+                    tokyo_bid_1pct_depth_usd=snap.bid_depth_1pct_usd,
+                    tokyo_ask_1pct_depth_usd=snap.ask_depth_1pct_usd,
                     vision_bid_1pct_notional_usd=None,
                     vision_ask_1pct_notional_usd=None,
+                    bid_1pct_ratio=None,
+                    ask_1pct_ratio=None,
                     status="parse_error",
                     detail="bookDepth CSV 未解析到任何有效深度行",
                 )
@@ -1737,16 +1793,41 @@ def verify_depth_against_vision(
         bands = parsed[nearest_ts]
         v_bid_1 = bands.get(-1)
         v_ask_1 = bands.get(1)
+        bid_ratio: float | None = None
+        ask_ratio: float | None = None
+        status: DepthCheckStatus
         if gap_min > max_time_gap_minutes:
-            status: Literal["ok", "stale_timestamp", "missing_vision_archive", "parse_error"] = (
-                "stale_timestamp"
-            )
+            status = "stale_timestamp"
             detail = (
                 f"最近公开深度快照相差 {gap_min:.1f} 分钟（超过 {max_time_gap_minutes:g} 分钟阈值）"
             )
+        elif v_bid_1 is None or v_ask_1 is None:
+            status = "parse_error"
+            detail = "bookDepth CSV 最近快照缺少 -1% 或 +1% 深度档位"
+        elif (
+            not (snap.covers_bid_1pct and snap.covers_ask_1pct)
+            or snap.bid_depth_1pct_usd is None
+            or snap.ask_depth_1pct_usd is None
+        ):
+            status = "levels_insufficient"
+            detail = "东京前 20 档盘口未完整覆盖距中间价 ±1% 区间，无法直接同口径比对 ±1% 深度"
         else:
-            status = "ok"
-            detail = "东京实测盘口与 Binance Vision bookDepth 时间对齐核验通过"
+            bid_ratio = _depth_ratio(snap.bid_depth_1pct_usd, v_bid_1)
+            ask_ratio = _depth_ratio(snap.ask_depth_1pct_usd, v_ask_1)
+            if (
+                bid_ratio is None
+                or ask_ratio is None
+                or not (min_depth_ratio <= bid_ratio <= max_depth_ratio)
+                or not (min_depth_ratio <= ask_ratio <= max_depth_ratio)
+            ):
+                status = "depth_mismatch"
+                detail = (
+                    "东京 ±1% 深度与 Vision bookDepth 偏差超限"
+                    f"（允许比值 [{min_depth_ratio:g}, {max_depth_ratio:g}]）"
+                )
+            else:
+                status = "ok"
+                detail = "东京实测盘口与 Binance Vision bookDepth 时间对齐及 ±1% 深度一致性核验通过"
         results.append(
             DepthCrossCheck(
                 symbol=sym,
@@ -1756,8 +1837,12 @@ def verify_depth_against_vision(
                 time_gap_minutes=rounded(gap_min),
                 tokyo_bid_depth_usd=snap.bid_depth_usd,
                 tokyo_ask_depth_usd=snap.ask_depth_usd,
+                tokyo_bid_1pct_depth_usd=snap.bid_depth_1pct_usd,
+                tokyo_ask_1pct_depth_usd=snap.ask_depth_1pct_usd,
                 vision_bid_1pct_notional_usd=rounded(v_bid_1) if v_bid_1 is not None else None,
                 vision_ask_1pct_notional_usd=rounded(v_ask_1) if v_ask_1 is not None else None,
+                bid_1pct_ratio=rounded(bid_ratio) if bid_ratio is not None else None,
+                ask_1pct_ratio=rounded(ask_ratio) if ask_ratio is not None else None,
                 status=status,
                 detail=detail,
             )
@@ -1771,6 +1856,8 @@ def verify_shadow_day_against_vision(
     *,
     fetch: vision.Fetch | None = None,
     max_time_gap_minutes: float = 15.0,
+    min_depth_ratio: float = DEPTH_RATIO_MIN,
+    max_depth_ratio: float = DEPTH_RATIO_MAX,
 ) -> tuple[list[DepthCrossCheck], str]:
     """Download public Vision `bookDepth` zips for `day_str` and verify Tokyo snapshots."""
     fetcher = vision.http_get if fetch is None else fetch
@@ -1790,15 +1877,28 @@ def verify_shadow_day_against_vision(
             vision_csvs[sym] = None
 
     checks = verify_depth_against_vision(
-        tokyo_depths, vision_csvs, day_str=day_str, max_time_gap_minutes=max_time_gap_minutes
+        tokyo_depths,
+        vision_csvs,
+        day_str=day_str,
+        max_time_gap_minutes=max_time_gap_minutes,
+        min_depth_ratio=min_depth_ratio,
+        max_depth_ratio=max_depth_ratio,
     )
     out_key = f"{SHADOW_DEPTH_CHECKS_PREFIX}{day_str}.json"
     report_obj = {
         "day": day_str,
         "shadow_record_hash": record["hash"],
         "max_time_gap_minutes": max_time_gap_minutes,
+        "depth_ratio_band": [min_depth_ratio, max_depth_ratio],
         "checked_symbols": len(checks),
         "ok_count": sum(1 for c in checks if c.status == "ok"),
+        "levels_insufficient_count": sum(1 for c in checks if c.status == "levels_insufficient"),
+        "depth_mismatch_count": sum(1 for c in checks if c.status == "depth_mismatch"),
+        "missing_vision_archive_count": sum(
+            1 for c in checks if c.status == "missing_vision_archive"
+        ),
+        "stale_timestamp_count": sum(1 for c in checks if c.status == "stale_timestamp"),
+        "parse_error_count": sum(1 for c in checks if c.status == "parse_error"),
         "checks": [asdict(c) for c in checks],
     }
     payload = json.dumps(report_obj, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")

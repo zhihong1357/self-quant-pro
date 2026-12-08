@@ -7,6 +7,11 @@ import importlib.util
 import io
 import json
 import math
+import os
+import re
+import subprocess
+import sys
+import urllib.request
 import zipfile
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -541,8 +546,10 @@ def test_run_daily_shadow_end_to_end_and_vision_depth_cross_check(tmp_path: Path
         if path == "/fapi/v1/depth":
             body = {
                 "E": now_ms,
-                "bids": [["99.98", "100"], ["99.95", "200"]],
-                "asks": [["100.02", "100"], ["100.05", "200"]],
+                # Covers ±1% around mid=100.0 (bid <= 99.0, ask >= 101.0);
+                # ±1% notional = 99.98*200 + 99.50*300 = 49,846 (bid), 50,154 (ask).
+                "bids": [["99.98", "200"], ["99.50", "300"], ["98.90", "50"]],
+                "asks": [["100.02", "200"], ["100.50", "300"], ["101.10", "50"]],
             }
             return api.Reply(200, json.dumps(body).encode(), {})
         if path == "/fapi/v1/klines":
@@ -605,7 +612,8 @@ def test_run_daily_shadow_end_to_end_and_vision_depth_cross_check(tmp_path: Path
     assert held_syms
 
     def fake_vision_fetch(url: str) -> bytes:
-        # Make first symbol ok (2 min gap), second symbol stale (45 min gap), rest missing.
+        # Make first symbol ok (2 min gap + ±1% depth ratio ~1.0),
+        # second symbol stale (45 min gap), rest missing.
         if f"/{held_syms[0]}/" in url:
             csv_txt = (
                 b"timestamp,percentage,depth,notional\n"
@@ -628,6 +636,11 @@ def test_run_daily_shadow_end_to_end_and_vision_depth_cross_check(tmp_path: Path
     by_sym = {c.symbol: c for c in checks}
     assert by_sym[held_syms[0]].status == "ok"
     assert by_sym[held_syms[0]].vision_bid_1pct_notional_usd == 50000.0
+    assert by_sym[held_syms[0]].tokyo_bid_1pct_depth_usd == 49846.0
+    assert by_sym[held_syms[0]].bid_1pct_ratio is not None
+    assert 0.5 <= by_sym[held_syms[0]].bid_1pct_ratio <= 2.0
+    assert by_sym[held_syms[0]].ask_1pct_ratio is not None
+    assert 0.5 <= by_sym[held_syms[0]].ask_1pct_ratio <= 2.0
     if len(held_syms) > 1:
         assert by_sym[held_syms[1]].status == "stale_timestamp"
     if len(held_syms) > 2:
@@ -656,6 +669,231 @@ def test_shadow_bootstrap_fails_closed_without_pinned_commit():
     )
     with pytest.raises(ValueError, match="提交号与已审批提交不符"):
         boot.verify_archive_commit(bad_zip, SHA40)
+
+
+def test_setup_shadow_script_pins_bootstrap_to_deploy_commit_and_isolates_prod_attr(monkeypatch):
+    """Rule 10 & Round-27 B1/N1: inline Cloud Run loader must pin SQP_DEPLOY_COMMIT (never /main/)
+    and OIDC provider must isolate production via dedicated attribute.sqp_prod_env."""
+    script_path = ROOT / "scripts/gcp/setup-shadow-u1.sh"
+    text = script_path.read_text(encoding="utf-8")
+
+    # Extract exact bash definitions from setup-shadow-u1.sh.
+    m_prefix = re.search(r'^readonly BOOTSTRAP_PREFIX="([^"]+)"$', text, re.M)
+    m_suffix = re.search(r'^readonly BOOTSTRAP_SUFFIX="([^"]+)"$', text, re.M)
+    m_code = re.search(r'^readonly CODE="([^"]+)"$', text, re.M)
+    m_mapping = re.search(r'^readonly PROD_MAPPING="([^"]+)"$', text, re.M)
+    m_member = re.search(r'^readonly PROD_MEMBER="([^"]+)"$', text, re.M)
+    assert m_prefix and m_suffix and m_code and m_mapping and m_member
+
+    expanded_code = (
+        m_code.group(1)
+        .replace("${BOOTSTRAP_PREFIX}", m_prefix.group(1))
+        .replace("${BOOTSTRAP_SUFFIX}", m_suffix.group(1))
+    )
+    # B1 static invariants: zero floating /main/, gcloud ^|^ delimiter safe, SQP_DEPLOY_COMMIT used.
+    assert "/main/" not in expanded_code
+    assert "/main/" not in m_prefix.group(1)
+    assert "/main/" not in m_suffix.group(1)
+    assert "SQP_DEPLOY_COMMIT" in expanded_code
+    assert "|" not in expanded_code
+    assert '--args="^|^-c|${CODE}"' in text
+
+    # N1 static invariants: dedicated attribute mapped only on prod provider and matched in member.
+    assert "attribute.sqp_prod_env=assertion.environment" in m_mapping.group(1)
+    assert "/attribute.sqp_prod_env/production" in m_member.group(1)
+
+    # B1 runtime fail-closed tests via real Python subprocess.
+    base_env = {k: v for k, v in os.environ.items() if k != "SQP_DEPLOY_COMMIT"}
+    for bad_val in (None, "", "main", "A" * 40, "1234567"):
+        env = dict(base_env)
+        if bad_val is not None:
+            env["SQP_DEPLOY_COMMIT"] = bad_val
+        res = subprocess.run(
+            [sys.executable, "-c", expanded_code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0
+        assert "missing or invalid SQP_DEPLOY_COMMIT" in res.stderr
+
+    # B1 runtime positive test: valid 40-char lowercase SHA fetches pinned commit URL only.
+    fetched_urls: list[str] = []
+
+    class _FakeResp:
+        def read(self) -> bytes:
+            return b"PINNED_BOOTSTRAP_RAN = True\n"
+
+    def _fake_urlopen(url: str):
+        fetched_urls.append(url)
+        return _FakeResp()
+
+    monkeypatch.setenv("SQP_DEPLOY_COMMIT", SHA40)
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    ns: dict[str, object] = {}
+    exec(expanded_code, ns)
+    assert fetched_urls == [
+        f"https://raw.githubusercontent.com/zhihong1357/self-quant-pro/{SHA40}/scripts/shadow/bootstrap.py"
+    ]
+    assert ns.get("PINNED_BOOTSTRAP_RAN") is True
+
+
+def test_verify_depth_against_vision_numeric_1pct_consistency(tmp_path: Path, monkeypatch, capsys):
+    """Round-27 B2-B: verify ±1% numeric depth checks across all 6 statuses and CLI exit codes."""
+    from sqp import cli
+
+    fetched_at = "2026-12-09T00:05:00Z"
+
+    def _snap(sym: str, bids: list[list[str]], asks: list[list[str]]) -> sh.DepthSnapshot:
+        body = json.dumps({"E": 1700000000000, "bids": bids, "asks": asks}).encode()
+        return sh.parse_orderbook_depth(sym, body, fetched_at=fetched_at)
+
+    # Mid = 100.0 for all synthetic books -> ±1% band is [99.0, 101.0].
+    # 1. OKUSDT: covers ±1% (98.9..101.1), bid ±1% = 40,000, ask ±1% = 60,000 -> ratios 0.8 & 1.2.
+    ok_snap = _snap(
+        "OKUSDT",
+        [["100.0", "400"], ["98.9", "10"]],
+        [["100.0", "600"], ["101.1", "10"]],
+    )
+    assert ok_snap.covers_bid_1pct and ok_snap.covers_ask_1pct
+    assert ok_snap.bid_depth_1pct_usd == 40000.0
+    assert ok_snap.ask_depth_1pct_usd == 60000.0
+
+    # 2. THINUSDT: tight top-20 spans 99.95..100.05 -> covers_* False -> levels_insufficient.
+    thin_snap = _snap(
+        "THINUSDT",
+        [["99.98", "200"], ["99.95", "200"]],
+        [["100.02", "200"], ["100.05", "200"]],
+    )
+    assert not thin_snap.covers_bid_1pct and not thin_snap.covers_ask_1pct
+
+    # 3. ONESIDEUSDT: bids reach 98.9, asks stop at 100.2 -> levels_insufficient.
+    oneside_snap = _snap(
+        "ONESIDEUSDT",
+        [["100.0", "500"], ["98.9", "10"]],
+        [["100.0", "500"], ["100.2", "10"]],
+    )
+    assert oneside_snap.covers_bid_1pct and not oneside_snap.covers_ask_1pct
+
+    # 4. LOWMISMATCHUSDT: covers ±1%, bid ±1% = 10,000 vs Vision 50,000 -> ratio 0.2 (< 0.5).
+    low_snap = _snap(
+        "LOWMISMATCHUSDT",
+        [["100.0", "100"], ["98.9", "10"]],
+        [["100.0", "500"], ["101.1", "10"]],
+    )
+
+    # 5. HIGHMISMATCHUSDT: covers ±1%, ask ±1% = 150,000 vs Vision 50,000 -> ratio 3.0 (> 2.0).
+    high_snap = _snap(
+        "HIGHMISMATCHUSDT",
+        [["100.0", "500"], ["98.9", "10"]],
+        [["100.0", "1500"], ["101.1", "10"]],
+    )
+
+    # 6. STALEUSDT, NOBANDUSDT, MISSUSDT: cover ±1% with matching depth to isolate other statuses.
+    stale_snap = _snap(
+        "STALEUSDT",
+        [["100.0", "500"], ["98.9", "10"]],
+        [["100.0", "500"], ["101.1", "10"]],
+    )
+    noband_snap = _snap(
+        "NOBANDUSDT",
+        [["100.0", "500"], ["98.9", "10"]],
+        [["100.0", "500"], ["101.1", "10"]],
+    )
+    miss_snap = _snap(
+        "MISSUSDT",
+        [["100.0", "500"], ["98.9", "10"]],
+        [["100.0", "500"], ["101.1", "10"]],
+    )
+
+    good_csv = (
+        b"timestamp,percentage,depth,notional\n"
+        b"2026-12-09 00:06:00,-1,500,50000\n"
+        b"2026-12-09 00:06:00,1,500,50000\n"
+    )
+    stale_csv = (
+        b"timestamp,percentage,depth,notional\n"
+        b"2026-12-09 00:35:00,-1,500,50000\n"
+        b"2026-12-09 00:35:00,1,500,50000\n"
+    )
+    noband_csv = (
+        b"timestamp,percentage,depth,notional\n"
+        b"2026-12-09 00:06:00,-2,500,50000\n"
+        b"2026-12-09 00:06:00,2,500,50000\n"
+    )
+
+    checks = sh.verify_depth_against_vision(
+        {
+            "OKUSDT": ok_snap,
+            "THINUSDT": thin_snap,
+            "ONESIDEUSDT": oneside_snap,
+            "LOWMISMATCHUSDT": low_snap,
+            "HIGHMISMATCHUSDT": high_snap,
+            "STALEUSDT": stale_snap,
+            "NOBANDUSDT": noband_snap,
+            "MISSUSDT": miss_snap,
+        },
+        {
+            "OKUSDT": good_csv,
+            "THINUSDT": good_csv,
+            "ONESIDEUSDT": good_csv,
+            "LOWMISMATCHUSDT": good_csv,
+            "HIGHMISMATCHUSDT": good_csv,
+            "STALEUSDT": stale_csv,
+            "NOBANDUSDT": noband_csv,
+            "MISSUSDT": None,
+        },
+        day_str="2026-12-09",
+        max_time_gap_minutes=15.0,
+    )
+    by_sym = {c.symbol: c for c in checks}
+    assert by_sym["OKUSDT"].status == "ok"
+    assert by_sym["OKUSDT"].bid_1pct_ratio == 0.8
+    assert by_sym["OKUSDT"].ask_1pct_ratio == 1.2
+    assert by_sym["THINUSDT"].status == "levels_insufficient"
+    assert by_sym["THINUSDT"].bid_1pct_ratio is None
+    assert by_sym["ONESIDEUSDT"].status == "levels_insufficient"
+    assert by_sym["LOWMISMATCHUSDT"].status == "depth_mismatch"
+    assert by_sym["LOWMISMATCHUSDT"].bid_1pct_ratio == 0.2
+    assert by_sym["HIGHMISMATCHUSDT"].status == "depth_mismatch"
+    assert by_sym["HIGHMISMATCHUSDT"].ask_1pct_ratio == 3.0
+    assert by_sym["STALEUSDT"].status == "stale_timestamp"
+    assert by_sym["NOBANDUSDT"].status == "parse_error"
+    assert by_sym["MISSUSDT"].status == "missing_vision_archive"
+
+    # CLI exit codes: levels_insufficient is informational (exit 0); depth_mismatch fails (1).
+    from dataclasses import asdict
+
+    store = LocalStore(tmp_path)
+    zip_ok = _make_zip_with_comment("bookDepth.csv", good_csv, b"")
+    monkeypatch.setattr(sh.vision, "http_get", lambda url, **kw: zip_ok)
+
+    rec_info = {
+        "day": "2026-12-09",
+        "hash": "d" * 64,
+        "prev_hash": sh.GENESIS_HASH,
+        "orderbook_depths": {"OKUSDT": asdict(ok_snap), "THINUSDT": asdict(thin_snap)},
+    }
+    store.put("derived/shadow/u1-h0009/days/2026-12-09.json", json.dumps(rec_info).encode())
+    rc_info = cli.main(["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-09"])
+    out_info = capsys.readouterr().out
+    assert rc_info == 0
+    assert "通过 1" in out_info and "档位未覆盖±1% 1" in out_info and "深度偏差超限 0" in out_info
+
+    rec_bad = {
+        "day": "2026-12-10",
+        "hash": "e" * 64,
+        "prev_hash": "d" * 64,
+        "orderbook_depths": {"LOWMISMATCHUSDT": asdict(low_snap)},
+    }
+    store.put("derived/shadow/u1-h0009/days/2026-12-10.json", json.dumps(rec_bad).encode())
+    rc_bad = cli.main(["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-10"])
+    out_bad = capsys.readouterr().out
+    assert rc_bad == 1
+    assert "深度偏差超限 1" in out_bad
+    for canary in ("10000", "50000", "40000", "60000"):
+        assert canary not in out_bad and canary not in out_info
 
 
 def test_shadow_cli_prints_zero_market_values(tmp_path: Path, monkeypatch, capsys):
@@ -694,6 +932,10 @@ def test_shadow_cli_prints_zero_market_values(tmp_path: Path, monkeypatch, capsy
                 "levels_ask": 20,
                 "sweep_half_spread_bps": {"1000": 0.405, "10000": 0.5, "100000": 1.2},
                 "event_time_ms": 1700000000000,
+                "bid_depth_1pct_usd": 987654.32,
+                "ask_depth_1pct_usd": 876543.21,
+                "covers_bid_1pct": True,
+                "covers_ask_1pct": True,
             }
         },
         "frozen_t0006": {"weights": {"AAAUSDT": 0.5}},

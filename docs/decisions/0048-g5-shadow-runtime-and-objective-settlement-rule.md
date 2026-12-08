@@ -22,11 +22,11 @@
 ## 决定
 
 1. **授权新增两份 G5 工作流**：
-   - `.github/workflows/deploy-g5-shadow.yml`：仅允许在 `main` 分支手动触发；先运行 `sqp check` 与影子/录制测试，确认 `STAGE >= G5` 后停在 GitHub `production` 环境等待所有者人工点击批准；批准后通过硬件绑定 `assertion.environment == 'production'` 的独立联合身份提供方 `self-quant-pro-prod` 与受限部署身份 `g5-shadow-deployer`（仅拥有单个 Cloud Run 作业 `sqp-shadow-u1` 的更新权限，无权碰存储桶或删除任何对象），将 `SQP_DEPLOY_COMMIT` 钉死在已通过检查的 40 位提交号上；
-   - `.github/workflows/shadow-depth-verify.yml`：手动触发的事后盘口核验工作流，仅访问无地区限制的 `data.binance.vision/data/futures/um/daily/bookDepth/` 与私有存储桶，核对东京区实测盘口与公开深度归档的时间对齐和深度一致性，日志不打印任何价格或深度数值（规则 3）。
+   - `.github/workflows/deploy-g5-shadow.yml`：仅允许在 `main` 分支手动触发；先运行 `sqp check` 与影子/录制测试，确认 `STAGE >= G5` 后停在 GitHub `production` 环境等待所有者人工点击批准；批准后通过硬件绑定 `assertion.environment == 'production'` 且映射独立专属属性 `attribute.sqp_prod_env`（仅在 `self-quant-pro-prod` 上映射）的独立联合身份提供方与受限部署身份 `g5-shadow-deployer`（仅拥有单个 Cloud Run 作业 `sqp-shadow-u1` 的更新权限，无权碰存储桶或删除任何对象），将 `SQP_DEPLOY_COMMIT` 钉死在已通过检查的 40 位提交号上；
+   - `.github/workflows/shadow-depth-verify.yml`：手动触发的事后盘口核验工作流，仅访问无地区限制的 `data.binance.vision/data/futures/um/daily/bookDepth/` 与私有存储桶，核对东京区实测盘口与公开深度归档的时间对齐（默认 ≤ 15 分钟）和距中间价 `±1%` 累计挂单额数值一致性（前 20 档任一侧未覆盖 `±1%` 时标为 `levels_insufficient`；双侧均覆盖时要求买/卖侧深度比值均落在 `[0.5, 2.0]` 区间内方标为 `ok`，越界即标为 `depth_mismatch` 并返回非零退出码），日志不打印任何价格或深度数值（规则 3）。
 2. **G5 东京区每日影子作业架构（`src/sqp/shadow/u1_h0009.py`、`scripts/shadow/bootstrap.py`、`scripts/gcp/setup-shadow-u1.sh`）**：
    - Cloud Run 作业 `sqp-shadow-u1` 位于东京区（`asia-northeast1`），由 Cloud Scheduler 每天 `00:05 UTC` 触发（紧贴 `T-0006` 冻结周度调仓时刻 `00:01 UTC`），跑完即停、零常驻虚拟机、零静态外网 IP、零密钥文件；
-   - 运行身份 `sqp-shadow-u1` 对私有存储桶仅拥有 `objectCreator` 与 `objectViewer` 权限（只增不改、不能删除或覆盖）；`scripts/shadow/bootstrap.py` 缺少合法 `SQP_DEPLOY_COMMIT` 或下载包提交号不符时**失败即停**，绝不拉取浮动 `main`；
+   - 运行身份 `sqp-shadow-u1` 对私有存储桶仅拥有 `objectCreator` 与 `objectViewer` 权限（只增不改、不能删除或覆盖）；作业内联加载器与 `scripts/shadow/bootstrap.py` **均先校验 `SQP_DEPLOY_COMMIT` 为 40 位小写十六进制提交号**（缺省或非法直接失败退出），再按该精确提交号下载启动脚本与代码包并二次校验压缩包提交号，**全链路零拉取浮动 `main`**；
    - 每日影子记录以只增 JSON 附 SHA-256 哈希链写入私有存储桶 `derived/shadow/u1-h0009/days/YYYY-MM-DD.json`（不进公开仓库，规则 3），同时独立维护两条互不干扰的轨道：① `frozen_t0006`（原样冻结 `T-0006` 前向裁决口径）；② `risk_controlled`（叠加决策 0046 第 2 条每日退市与流动性枯竭提前清仓风控的可执行口径）。
 3. **公开只读盘口采集范围扩展（`src/sqp/data/binance_api.py` 与 `registry/sources/binance-api.toml`）**：
    - 白名单 `PATHS` 新增两项公开只读行情端点：`/fapi/v1/ticker/bookTicker`（每日单次请求记录全市场最优买卖价与半价差）与 `/fapi/v1/depth`（在周度调仓日及任何触发提前清仓风控时，对涉及合约采集前 20 档盘口深度并实算 `$1k`/`$10k`/`$100k` 吃单滑点）；

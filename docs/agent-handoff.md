@@ -2,26 +2,20 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
-## 2026-12-08（PR #51，决策 0048，G5 第 1 步，叠在已签字 PR #50 之上）· Antigravity · 落地 G5 东京区每日影子作业、退市与低量提前清仓风控、盘口实测与公开归档交叉核验及模型 B 第 26 轮 §2 全部条款
+## 2026-12-08（PR #51，决策 0048，G5 第 1 步，已闭合第 27 轮 B1/B2/N1）· Antigravity · 落地 G5 东京区每日影子作业、退市与低量提前清仓风控、盘口实测与公开归档数值核验
 
 **进展**
-- **模型 B 第 26 轮（`review_result_b26_pr50_g4_acceptance.md`）已无条件签字同意合并 PR #50（`c931d19`）**；遵守“已签字 PR 绝不追加新提交”，保持 PR #50 一字未动，在其上切出独立分支 `antigravity/g5-step1-shadow-delisting-and-spread` 落地 G5 第 1 步全部硬前置与第 26 轮 §2 全部三项补正（**零改动任何既有冻结文件、零新增第三方依赖**）：
-  1. **完整闭合模型 B 第 26 轮 §2 三项要求**：
-     - **§2 #1（`docs/compliance.md` + [决策 0048](decisions/0048-g5-shadow-runtime-and-objective-settlement-rule.md)）**：补充 EODHD 官网价格/成交量来源矛盾（方法页未提 `SIP` 且页脚称不使用交易所数据源、存储页脚称汇总自 100+ 含场外来源、退市按现状提供可能提前中断），明确目前无法确认其满足冻结选品规则 `unadjusted_close_times_unadjusted_sip_volume`（决策 0047 的“已预检”仅指退订留存条款）；
-     - **§2 #2（`classify_exit_execution` + `ObjectiveExchangeEvidence`）**：强制只有同时满足 ① 滞后 30 日中位成交额与前一完整交易日成交额均为 0 且 ② 存在可验证客观交易所事件证据（`status_non_trading`、`delivery_date_reached`、`delisting_announcement_ref` 或 `vision_archive_last_date`）时才可归为 `exchange_settlement`；无客观交易所事件的零成交额离场一律保持 `ordinary_trade` 接受 5% 参与率与 `0.0` 容忍度约束；
-     - **§2 #3（可选，`h0009_capacity_admission.py` + `test_g4_step2_studies.py`）**：补齐 L1 总权重偏离 `max_portfolio_l1_exposure_drift`（$\sum_i |w_{\text{act},i} - w_{\text{tgt},i}|$）诊断与单测，防止多空反向漂移相互抵消低估偏离。
-  2. **公开只读盘口端点扩展（`src/sqp/data/binance_api.py` + `registry/sources/binance-api.toml`）**：白名单 `PATHS` 新增 `/fapi/v1/ticker/bookTicker`（每日录制器亦顺手补录全市场买一/卖一快照）与 `/fapi/v1/depth`（`fetch_orderbook_depth`），严格零账号、零密钥、零下单路径（规则 1）。
-  3. **G5 双轨影子引擎与每日退市风控（`src/sqp/shadow/u1_h0009.py` + `sqp shadow run-u1` / `sqp shadow verify-depth`）**：
-     - 严格隔离两条轨道：① `frozen_t0006`（原样复现每周三 `00:01 UTC` 冻结 `T-0006` 信号，单测核对与 `h0009_capacity_admission` 逐位一致至 `1e-12`）；② `risk_controlled`（每日执行决策 0046 第 2 条 6 项风控：缺合约、非 `TRADING`、交割到达/不足 72h、外部下架公告、滞后 30 日中位 `< $1M`、连续 3 个完整交易日 `< $500k`，触发即在下一个可交易时点提前清仓）；
-     - 实算实时盘口半价差与前 20 档 `$1k/$10k/$100k` 吃单滑点，按日带 SHA-256 哈希链只增写入私有存储桶 `derived/shadow/u1-h0009/days/YYYY-MM-DD.json`（标准输出零价格/收益数值，规则 3）；
-     - 新增 `verify_depth_against_vision` / `verify_shadow_day_against_vision` 与一键工作流 `.github/workflows/shadow-depth-verify.yml`，事后拉取无地区限制的 `data.binance.vision/data/futures/um/daily/bookDepth/` 交叉核验东京实测深度。
-  4. **规则 10 生产部署基础设施（`scripts/shadow/bootstrap.py`、`scripts/gcp/setup-shadow-u1.sh`、`.github/workflows/deploy-g5-shadow.yml`、`docs/gcp-shadow-u1.md`）**：东京区 Cloud Run 作业 `sqp-shadow-u1` 每天 `00:05 UTC` 定时触发，启动脚本强制钉死 `SQP_DEPLOY_COMMIT` 且与压缩包提交号逐字核对（失败即停，绝不拉浮动 `main`）；仅由经 GitHub `production` 人工审批且谷歌云 OIDC 硬件核验 `assertion.environment == 'production'` 的部署身份 `g5-shadow-deployer` 更新版本。
-  5. **第一性原理优先级决定**：严格串行保质量，先让不可逆的 G5 30 天时钟与每周实时盘口采集上线跑起来；等 30 天自动运行期间再在后台从容推进 `$0` U2 美联储 DDP H.15（1962 年高通胀股债双杀）免费压测。
+- **PR #50（决策 0046 + 0047）已由所有者合并进 `main`（`b751442`）**，`STAGE` 正式进入 `G5`，GitHub 已自动将 PR #51 的合并基准改指 `main`。
+- **模型 B 第 27 轮复审（`review_result_b27_pr51_g5_step1.md`）**：治理、联合身份与最小权限、币安白名单、影子引擎正确性与第 26 轮客观交割分类规则全部通过；提出 2 个小阻塞项 **B1、B2** 与 5 项非阻塞改进 **N1–N5**。已一次性闭合 **B1、B2（方案 B：真实数值比对）与 N1**：
+  1. **闭合 B1（全链路零拉取浮动 `main`）**：`scripts/gcp/setup-shadow-u1.sh` 的 Cloud Run 内联加载器改为先校验 `SQP_DEPLOY_COMMIT` 为 40 位小写十六进制（缺省或非法直接失败退出），再从 `raw.githubusercontent.com/.../<SQP_DEPLOY_COMMIT>/scripts/shadow/bootstrap.py` 拉取启动脚本，并通过 `--args="^|^-c|${CODE}"` 传参，彻底消除任何 `/main/` 浮动入口；`tests/test_g5_shadow.py` 新增真实子进程执行与静态解析回归测试。
+  2. **闭合 B2（方案 B：真实 `±1%` 深度数值比对）**：`parse_orderbook_depth` 实算距中间价 `±1%` 累计挂单额与前 20 档覆盖标志（`bid_depth_1pct_usd`、`ask_depth_1pct_usd`、`covers_bid_1pct`、`covers_ask_1pct`）；`verify_depth_against_vision` 在时间对齐后真正核对买/卖侧 `±1%` 深度比值——任一侧前 20 档未触及 `±1%` 标为 `levels_insufficient`，双侧均覆盖但比值超出 `[0.5, 2.0]` 标为 `depth_mismatch`（CLI 返回退出码 `1`），均落入 `[0.5, 2.0]` 才标为 `ok`；`docs/decisions/0048` 同步逐字对齐。
+  3. **顺手闭合 N1（专属属性防池内跨提供方碰撞）**：`setup-shadow-u1.sh` 改用仅在 `self-quant-pro-prod` 上映射的专属属性 `attribute.sqp_prod_env=assertion.environment`，部署身份仅绑定 `attribute.sqp_prod_env/production`。
+  4. **N2–N5 留待 G5 第 2 步（30 天静默运行期间平滑迭代）**：N2（区隔“数据缺失”与“真实低成交额”触发原因并统计丢弃小时数）、N3（T+1 Binance Vision 月归档出来后与影子冻结轨定期对账）、N4（固定 `python:3.12-slim@sha256:...` 与 `uv --require-hashes`）、N5（为运行身份加存储桶前缀 IAM 条件）。
 
 **下一步**
-- 所有者先确认决策 0047 中“当前维持 `$0` 预算、暂不采购”的表述符合意愿，再用 **`Create a merge commit`** 合并已签字的 **PR #50（`c931d19`）**，正式进入 G5；
-- 将 **第 27 轮复审包（`review_package_b27_pr51_g5_step1.md`）** 发给模型 B 独立复核 PR #51；签字且 PR #50 合并后，用 **`Create a merge commit`** 合并 PR #51；
-- PR #51 合并进 `main` 后，所有者按 [docs/gcp-shadow-u1.md](gcp-shadow-u1.md) 做一次 8 分钟设置（Cloud Shell 跑一次脚本 + GitHub 建 `production` 审批环境 + 点一次 `deploy-g5-shadow` 批准），正式启动 30 天连续自动影子运行计时；随后在 30 天静默运行期间再启动 `$0` U2 1962 年美联储高通胀代理压测。
+- 将 **第 28 轮极小复审包（`review_package_b28_pr51_b1_b2.md`，仅看 `1c61943..HEAD` 的 B1/B2/N1 增量）** 交模型 B 核验签字；
+- 模型 B 签字后，所有者用 **`Create a merge commit`** 合并 PR #51，并按 [docs/gcp-shadow-u1.md](gcp-shadow-u1.md) 花约 8 分钟完成 Cloud Shell 设置 + GitHub `production` 审批环境 + 首次点击审批部署，正式启动 G5 30 天连续自动影子运行计时；
+- 30 天自动运行期间并行从容推进：① G5 第 2 步小加固（N2–N4）；② 0 美元 U2 美联储 DDP H.15（1962 年高通胀股债双杀）免费压测。
 
 ## 2026-12-07（PR #50，决策 0046 + 决策 0047，G4 验收与进入 G5）· Antigravity · 立 U1 退市风控与 G5 盘口实测决策，按改良版路径 2 验收 G4 并将 `STAGE` 推进至 `G5`
 

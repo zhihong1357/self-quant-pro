@@ -252,15 +252,18 @@ def _shadow_verify_depth(args: argparse.Namespace) -> int:
         print(f"{day_str} 无调仓或风控触发的盘口深度记录（0 个合约）；核验报告已写 {out_key}")
         return 0
     ok_n = sum(1 for c in checks if c.status == "ok")
+    insuff_n = sum(1 for c in checks if c.status == "levels_insufficient")
+    mismatch_n = sum(1 for c in checks if c.status == "depth_mismatch")
     missing_n = sum(1 for c in checks if c.status == "missing_vision_archive")
     stale_n = sum(1 for c in checks if c.status == "stale_timestamp")
     err_n = sum(1 for c in checks if c.status == "parse_error")
     print(
         f"Binance Vision bookDepth 核验完成（{day_str}）：共 {len(checks)} 个合约，"
-        f"通过 {ok_n}、缺公开归档 {missing_n}、时间差超限 {stale_n}、解析失败 {err_n}"
+        f"通过 {ok_n}、档位未覆盖±1% {insuff_n}、深度偏差超限 {mismatch_n}、"
+        f"缺公开归档 {missing_n}、时间差超限 {stale_n}、解析失败 {err_n}"
     )
     print(f"详细核验结果已写入私有存储：{out_key}")
-    return 0 if (stale_n == 0 and err_n == 0) else 1
+    return 0 if (mismatch_n == 0 and stale_n == 0 and err_n == 0) else 1
 
 
 def _data_sync(args: argparse.Namespace) -> int:

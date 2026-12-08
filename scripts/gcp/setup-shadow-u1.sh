@@ -26,14 +26,17 @@ readonly JOB="sqp-shadow-u1"
 readonly SCHEDULER_JOB="sqp-shadow-u1-daily"
 readonly SCHEDULE="5 0 * * *" # Daily 00:05 UTC (4 min after 00:01 UTC frozen rebalance)
 readonly IMAGE="docker.io/library/python:3.12-slim"
-readonly BOOTSTRAP="https://raw.githubusercontent.com/zhihong1357/self-quant-pro/main/scripts/shadow/bootstrap.py"
-readonly CODE="import urllib.request as u; exec(u.urlopen('${BOOTSTRAP}').read())"
+readonly BOOTSTRAP_PREFIX="https://raw.githubusercontent.com/zhihong1357/self-quant-pro/"
+readonly BOOTSTRAP_SUFFIX="/scripts/shadow/bootstrap.py"
+# Fail-closed inline loader: verifies SQP_DEPLOY_COMMIT is a 40-char lowercase hex SHA and
+# fetches scripts/shadow/bootstrap.py from that exact approved commit (never floating main).
+readonly CODE="import os,re,sys,urllib.request as u;s=os.environ.get('SQP_DEPLOY_COMMIT','').strip();re.fullmatch(r'[0-9a-f]{40}',s) or sys.exit('missing or invalid SQP_DEPLOY_COMMIT');exec(u.urlopen('${BOOTSTRAP_PREFIX}'+s+'${BOOTSTRAP_SUFFIX}').read())"
 readonly SA_NAME="sqp-shadow-u1"
 readonly DEPLOYER_SA_NAME="g5-shadow-deployer"
 readonly POOL="github"
 readonly PROD_PROVIDER="self-quant-pro-prod"
 readonly ISSUER="https://token.actions.githubusercontent.com"
-readonly PROD_MAPPING="google.subject=assertion.sub,attribute.repository_id=assertion.repository_id,attribute.repository_owner_id=assertion.repository_owner_id,attribute.ref=assertion.ref,attribute.event_name=assertion.event_name,attribute.environment=assertion.environment"
+readonly PROD_MAPPING="google.subject=assertion.sub,attribute.repository_id=assertion.repository_id,attribute.repository_owner_id=assertion.repository_owner_id,attribute.ref=assertion.ref,attribute.event_name=assertion.event_name,attribute.sqp_prod_env=assertion.environment"
 readonly PROD_CONDITION="assertion.repository_owner_id == '${OWNER_ID}' && assertion.repository_id == '${REPO_ID}' && assertion.ref == 'refs/heads/main' && assertion.event_name == 'workflow_dispatch' && assertion.environment == 'production'"
 
 say() { printf '\n== %s\n' "$*"; }
@@ -123,14 +126,15 @@ else
     --attribute-condition="$PROD_CONDITION"
 fi
 
-readonly PROD_MEMBER="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/attribute.environment/production"
+# Dedicated attribute `sqp_prod_env` is mapped ONLY on `self-quant-pro-prod` (N1).
+readonly PROD_MEMBER="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/attribute.sqp_prod_env/production"
 gcloud iam service-accounts add-iam-policy-binding "$DEPLOYER_SA" \
   --project="$PROJECT_ID" --member="$PROD_MEMBER" \
   --role="roles/iam.workloadIdentityUser" >/dev/null
 
 say "建 Cloud Run 作业 ${JOB}（东京区，等待 production 审批钉死提交号）"
 gcloud run jobs deploy "$JOB" --project="$PROJECT_ID" --region="$REGION" --image="$IMAGE" \
-  --service-account="$SA" --command=python --args="-c,${CODE}" \
+  --service-account="$SA" --command=python --args="^|^-c|${CODE}" \
   --tasks=1 --cpu=1 --memory=2Gi --task-timeout=1800s --max-retries=0 --quiet
 
 say "授权 ${DEPLOYER_SA} 仅更新和运行 ${JOB}（不能删桶、不能碰别的服务）"
