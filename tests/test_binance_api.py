@@ -71,6 +71,39 @@ class FakeBinance:
             return ok({"symbols": [dict(zip(keys, r, strict=True)) for r in rows]})
         if path == "/fapi/v1/premiumIndex":
             return ok([{"symbol": "AAAUSDT", "lastFundingRate": "0.0001"}])
+        if path == "/fapi/v1/ticker/bookTicker":
+            return ok(
+                [
+                    {
+                        "symbol": "AAAUSDT",
+                        "bidPrice": "100.00",
+                        "bidQty": "50.0",
+                        "askPrice": "100.04",
+                        "askQty": "40.0",
+                        "time": self.now_ms,
+                    },
+                    {
+                        "symbol": "BBBUSDT",
+                        "bidPrice": "10.00",
+                        "bidQty": "100.0",
+                        "askPrice": "10.02",
+                        "askQty": "100.0",
+                        "time": self.now_ms,
+                    },
+                ]
+            )
+        if path == "/fapi/v1/depth":
+            if params["symbol"] == self.refuse:
+                return api.Reply(400, b'{"code":-1121,"msg":"Invalid symbol."}', {})
+            return ok(
+                {
+                    "lastUpdateId": 1,
+                    "E": self.now_ms,
+                    "T": self.now_ms,
+                    "bids": [["100.00", "50.0"], ["99.98", "100.0"]],
+                    "asks": [["100.04", "40.0"], ["100.06", "100.0"]],
+                }
+            )
         start, end, limit = params["startTime"], params["endTime"], params["limit"]
         if path == "/fapi/v1/klines":
             if params["symbol"] == self.refuse:
@@ -147,6 +180,7 @@ def test_the_first_run_takes_two_snapshots_and_29_days_of_history(tmp_path):
     assert report.written == [
         "exchange-info",
         "premium-index",
+        "book-ticker",
         "funding",
         "klines-30m",
         "open-interest-30m",
@@ -166,7 +200,7 @@ def test_every_object_has_a_manifest_with_its_sha256(tmp_path):
     run(tmp_path, FakeBinance(NOW))
     store = LocalStore(tmp_path)
     manifests = store.keys(api.MANIFEST_PREFIX)
-    assert len(manifests) == 5
+    assert len(manifests) == 6
     for key in manifests:
         m = json.loads(store.get(key))
         assert hashlib.sha256(store.get(m["key"])).hexdigest() == m["sha256"]
@@ -251,7 +285,7 @@ def test_within_the_same_hour_there_is_nothing_new_to_record(tmp_path):
     run(tmp_path, FakeBinance(NOW))
     report = run(tmp_path, FakeBinance(NOW + 60_000), now=NOW + 60_000)
     assert report.nothing_new == ["funding", "klines-30m", "open-interest-30m"]
-    assert report.written == ["exchange-info", "premium-index"]  # a snapshot per run
+    assert report.written == ["exchange-info", "premium-index", "book-ticker"]  # a snapshot per run
 
 
 def test_a_dataset_failing_for_now_is_left_whole_for_the_next_run(tmp_path):
@@ -619,5 +653,32 @@ def test_the_source_registry_names_every_recorded_dataset():
 
     path = Path(__file__).resolve().parents[1] / "registry/sources/binance-api.toml"
     source = tomllib.loads(path.read_text("utf-8"))
-    recorded = {"exchange-info", "premium-index", "funding"} | {h.name for h in api.HISTORIES}
+    recorded = {
+        "exchange-info",
+        "premium-index",
+        "book-ticker",
+        "orderbook-depth",
+        "funding",
+    } | {h.name for h in api.HISTORIES}
     assert {d["id"] for d in source["datasets"]} == recorded
+
+
+def test_fetch_book_ticker_and_orderbook_depth_public_only():
+    fake = FakeBinance(NOW, refuse="BBBUSDT")
+    client, _ = client_for(fake)
+    reply, ticker_lines = api.fetch_book_ticker(client)
+    assert reply.status == 200
+    assert len(ticker_lines) == 1
+    parsed_tickers = json.loads(reply.body)
+    assert {r["symbol"] for r in parsed_tickers} == {"AAAUSDT", "BBBUSDT"}
+
+    depth_lines, bodies, refused = api.fetch_orderbook_depth(
+        client, ["BBBUSDT", "AAAUSDT", "AAAUSDT"], limit=20
+    )
+    assert len(depth_lines) == 2  # deduplicated and sorted
+    assert refused == 1  # BBBUSDT refused with 400
+    assert list(bodies) == ["AAAUSDT"]
+    assert len(json.loads(bodies["AAAUSDT"])["bids"]) == 2
+
+    with pytest.raises(ValueError, match="depth limit"):
+        api.fetch_orderbook_depth(client, ["AAAUSDT"], limit=15)

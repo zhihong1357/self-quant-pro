@@ -1,0 +1,1807 @@
+"""G5 U1 (`H-0009`) daily shadow runner, delisting risk control, and orderbook spread checks.
+
+Implements Decision 0046 (§2, §3, §4, §5), Decision 0047, Decision 0048, and Model B
+Round-26 §2 #2:
+
+1. **Dual-track shadow accounting (Decision 0046 §4)**:
+   - `frozen_t0006`: strictly reproduces frozen T-0006 (`rebalance_hours=168`, Wednesdays
+     `00:01 UTC`, 30d median quote volume >= $1M, non-null 30d Abdi-Ranaldo half-spread,
+     bottom two-thirds liquidity, 7d `per_8h` funding quintiles) without altering any
+     signal parameter — this remains the forward statistical adjudication track.
+   - `risk_controlled`: applies Decision 0046 §2 daily holding risk checks (non-TRADING
+     status, missing contract, deliveryDate within 72h, external delisting notice, lagged
+     30d median < $1M, or 3 consecutive lagged UTC days < $500k) and triggers immediate
+     early exits at the next tradable timestamp while excluding flagged symbols on
+     rebalance days.
+
+2. **Objective-evidence exchange-settlement classifier (Decision 0046 §3 + Round-26 §2 #2)**:
+   - A zero-volume exit (`adv_usd <= 0`) is classified as `exchange_settlement` ONLY when
+     corroborated by verified objective exchange evidence (`status_non_trading`,
+     `delivery_date_reached`, `delisting_announcement_ref`, or `vision_archive_last_date`).
+   - Any zero-volume exit lacking objective exchange evidence MUST remain `ordinary_trade`
+     subject to the frozen 5% ADV participation cap and `0.0` breach tolerance.
+
+3. **Compliant live orderbook spread/depth measurement & Vision cross-check (Decision 0046 §5)**:
+   - Captures public read-only `/fapi/v1/ticker/bookTicker` (all perpetuals) and
+     `/fapi/v1/depth?limit=20` (active, target, and early-exit contracts) exclusively from
+     Google Cloud Tokyo (`asia-northeast1`, Decision 0027 — zero account, zero keys, zero
+     order endpoints, zero geo-circumvention).
+   - Computes exact top-of-book half-spread (bps) and VWAP sweep half-spreads at $1k, $10k,
+     and $100k notionals, and cross-checks Tokyo top-20 depth against independent public
+     `data.binance.vision/data/futures/um/daily/bookDepth/` archives.
+
+4. **Strict Rule 3 & Rule 1 compliance**:
+   - Zero trading or fund-moving paths anywhere.
+   - All market values, weights, spreads, and shadow returns stay inside the private
+     append-only GCS bucket under `derived/shadow/u1-h0009/` with a SHA-256 hash chain;
+     CLI output logs only non-numerical operational metadata and fingerprints.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import csv
+import gzip
+import hashlib
+import io
+import json
+import math
+import re
+import zipfile
+from dataclasses import asdict, dataclass
+from datetime import UTC, date, datetime, timedelta
+from typing import Literal
+
+import polars as pl
+
+from sqp.data import binance_api as api
+from sqp.data import vision
+from sqp.research.engine import TIME, prices_at, quantile_weights, rounded
+from sqp.storage import ObjectExists, Store
+
+# --- Frozen T-0006 & Decision 0046 constants ---------------------------------
+
+T0006_ORIGIN_REBALANCE = datetime(2020, 1, 1, 0, 1, tzinfo=UTC)
+T0006_REBALANCE_HOURS = 168
+T0006_OFFSET_MINUTES = 1
+T0006_MIN_VOLUME_USD = 1_000_000.0
+T0006_LIQUIDITY_DAYS = 30
+T0006_LIQUIDITY_MIN_DAYS = 20
+T0006_SPREAD_DAYS = 30
+T0006_SPREAD_MIN_DAYS = 20
+T0006_GROUPS = 5
+T0006_MIN_NAMES = 20
+
+DELISTING_BUFFER_HOURS = 72.0
+LOW_VOLUME_RATIO = 0.5
+LOW_VOLUME_CONSECUTIVE_DAYS = 3
+DEFAULT_PROBE_NOTIONALS_USD = (1_000.0, 10_000.0, 100_000.0)
+DEFAULT_DEPTH_LIMIT = 20
+HISTORY_LOOKBACK_DAYS = 35
+
+DAY = timedelta(days=1)
+HOUR = timedelta(hours=1)
+GENESIS_HASH = "0" * 64
+
+SHADOW_PREFIX = "derived/shadow/u1-h0009/"
+SHADOW_DAYS_PREFIX = f"{SHADOW_PREFIX}days/"
+SHADOW_DEPTH_CHECKS_PREFIX = f"{SHADOW_PREFIX}depth-checks/"
+VISION_BOOK_DEPTH_URL = (
+    "https://data.binance.vision/data/futures/um/daily/bookDepth/"
+    "{symbol}/{symbol}-bookDepth-{day}.zip"
+)
+_DAY_KEY = re.compile(r"^derived/shadow/u1-h0009/days/(\d{4}-\d{2}-\d{2})\.json$")
+_VALID_FUNDING_INTERVALS = frozenset({1, 2, 4, 8})
+_PERP_DEFAULT_DELIVERY_MS = 4_000_000_000_000  # ~year 2096; Binance perpetuals use year 2100
+
+
+# --- Data structures ---------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ContractStatus:
+    symbol: str
+    status: str
+    delivery_date_ms: int | None = None
+    onboard_date_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class BookQuote:
+    symbol: str
+    bid_price: float | None
+    bid_qty: float | None
+    ask_price: float | None
+    ask_qty: float | None
+    mid_price: float | None
+    half_spread_bps: float | None
+    top_bid_notional_usd: float | None
+    top_ask_notional_usd: float | None
+    quote_time_ms: int | None
+    fetched_at: str
+    valid: bool
+
+
+@dataclass(frozen=True)
+class DepthSnapshot:
+    symbol: str
+    fetched_at: str
+    best_bid: float | None
+    best_ask: float | None
+    mid_price: float | None
+    top_half_spread_bps: float | None
+    bid_depth_usd: float
+    ask_depth_usd: float
+    levels_bid: int
+    levels_ask: int
+    sweep_half_spread_bps: dict[str, float | None]
+    event_time_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class ObjectiveExchangeEvidence:
+    """Verifiable exchange event evidence required for `exchange_settlement` (Round-26 §2 #2)."""
+
+    status_non_trading: str | None = None
+    delivery_date_reached: bool = False
+    delisting_announcement_ref: str | None = None
+    vision_archive_last_date: str | None = None
+
+    def is_verified(self) -> bool:
+        return bool(
+            (self.status_non_trading and self.status_non_trading.strip())
+            or self.delivery_date_reached
+            or (self.delisting_announcement_ref and self.delisting_announcement_ref.strip())
+            or (self.vision_archive_last_date and self.vision_archive_last_date.strip())
+        )
+
+
+@dataclass(frozen=True)
+class RiskTrigger:
+    symbol: str
+    triggers: tuple[str, ...]
+    detail: str
+    has_objective_exchange_evidence: bool
+    evidence: ObjectiveExchangeEvidence
+
+
+@dataclass(frozen=True)
+class TradeRecord:
+    symbol: str
+    prev_weight: float
+    target_weight: float
+    weight_delta: float
+    reason: str
+    execution_class: Literal["ordinary_trade", "exchange_settlement"]
+    half_spread_bps: float | None
+    sweep_10k_half_spread_bps: float | None
+    bid_depth_20_usd: float | None
+    ask_depth_20_usd: float | None
+    objective_evidence: dict[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class TrackSnapshot:
+    track_name: Literal["frozen_t0006", "risk_controlled"]
+    weights: dict[str, float]
+    daily_gross_return: float
+    daily_funding_return: float
+    equity_index: float
+    trades: list[TradeRecord]
+    risk_triggers: list[dict[str, object]]
+    exchange_settlement_count: int
+
+
+@dataclass(frozen=True)
+class DepthCrossCheck:
+    symbol: str
+    day: str
+    tokyo_fetched_at: str
+    vision_nearest_ts: str | None
+    time_gap_minutes: float | None
+    tokyo_bid_depth_usd: float
+    tokyo_ask_depth_usd: float
+    vision_bid_1pct_notional_usd: float | None
+    vision_ask_1pct_notional_usd: float | None
+    status: Literal["ok", "stale_timestamp", "missing_vision_archive", "parse_error"]
+    detail: str
+
+
+@dataclass(frozen=True)
+class ShadowRunSummary:
+    """Operational-only summary safe to print to Cloud Run logs (zero market values, Rule 3)."""
+
+    day: str
+    is_rebalance_day: bool
+    code_commit: str
+    record_key: str
+    record_hash: str
+    prev_hash: str
+    symbols_total: int
+    frozen_holdings: int
+    risk_controlled_holdings: int
+    risk_alert_count: int
+    depth_symbols_recorded: int
+    depth_refused: int
+    raw_written: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    already_existed: bool = False
+
+
+# --- Schedule & canonical hashing helpers ------------------------------------
+
+
+def is_h0009_rebalance_day(day_utc: date) -> bool:
+    """Exact frozen T-0006 weekly schedule: every 168h from 2020-01-01T00:01:00Z (Wednesdays)."""
+    candidate = datetime(
+        day_utc.year, day_utc.month, day_utc.day, 0, T0006_OFFSET_MINUTES, tzinfo=UTC
+    )
+    delta_seconds = int((candidate - T0006_ORIGIN_REBALANCE).total_seconds())
+    return delta_seconds >= 0 and delta_seconds % (T0006_REBALANCE_HOURS * 3600) == 0
+
+
+def rebalance_timestamp_for_day(day_utc: date) -> datetime:
+    return datetime(day_utc.year, day_utc.month, day_utc.day, 0, T0006_OFFSET_MINUTES, tzinfo=UTC)
+
+
+def canonical_record_hash(payload_without_hash: dict[str, object]) -> str:
+    body = json.dumps(payload_without_hash, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(body).hexdigest()
+
+
+def verify_shadow_chain(records: list[dict[str, object]]) -> None:
+    """Fail-closed SHA-256 chain check over chronologically ordered daily shadow records."""
+    expected_prev = GENESIS_HASH
+    prev_day: str | None = None
+    for idx, rec in enumerate(records):
+        day_str = str(rec.get("day", ""))
+        if prev_day is not None and day_str <= prev_day:
+            raise ValueError(f"影子账本日期未严格递增：第 {idx + 1} 条 {day_str} <= {prev_day}")
+        if rec.get("prev_hash") != expected_prev:
+            raise ValueError(
+                f"影子账本哈希链断裂（{day_str}）：预期 prev_hash={expected_prev[:12]}，"
+                f"实际={str(rec.get('prev_hash'))[:12]}"
+            )
+        recorded_hash = rec.get("hash")
+        body = {k: v for k, v in rec.items() if k != "hash"}
+        computed = canonical_record_hash(body)
+        if recorded_hash != computed:
+            raise ValueError(
+                f"影子账本内容哈希不符（{day_str}）：记录={str(recorded_hash)[:12]}，"
+                f"重算={computed[:12]}"
+            )
+        expected_prev = computed
+        prev_day = day_str
+
+
+# --- Public API payload parsers ----------------------------------------------
+
+
+def parse_exchange_info(body: bytes) -> dict[str, ContractStatus]:
+    """Parse `/fapi/v1/exchangeInfo` into USDT-margined perpetual contract statuses."""
+    payload = json.loads(body)
+    out: dict[str, ContractStatus] = {}
+    for row in payload.get("symbols", []):
+        if row.get("contractType") != "PERPETUAL" or row.get("quoteAsset") != "USDT":
+            continue
+        sym = str(row["symbol"])
+        delivery = row.get("deliveryDate")
+        onboard = row.get("onboardDate")
+        out[sym] = ContractStatus(
+            symbol=sym,
+            status=str(row.get("status", "UNKNOWN")),
+            delivery_date_ms=int(delivery) if delivery is not None else None,
+            onboard_date_ms=int(onboard) if onboard is not None else None,
+        )
+    if not out:
+        raise ValueError("exchangeInfo 中未解析到任何 USDT 永续合约")
+    return out
+
+
+def _finite_pos(value: object) -> float | None:
+    try:
+        num = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) and num > 0.0 else None
+
+
+def parse_book_ticker(body: bytes, *, fetched_at: str) -> dict[str, BookQuote]:
+    """Parse `/fapi/v1/ticker/bookTicker` (list or single object) into live spread quotes."""
+    raw = json.loads(body)
+    items = raw if isinstance(raw, list) else [raw]
+    out: dict[str, BookQuote] = {}
+    for row in items:
+        sym = str(row.get("symbol", "")).strip()
+        if not sym:
+            continue
+        bid = _finite_pos(row.get("bidPrice"))
+        ask = _finite_pos(row.get("askPrice"))
+        bqty = _finite_pos(row.get("bidQty"))
+        aqty = _finite_pos(row.get("askQty"))
+        qtime = row.get("time")
+        qtime_ms = int(qtime) if qtime is not None else None
+        if bid is None or ask is None or bid > ask:
+            out[sym] = BookQuote(
+                symbol=sym,
+                bid_price=bid,
+                bid_qty=bqty,
+                ask_price=ask,
+                ask_qty=aqty,
+                mid_price=None,
+                half_spread_bps=None,
+                top_bid_notional_usd=None,
+                top_ask_notional_usd=None,
+                quote_time_ms=qtime_ms,
+                fetched_at=fetched_at,
+                valid=False,
+            )
+            continue
+        mid = 0.5 * (bid + ask)
+        half_bps = 10_000.0 * (ask - bid) / (ask + bid)
+        out[sym] = BookQuote(
+            symbol=sym,
+            bid_price=bid,
+            bid_qty=bqty,
+            ask_price=ask,
+            ask_qty=aqty,
+            mid_price=rounded(mid),
+            half_spread_bps=rounded(half_bps),
+            top_bid_notional_usd=rounded(bid * bqty) if bqty is not None else None,
+            top_ask_notional_usd=rounded(ask * aqty) if aqty is not None else None,
+            quote_time_ms=qtime_ms,
+            fetched_at=fetched_at,
+            valid=True,
+        )
+    return out
+
+
+def _sweep_vwap(levels: list[tuple[float, float]], target_notional_usd: float) -> float | None:
+    """Volume-weighted average execution price sweeping `levels` for `target_notional_usd`."""
+    if target_notional_usd <= 0.0:
+        return None
+    remaining = target_notional_usd
+    total_qty = 0.0
+    for price, qty in levels:
+        level_notional = price * qty
+        if level_notional >= remaining:
+            total_qty += remaining / price
+            remaining = 0.0
+            break
+        total_qty += qty
+        remaining -= level_notional
+    if remaining > 1e-9 or total_qty <= 0.0:
+        return None
+    return target_notional_usd / total_qty
+
+
+def parse_orderbook_depth(
+    symbol: str,
+    body: bytes,
+    *,
+    fetched_at: str,
+    probe_notionals_usd: tuple[float, ...] = DEFAULT_PROBE_NOTIONALS_USD,
+) -> DepthSnapshot:
+    """Parse `/fapi/v1/depth` and compute top-of-book & notional sweep half-spreads (bps)."""
+    payload = json.loads(body)
+    bids: list[tuple[float, float]] = []
+    asks: list[tuple[float, float]] = []
+    for p_raw, q_raw in payload.get("bids", []):
+        p, q = _finite_pos(p_raw), _finite_pos(q_raw)
+        if p is not None and q is not None:
+            bids.append((p, q))
+    for p_raw, q_raw in payload.get("asks", []):
+        p, q = _finite_pos(p_raw), _finite_pos(q_raw)
+        if p is not None and q is not None:
+            asks.append((p, q))
+    bids.sort(key=lambda x: x[0], reverse=True)
+    asks.sort(key=lambda x: x[0])
+
+    bid_depth = sum(p * q for p, q in bids)
+    ask_depth = sum(p * q for p, q in asks)
+    best_bid = bids[0][0] if bids else None
+    best_ask = asks[0][0] if asks else None
+    event_ms = payload.get("E") or payload.get("T")
+    event_time_ms = int(event_ms) if event_ms is not None else None
+
+    if best_bid is None or best_ask is None or best_bid > best_ask:
+        return DepthSnapshot(
+            symbol=symbol,
+            fetched_at=fetched_at,
+            best_bid=best_bid,
+            best_ask=best_ask,
+            mid_price=None,
+            top_half_spread_bps=None,
+            bid_depth_usd=rounded(bid_depth) or 0.0,
+            ask_depth_usd=rounded(ask_depth) or 0.0,
+            levels_bid=len(bids),
+            levels_ask=len(asks),
+            sweep_half_spread_bps={f"{int(n)}": None for n in probe_notionals_usd},
+            event_time_ms=event_time_ms,
+        )
+
+    mid = 0.5 * (best_bid + best_ask)
+    top_half_bps = 10_000.0 * (best_ask - best_bid) / (best_ask + best_bid)
+    sweeps: dict[str, float | None] = {}
+    for notional in probe_notionals_usd:
+        buy_vwap = _sweep_vwap(asks, notional)
+        sell_vwap = _sweep_vwap(bids, notional)
+        if buy_vwap is None or sell_vwap is None:
+            sweeps[f"{int(notional)}"] = None
+        else:
+            buy_bps = 10_000.0 * (buy_vwap - mid) / mid
+            sell_bps = 10_000.0 * (mid - sell_vwap) / mid
+            sweeps[f"{int(notional)}"] = rounded(0.5 * (buy_bps + sell_bps))
+    return DepthSnapshot(
+        symbol=symbol,
+        fetched_at=fetched_at,
+        best_bid=best_bid,
+        best_ask=best_ask,
+        mid_price=rounded(mid),
+        top_half_spread_bps=rounded(top_half_bps),
+        bid_depth_usd=rounded(bid_depth) or 0.0,
+        ask_depth_usd=rounded(ask_depth) or 0.0,
+        levels_bid=len(bids),
+        levels_ask=len(asks),
+        sweep_half_spread_bps=sweeps,
+        event_time_ms=event_time_ms,
+    )
+
+
+# --- Decision 0029 30m -> 1h aggregation & frozen T-0006 signal --------------
+
+
+def combine_30m_to_1h_klines(klines_30m: pl.DataFrame) -> pl.DataFrame:
+    """Combine exact pairs of 30m bars (`:00` and `:30`) into 1h bars (Decision 0029).
+
+    Incomplete hours (only 1 of 2 bars present) are dropped so partial hours never leak
+    fake closes or understated volume.
+    """
+    schema = {
+        "symbol": pl.String,
+        "open_time": TIME,
+        "close_time": TIME,
+        "knowable_time": TIME,
+        "open": pl.Float64,
+        "high": pl.Float64,
+        "low": pl.Float64,
+        "close": pl.Float64,
+        "volume": pl.Float64,
+        "quote_volume": pl.Float64,
+    }
+    if klines_30m.is_empty():
+        return pl.DataFrame(schema=schema)
+
+    dedup = (
+        klines_30m.select(
+            pl.col("symbol").cast(pl.String),
+            pl.col("open_time").cast(TIME),
+            pl.col("close_time").cast(TIME),
+            pl.col("open").cast(pl.Float64),
+            pl.col("high").cast(pl.Float64),
+            pl.col("low").cast(pl.Float64),
+            pl.col("close").cast(pl.Float64),
+            pl.col("volume").cast(pl.Float64),
+            pl.col("quote_volume").cast(pl.Float64),
+        )
+        .sort("symbol", "open_time", "close_time")
+        .unique(subset=["symbol", "open_time"], keep="last")
+        .with_columns(hour_open=pl.col("open_time").dt.truncate("1h"))
+        .sort("symbol", "hour_open", "open_time")
+    )
+    grouped = (
+        dedup.group_by("symbol", "hour_open")
+        .agg(
+            n=pl.len(),
+            open=pl.col("open").first(),
+            high=pl.col("high").max(),
+            low=pl.col("low").min(),
+            close=pl.col("close").last(),
+            volume=pl.col("volume").sum(),
+            quote_volume=pl.col("quote_volume").sum(),
+            close_time=pl.col("close_time").max(),
+        )
+        .filter(pl.col("n") == 2)
+        .with_columns(
+            open_time=pl.col("hour_open"),
+            knowable_time=pl.col("close_time") + timedelta(milliseconds=1),
+        )
+        .select(list(schema))
+        .sort("symbol", "open_time")
+    )
+    return grouped
+
+
+def _every_day(table: pl.DataFrame) -> pl.DataFrame:
+    if table.is_empty():
+        return table
+    days = pl.datetime_range(
+        table["day"].min(), table["day"].max(), "1d", time_unit="us", time_zone="UTC", eager=True
+    )
+    grid = table.select("symbol").unique().join(pl.DataFrame({"day": days}), how="cross")
+    return grid.join(table, on=["symbol", "day"], how="left").sort("symbol", "day")
+
+
+def _valid_bars(klines: pl.DataFrame) -> pl.DataFrame:
+    prices = [pl.col(c).is_finite() & (pl.col(c) > 0) for c in ("close", "high", "low")]
+    volume = pl.col("quote_volume").is_finite() & (pl.col("quote_volume") >= 0)
+    return klines.filter(pl.all_horizontal(*prices) & volume)
+
+
+def daily_quote_volume_table(klines_1h: pl.DataFrame, *, as_of_utc: datetime) -> pl.DataFrame:
+    """Strictly causal complete-day quote volume (`day < as_of_day`, `knowable_time <= as_of`)."""
+    cutoff_day = datetime(as_of_utc.year, as_of_utc.month, as_of_utc.day, tzinfo=UTC)
+    causal = _valid_bars(klines_1h).filter(
+        (pl.col("knowable_time").cast(TIME) <= as_of_utc)
+        & (pl.col("open_time").cast(TIME) < cutoff_day)
+    )
+    if causal.is_empty():
+        return pl.DataFrame(schema={"symbol": pl.String, "day": TIME, "volume": pl.Float64})
+    return (
+        causal.group_by("symbol", pl.col("open_time").cast(TIME).dt.truncate("1d").alias("day"))
+        .agg(pl.col("quote_volume").sum().alias("volume"))
+        .sort("symbol", "day")
+    )
+
+
+def lagged_median_volume_at_day(
+    daily_vol: pl.DataFrame,
+    day_utc: date,
+    *,
+    days: int = T0006_LIQUIDITY_DAYS,
+    min_days: int = T0006_LIQUIDITY_MIN_DAYS,
+) -> dict[str, float]:
+    """Lagged 30-day median daily quote volume knowable at `day_utc 00:00 UTC`."""
+    target_day = datetime(day_utc.year, day_utc.month, day_utc.day, tzinfo=UTC)
+    past = daily_vol.filter(pl.col("day").cast(TIME) < target_day)
+    if past.is_empty():
+        return {}
+    window_start = target_day - timedelta(days=days)
+    recent = past.filter(pl.col("day").cast(TIME) >= window_start)
+    if recent.is_empty():
+        return {}
+    agg = (
+        recent.group_by("symbol")
+        .agg(
+            n=pl.col("volume").count(),
+            liquidity=pl.col("volume").median(),
+        )
+        .filter((pl.col("n") >= min_days) & pl.col("liquidity").is_not_null())
+    )
+    return {str(r["symbol"]): float(r["liquidity"]) for r in agg.iter_rows(named=True)}
+
+
+def compute_h0009_frozen_weights(
+    klines_1h: pl.DataFrame,
+    funding: pl.DataFrame,
+    as_of_rebalance_utc: datetime,
+) -> dict[str, float]:
+    """Compute exact frozen T-0006 (`H-0009`) target weights at `as_of_rebalance_utc`.
+
+    Matches `h0009_capacity_admission.evaluate` / `first_candidates` bit-for-bit on any
+    rebalance timestamp using only information knowable at or before `as_of_rebalance_utc`.
+    """
+    bars = _valid_bars(klines_1h).filter(pl.col("knowable_time").cast(TIME) <= as_of_rebalance_utc)
+    if bars.is_empty():
+        return {}
+    day_start = datetime(
+        as_of_rebalance_utc.year, as_of_rebalance_utc.month, as_of_rebalance_utc.day, tzinfo=UTC
+    )
+    # Daily volume strictly on complete UTC days before `day_start`.
+    vol = daily_quote_volume_table(bars, as_of_utc=as_of_rebalance_utc)
+    if vol.is_empty():
+        return {}
+    liq_rolled = _every_day(vol).with_columns(
+        liquidity=pl.col("volume")
+        .rolling_median(T0006_LIQUIDITY_DAYS, min_samples=T0006_LIQUIDITY_MIN_DAYS)
+        .over("symbol")
+    )
+    liq = liq_rolled.select("symbol", (pl.col("day") + DAY).alias("day"), "liquidity").drop_nulls(
+        "liquidity"
+    )
+
+    # Abdi-Ranaldo 30d half-spread strictly before `day_start`.
+    terms = (
+        bars.select(
+            "symbol",
+            pl.col("open_time").cast(TIME),
+            pl.col("close").log().alias("c"),
+            ((pl.col("high").log() + pl.col("low").log()) / 2).alias("m"),
+        )
+        .sort("symbol", "open_time")
+        .with_columns(
+            m_next=pl.col("m").shift(-1).over("symbol"),
+            next_open=pl.col("open_time").shift(-1).over("symbol"),
+        )
+        .filter(pl.col("next_open") - pl.col("open_time") == HOUR)
+        .with_columns(term=4 * (pl.col("c") - pl.col("m")) * (pl.col("c") - pl.col("m_next")))
+        .filter(pl.col("term").is_finite())
+    )
+    if terms.is_empty():
+        return {}
+    daily_terms = terms.group_by("symbol", pl.col("next_open").dt.truncate("1d").alias("day")).agg(
+        pl.col("term").mean()
+    )
+    spread = (
+        _every_day(daily_terms)
+        .with_columns(
+            s2=pl.col("term")
+            .rolling_mean(T0006_SPREAD_DAYS, min_samples=T0006_SPREAD_MIN_DAYS)
+            .over("symbol")
+        )
+        .with_columns(pl.col("s2").forward_fill().over("symbol"))
+        .select(
+            "symbol",
+            (pl.col("day") + DAY).alias("day"),
+            (pl.col("s2").clip(lower_bound=0.0).sqrt() / 2).alias("half_spread"),
+        )
+        .drop_nulls("half_spread")
+    )
+
+    prices = prices_at(bars, [as_of_rebalance_utc], max_staleness=HOUR)
+    fresh_rows = prices.filter("fresh").select("symbol", "time").with_columns(day=pl.lit(day_start))
+    elig = (
+        fresh_rows.join(liq, on=["symbol", "day"], how="left")
+        .join(spread, on=["symbol", "day"], how="left")
+        .filter((pl.col("liquidity") >= T0006_MIN_VOLUME_USD) & pl.col("half_spread").is_not_null())
+        .sort("time", "liquidity", "symbol")
+        .with_columns(n=pl.len().over("time"), rank=pl.int_range(pl.len()).over("time"))
+        .with_columns(third=pl.col("rank") * 3 // pl.col("n") + 1)
+        .filter(pl.col("third") <= 2)
+        .select("symbol", "time")
+    )
+    if elig.height < T0006_MIN_NAMES:
+        return {}
+    tradable = prices.join(elig, on=["symbol", "time"], how="semi")
+
+    # 7-day funding signal scaled to 8h (`per_8h`), strictly `knowable_time <= as_of_rebalance_utc`.
+    if funding.is_empty():
+        return {}
+    hours = (
+        pl.when(pl.col("funding_interval_hours") > 0)
+        .then(pl.col("funding_interval_hours"))
+        .otherwise(8)
+    )
+    settled = (
+        funding.filter(
+            pl.col("funding_rate").is_finite()
+            & (pl.col("knowable_time").cast(TIME) <= as_of_rebalance_utc)
+        )
+        .with_columns(
+            pl.col("calc_time", "knowable_time").cast(TIME),
+            per_8h=pl.col("funding_rate") * 8 / hours,
+        )
+        .group_by("symbol", "calc_time")
+        .agg(
+            pl.col("knowable_time").min(),
+            pl.col("per_8h").mean(),
+        )
+        .filter(
+            (as_of_rebalance_utc - pl.col("knowable_time")) < timedelta(hours=T0006_REBALANCE_HOURS)
+        )
+    )
+    if settled.is_empty():
+        return {}
+    signal = (
+        settled.group_by("symbol")
+        .agg(
+            pl.col("per_8h").mean().alias("value"),
+            pl.col("knowable_time").max().alias("knowable_time"),
+        )
+        .with_columns(time=pl.lit(as_of_rebalance_utc).cast(TIME))
+        .select("symbol", "time", "value", "knowable_time")
+        .sort("time", "symbol")
+    )
+    wts = quantile_weights(
+        signal,
+        tradable,
+        groups=T0006_GROUPS,
+        long="low",
+        min_names=T0006_MIN_NAMES,
+    )
+    return {str(r["symbol"]): float(r["weight"]) for r in wts.sort("symbol").iter_rows(named=True)}
+
+
+# --- Decision 0046 §2 & §3: Daily delisting control & objective settlement ---
+
+
+def evaluate_daily_delisting_risk(
+    symbols: list[str],
+    *,
+    as_of_utc: datetime,
+    contracts: dict[str, ContractStatus],
+    daily_quote_volume: pl.DataFrame,
+    lagged_median_30d: dict[str, float],
+    external_delisting_notices: set[str] = frozenset(),
+    min_volume_usd: float = T0006_MIN_VOLUME_USD,
+    low_volume_ratio: float = LOW_VOLUME_RATIO,
+    consecutive_low_days: int = LOW_VOLUME_CONSECUTIVE_DAYS,
+    delisting_buffer_hours: float = DELISTING_BUFFER_HOURS,
+) -> list[RiskTrigger]:
+    """Daily U1 delisting & liquidity-collapse early-exit check (Decision 0046 §2).
+
+    Strictly causal: inspects only complete UTC days strictly before `as_of_utc.date()`.
+    Returns one `RiskTrigger` per flagged symbol with explicit separation between
+    liquidity-collapse signals and verifiable objective exchange delisting evidence.
+    """
+    as_of_ms = int(as_of_utc.timestamp() * 1000)
+    as_of_day = datetime(as_of_utc.year, as_of_utc.month, as_of_utc.day, tzinfo=UTC)
+    low_vol_threshold = min_volume_usd * low_volume_ratio
+    buffer_ms = int(delisting_buffer_hours * 3_600_000)
+
+    # Map `(symbol, day)` -> complete-day quote volume strictly before `as_of_day`.
+    vol_map: dict[tuple[str, date], float] = {}
+    if not daily_quote_volume.is_empty():
+        past = daily_quote_volume.filter(pl.col("day").cast(TIME) < as_of_day)
+        for row in past.select("symbol", "day", "volume").iter_rows(named=True):
+            d_val = row["day"]
+            day_key = d_val.date() if isinstance(d_val, datetime) else d_val
+            vol_map[(str(row["symbol"]), day_key)] = float(row["volume"])
+
+    recent_days = [
+        (as_of_day - timedelta(days=offset)).date() for offset in range(consecutive_low_days, 0, -1)
+    ]
+
+    alerts: list[RiskTrigger] = []
+    for sym in sorted(set(symbols)):
+        triggers: list[str] = []
+        details: list[str] = []
+        status_non_trading: str | None = None
+        delivery_reached = False
+        notice_ref: str | None = None
+
+        info = contracts.get(sym)
+        if info is None:
+            triggers.append("missing_from_exchange_info")
+            details.append("exchangeInfo 中已不存在该合约")
+            status_non_trading = "MISSING_FROM_EXCHANGE_INFO"
+        else:
+            if info.status != "TRADING":
+                triggers.append("status_non_trading")
+                details.append(f"合约状态为 {info.status}（非 TRADING）")
+                status_non_trading = info.status
+            if (
+                info.delivery_date_ms is not None
+                and info.delivery_date_ms < _PERP_DEFAULT_DELIVERY_MS
+            ):
+                remaining_ms = info.delivery_date_ms - as_of_ms
+                if remaining_ms <= 0:
+                    triggers.append("delivery_reached")
+                    details.append("合约已到达或超过交割/下架时间")
+                    delivery_reached = True
+                elif remaining_ms < buffer_ms:
+                    triggers.append("delivery_within_buffer")
+                    hours_left = remaining_ms / 3_600_000.0
+                    details.append(
+                        f"距交割/下架仅剩 {hours_left:.1f} 小时（< {delisting_buffer_hours:g}h）"
+                    )
+                    delivery_reached = False
+                    notice_ref = f"exchangeInfo.deliveryDate={info.delivery_date_ms}"
+
+        if sym in external_delisting_notices:
+            triggers.append("delisting_notice")
+            details.append("命中交易所下架公告名单")
+            notice_ref = notice_ref or "external_delisting_notice"
+
+        med_vol = lagged_median_30d.get(sym)
+        if med_vol is None or med_vol < min_volume_usd:
+            triggers.append("median_30d_volume_below_min")
+            med_txt = "缺失" if med_vol is None else f"${med_vol:,.0f}"
+            details.append(f"滞后 30 日中位成交额 {med_txt} < ${min_volume_usd:,.0f}")
+
+        recent_vols = [vol_map.get((sym, d), 0.0) for d in recent_days]
+        if all(v < low_vol_threshold for v in recent_vols):
+            triggers.append("consecutive_3d_low_volume")
+            details.append(
+                f"连续 {consecutive_low_days} 个完整交易日成交额低于 ${low_vol_threshold:,.0f}"
+            )
+
+        if triggers:
+            evidence = ObjectiveExchangeEvidence(
+                status_non_trading=status_non_trading,
+                delivery_date_reached=delivery_reached,
+                delisting_announcement_ref=notice_ref,
+            )
+            alerts.append(
+                RiskTrigger(
+                    symbol=sym,
+                    triggers=tuple(triggers),
+                    detail="；".join(details),
+                    has_objective_exchange_evidence=evidence.is_verified(),
+                    evidence=evidence,
+                )
+            )
+    return alerts
+
+
+def classify_exit_execution(
+    adv_usd: float,
+    *,
+    objective_evidence: ObjectiveExchangeEvidence | None,
+) -> Literal["ordinary_trade", "exchange_settlement"]:
+    """Classify an exit trade per Decision 0046 §3 + Model B Round-26 §2 #2.
+
+    An exit may be booked as `exchange_settlement` ONLY when BOTH:
+      1. Secondary-market lagged volume is zero (`adv_usd <= 0.0`), AND
+      2. Verifiable objective exchange evidence confirms a delisting/settlement event.
+    Zero-volume exits WITHOUT objective exchange evidence MUST stay `ordinary_trade`
+    so the 5% ADV cap and `0.0` breach tolerance cannot be bypassed.
+    """
+    if not math.isfinite(adv_usd) or adv_usd < 0.0:
+        raise ValueError(f"adv_usd 必须是非负有限数字，收到 {adv_usd}")
+    if adv_usd == 0.0 and objective_evidence is not None and objective_evidence.is_verified():
+        return "exchange_settlement"
+    return "ordinary_trade"
+
+
+# --- Dual-track daily shadow step --------------------------------------------
+
+
+def _mark_and_drift(
+    prev_weights: dict[str, float],
+    prev_prices: dict[str, float],
+    curr_prices: dict[str, float],
+    settled_funding: dict[str, float],
+    prev_equity: float,
+) -> tuple[float, float, dict[str, float], float]:
+    """Compute daily gross return, funding return, drifted weights, and new equity index."""
+    if not prev_weights:
+        return 0.0, 0.0, {}, prev_equity
+    gross = 0.0
+    carry = 0.0
+    rets: dict[str, float] = {}
+    for sym, w in sorted(prev_weights.items()):
+        p0 = prev_prices.get(sym)
+        p1 = curr_prices.get(sym)
+        r = (p1 / p0 - 1.0) if (p0 and p1 and p0 > 0 and p1 > 0) else 0.0
+        rets[sym] = r
+        gross += w * r
+        carry += w * settled_funding.get(sym, 0.0)
+    denom = 1.0 + gross + carry
+    if denom <= 0.0:
+        raise ValueError(f"影子组合单日净值归零或为负（1 + 收益 = {denom} <= 0）")
+    drifted = {
+        sym: w * (1.0 + rets[sym]) / denom
+        for sym, w in sorted(prev_weights.items())
+        if abs(w) > 1e-15
+    }
+    return gross, carry, drifted, prev_equity * denom
+
+
+def _renormalize_long_short(weights: dict[str, float]) -> dict[str, float]:
+    """Keep dollar-neutral gross=1.0 (+0.5 long, -0.5 short) after excluding flagged names."""
+    longs = sorted(s for s, w in weights.items() if w > 0.0)
+    shorts = sorted(s for s, w in weights.items() if w < 0.0)
+    if not longs or not shorts:
+        return {}
+    out: dict[str, float] = {}
+    w_long = 0.5 / len(longs)
+    w_short = -0.5 / len(shorts)
+    for sym in longs:
+        out[sym] = w_long
+    for sym in shorts:
+        out[sym] = w_short
+    return out
+
+
+def _build_trades(
+    drifted: dict[str, float],
+    target: dict[str, float],
+    *,
+    reason_by_symbol: dict[str, str],
+    default_reason: str,
+    lagged_median_30d: dict[str, float],
+    prev_day_volume: dict[str, float],
+    alert_map: dict[str, RiskTrigger],
+    book_tickers: dict[str, BookQuote],
+    depth_snapshots: dict[str, DepthSnapshot],
+) -> tuple[list[TradeRecord], int]:
+    trades: list[TradeRecord] = []
+    settlement_count = 0
+    for sym in sorted(set(drifted) | set(target)):
+        w0 = drifted.get(sym, 0.0)
+        w1 = target.get(sym, 0.0)
+        dw = abs(w1 - w0)
+        if dw <= 1e-12:
+            continue
+        is_exit = abs(w1) <= 1e-15 and abs(w0) > 1e-15
+        alert = alert_map.get(sym)
+        # Treat market volume as zero ONLY if BOTH lagged 30d median AND yesterday's volume are 0.
+        effective_adv = max(lagged_median_30d.get(sym, 0.0), prev_day_volume.get(sym, 0.0))
+        if is_exit:
+            exec_class = classify_exit_execution(
+                effective_adv, objective_evidence=alert.evidence if alert is not None else None
+            )
+        else:
+            exec_class = "ordinary_trade"
+        if exec_class == "exchange_settlement":
+            settlement_count += 1
+        quote = book_tickers.get(sym)
+        depth = depth_snapshots.get(sym)
+        half_bps = (
+            depth.top_half_spread_bps
+            if (depth is not None and depth.top_half_spread_bps is not None)
+            else (quote.half_spread_bps if quote is not None else None)
+        )
+        sweep_10k = depth.sweep_half_spread_bps.get("10000") if depth is not None else None
+        ev_dict = (
+            asdict(alert.evidence)
+            if (alert is not None and alert.has_objective_exchange_evidence)
+            else None
+        )
+        trades.append(
+            TradeRecord(
+                symbol=sym,
+                prev_weight=rounded(w0) or 0.0,
+                target_weight=rounded(w1) or 0.0,
+                weight_delta=rounded(dw) or 0.0,
+                reason=reason_by_symbol.get(sym, default_reason),
+                execution_class=exec_class,
+                half_spread_bps=half_bps,
+                sweep_10k_half_spread_bps=sweep_10k,
+                bid_depth_20_usd=depth.bid_depth_usd if depth is not None else None,
+                ask_depth_20_usd=depth.ask_depth_usd if depth is not None else None,
+                objective_evidence=ev_dict,
+            )
+        )
+    return trades, settlement_count
+
+
+def step_dual_track_shadow(
+    prev_record: dict[str, object] | None,
+    *,
+    as_of_utc: datetime,
+    is_rebalance_day: bool,
+    code_commit: str,
+    frozen_signal_weights: dict[str, float],
+    contracts: dict[str, ContractStatus],
+    daily_quote_volume: pl.DataFrame,
+    lagged_median_30d: dict[str, float],
+    curr_prices: dict[str, float],
+    settled_funding: dict[str, float],
+    book_tickers: dict[str, BookQuote],
+    depth_snapshots: dict[str, DepthSnapshot],
+    input_manifests: dict[str, str],
+    external_delisting_notices: set[str] = frozenset(),
+) -> dict[str, object]:
+    """Advance both `frozen_t0006` and `risk_controlled` tracks by one shadow day."""
+    prev_hash = str(prev_record["hash"]) if prev_record is not None else GENESIS_HASH
+    prev_prices: dict[str, float] = (
+        {k: float(v) for k, v in prev_record.get("mark_prices", {}).items()}  # type: ignore[union-attr]
+        if prev_record is not None
+        else {}
+    )
+    prev_frozen_w: dict[str, float] = (
+        {k: float(v) for k, v in prev_record["frozen_t0006"]["weights"].items()}  # type: ignore[index,union-attr]
+        if prev_record is not None
+        else {}
+    )
+    prev_frozen_eq = (
+        float(prev_record["frozen_t0006"]["equity_index"])  # type: ignore[index]
+        if prev_record is not None
+        else 1.0
+    )
+    prev_rc_w: dict[str, float] = (
+        {k: float(v) for k, v in prev_record["risk_controlled"]["weights"].items()}  # type: ignore[index,union-attr]
+        if prev_record is not None
+        else {}
+    )
+    prev_rc_eq = (
+        float(prev_record["risk_controlled"]["equity_index"])  # type: ignore[index]
+        if prev_record is not None
+        else 1.0
+    )
+
+    yesterday_day = datetime(as_of_utc.year, as_of_utc.month, as_of_utc.day, tzinfo=UTC) - DAY
+    prev_day_volume: dict[str, float] = {}
+    if not daily_quote_volume.is_empty():
+        y_rows = daily_quote_volume.filter(pl.col("day").cast(TIME) == yesterday_day)
+        for row in y_rows.select("symbol", "volume").iter_rows(named=True):
+            prev_day_volume[str(row["symbol"])] = float(row["volume"])
+
+    # 1. Track A: Frozen T-0006 adjudication track (NEVER altered by risk control).
+    f_gross, f_carry, f_drifted, f_eq = _mark_and_drift(
+        prev_frozen_w, prev_prices, curr_prices, settled_funding, prev_frozen_eq
+    )
+    f_target = dict(frozen_signal_weights) if is_rebalance_day else dict(f_drifted)
+    f_trades, f_settle_n = _build_trades(
+        f_drifted,
+        f_target,
+        reason_by_symbol={},
+        default_reason="weekly_rebalance" if is_rebalance_day else "hold",
+        lagged_median_30d=lagged_median_30d,
+        prev_day_volume=prev_day_volume,
+        alert_map={},
+        book_tickers=book_tickers,
+        depth_snapshots=depth_snapshots,
+    )
+    frozen_snap = TrackSnapshot(
+        track_name="frozen_t0006",
+        weights={k: rounded(v) or 0.0 for k, v in sorted(f_target.items()) if abs(v) > 1e-15},
+        daily_gross_return=rounded(f_gross) or 0.0,
+        daily_funding_return=rounded(f_carry) or 0.0,
+        equity_index=rounded(f_eq) or 1.0,
+        trades=f_trades,
+        risk_triggers=[],
+        exchange_settlement_count=f_settle_n,
+    )
+
+    # 2. Track B: Decision 0046 §2 daily delisting/low-liquidity risk-controlled track.
+    rc_gross, rc_carry, rc_drifted, rc_eq = _mark_and_drift(
+        prev_rc_w, prev_prices, curr_prices, settled_funding, prev_rc_eq
+    )
+    symbols_to_inspect = sorted(
+        set(rc_drifted) | (set(frozen_signal_weights) if is_rebalance_day else set())
+    )
+    alerts = evaluate_daily_delisting_risk(
+        symbols_to_inspect,
+        as_of_utc=as_of_utc,
+        contracts=contracts,
+        daily_quote_volume=daily_quote_volume,
+        lagged_median_30d=lagged_median_30d,
+        external_delisting_notices=external_delisting_notices,
+    )
+    alert_map = {a.symbol: a for a in alerts}
+    reason_by_symbol: dict[str, str] = {}
+    if is_rebalance_day:
+        clean_signal = {s: w for s, w in frozen_signal_weights.items() if s not in alert_map}
+        rc_target = _renormalize_long_short(clean_signal)
+        for sym in set(rc_drifted) & set(alert_map):
+            reason_by_symbol[sym] = "risk_exit_on_rebalance:" + ",".join(alert_map[sym].triggers)
+    else:
+        rc_target = dict(rc_drifted)
+        for sym in sorted(set(rc_drifted) & set(alert_map)):
+            rc_target.pop(sym, None)
+            reason_by_symbol[sym] = "early_exit:" + ",".join(alert_map[sym].triggers)
+
+    rc_trades, rc_settle_n = _build_trades(
+        rc_drifted,
+        rc_target,
+        reason_by_symbol=reason_by_symbol,
+        default_reason="weekly_rebalance" if is_rebalance_day else "hold",
+        lagged_median_30d=lagged_median_30d,
+        prev_day_volume=prev_day_volume,
+        alert_map=alert_map,
+        book_tickers=book_tickers,
+        depth_snapshots=depth_snapshots,
+    )
+    rc_snap = TrackSnapshot(
+        track_name="risk_controlled",
+        weights={k: rounded(v) or 0.0 for k, v in sorted(rc_target.items()) if abs(v) > 1e-15},
+        daily_gross_return=rounded(rc_gross) or 0.0,
+        daily_funding_return=rounded(rc_carry) or 0.0,
+        equity_index=rounded(rc_eq) or 1.0,
+        trades=rc_trades,
+        risk_triggers=[
+            {
+                "symbol": a.symbol,
+                "triggers": list(a.triggers),
+                "detail": a.detail,
+                "has_objective_exchange_evidence": a.has_objective_exchange_evidence,
+                "evidence": asdict(a.evidence),
+            }
+            for a in alerts
+        ],
+        exchange_settlement_count=rc_settle_n,
+    )
+
+    tracked_syms = sorted(
+        set(frozen_snap.weights)
+        | set(rc_snap.weights)
+        | {t.symbol for t in frozen_snap.trades}
+        | {t.symbol for t in rc_snap.trades}
+    )
+    stored_prices = {
+        sym: rounded(curr_prices[sym])
+        for sym in tracked_syms
+        if sym in curr_prices and math.isfinite(curr_prices[sym]) and curr_prices[sym] > 0.0
+    }
+    stored_depths = {sym: asdict(depth_snapshots[sym]) for sym in sorted(depth_snapshots)}
+    stored_quotes = {sym: asdict(book_tickers[sym]) for sym in tracked_syms if sym in book_tickers}
+
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "day": as_of_utc.date().isoformat(),
+        "as_of_utc": as_of_utc.isoformat().replace("+00:00", "Z"),
+        "is_rebalance_day": is_rebalance_day,
+        "code_commit": code_commit,
+        "prev_hash": prev_hash,
+        "input_manifests": dict(sorted(input_manifests.items())),
+        "mark_prices": stored_prices,
+        "live_quotes": stored_quotes,
+        "orderbook_depths": stored_depths,
+        "frozen_t0006": asdict(frozen_snap),
+        "risk_controlled": asdict(rc_snap),
+    }
+    payload["hash"] = canonical_record_hash(payload)
+    return payload
+
+
+# --- Raw Tokyo archive readers (klines-30m & funding from GCS) ---------------
+
+
+def _load_raw_klines_30m_from_store(
+    store: Store, *, start_ms: int, end_ms: int
+) -> tuple[pl.DataFrame, int]:
+    """Read raw 30m klines from GCS (`klines-30m` & `shadow-klines-30m`) covering [start, end]."""
+    rows: list[tuple[str, int, int, float, float, float, float, float, float]] = []
+    max_close_ms = start_ms - 1
+    for dataset in ("klines-30m", "shadow-klines-30m"):
+        prefix = f"{api.RAW_PREFIX}{dataset}/"
+        for key in sorted(store.keys(prefix)):
+            if not key.endswith(".jsonl.gz"):
+                continue
+            m = api._WINDOW_KEY.search(key)
+            if m:
+                w_start = api._from_stamp(m.group(1))
+                w_end = api._from_stamp(m.group(2)) - 1
+                if w_end < start_ms or w_start > end_ms:
+                    continue
+            with gzip.GzipFile(fileobj=io.BytesIO(store.get(key))) as gz:
+                for raw_line in gz:
+                    rec = json.loads(raw_line)
+                    if rec.get("status") != 200:
+                        continue
+                    sym = str(rec.get("params", {}).get("symbol", ""))
+                    if not sym:
+                        continue
+                    for bar in json.loads(rec["body"]):
+                        open_t = int(bar[0])
+                        close_t = int(bar[6])
+                        if open_t < start_ms or close_t > end_ms:
+                            continue
+                        rows.append(
+                            (
+                                sym,
+                                open_t,
+                                close_t,
+                                float(bar[1]),
+                                float(bar[2]),
+                                float(bar[3]),
+                                float(bar[4]),
+                                float(bar[5]),
+                                float(bar[7]),
+                            )
+                        )
+                        if close_t > max_close_ms:
+                            max_close_ms = close_t
+    if not rows:
+        return (
+            pl.DataFrame(
+                schema={
+                    "symbol": pl.String,
+                    "open_time": TIME,
+                    "close_time": TIME,
+                    "open": pl.Float64,
+                    "high": pl.Float64,
+                    "low": pl.Float64,
+                    "close": pl.Float64,
+                    "volume": pl.Float64,
+                    "quote_volume": pl.Float64,
+                }
+            ),
+            max_close_ms,
+        )
+    df = pl.DataFrame(
+        rows,
+        orient="row",
+        schema={
+            "symbol": pl.String,
+            "open_ms": pl.Int64,
+            "close_ms": pl.Int64,
+            "open": pl.Float64,
+            "high": pl.Float64,
+            "low": pl.Float64,
+            "close": pl.Float64,
+            "volume": pl.Float64,
+            "quote_volume": pl.Float64,
+        },
+    ).select(
+        "symbol",
+        pl.from_epoch("open_ms", time_unit="ms").dt.replace_time_zone("UTC").alias("open_time"),
+        pl.from_epoch("close_ms", time_unit="ms").dt.replace_time_zone("UTC").alias("close_time"),
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "quote_volume",
+    )
+    return df, max_close_ms
+
+
+def _infer_funding_intervals(raw_rows: list[tuple[str, int, float]]) -> pl.DataFrame:
+    """Convert raw `(symbol, fundingTime_ms, fundingRate)` into `sqp` funding table."""
+    schema = {
+        "symbol": pl.String,
+        "calc_time": TIME,
+        "knowable_time": TIME,
+        "funding_interval_hours": pl.Int64,
+        "funding_rate": pl.Float64,
+    }
+    if not raw_rows:
+        return pl.DataFrame(schema=schema)
+    by_sym: dict[str, dict[int, float]] = {}
+    for sym, t_ms, rate in raw_rows:
+        if math.isfinite(rate):
+            by_sym.setdefault(sym, {})[t_ms] = rate
+    typed: list[tuple[str, int, int, float]] = []
+    for sym, tmap in sorted(by_sym.items()):
+        times = sorted(tmap)
+        prev_t: int | None = None
+        for t_ms in times:
+            interval_h = 8
+            if prev_t is not None:
+                diff_h = round((t_ms - prev_t) / 3_600_000)
+                if diff_h in _VALID_FUNDING_INTERVALS:
+                    interval_h = int(diff_h)
+            typed.append((sym, t_ms, interval_h, tmap[t_ms]))
+            prev_t = t_ms
+    return pl.DataFrame(
+        typed,
+        orient="row",
+        schema={
+            "symbol": pl.String,
+            "calc_ms": pl.Int64,
+            "funding_interval_hours": pl.Int64,
+            "funding_rate": pl.Float64,
+        },
+    ).select(
+        "symbol",
+        pl.from_epoch("calc_ms", time_unit="ms").dt.replace_time_zone("UTC").alias("calc_time"),
+        pl.from_epoch("calc_ms", time_unit="ms").dt.replace_time_zone("UTC").alias("knowable_time"),
+        "funding_interval_hours",
+        "funding_rate",
+    )
+
+
+def _load_raw_funding_from_store(
+    store: Store, *, start_ms: int, end_ms: int
+) -> tuple[list[tuple[str, int, float]], int]:
+    rows: list[tuple[str, int, float]] = []
+    max_t = start_ms - 1
+    for dataset in ("funding", "shadow-funding"):
+        prefix = f"{api.RAW_PREFIX}{dataset}/"
+        for key in sorted(store.keys(prefix)):
+            if not key.endswith(".jsonl.gz"):
+                continue
+            m = api._WINDOW_KEY.search(key)
+            if m:
+                w_start = api._from_stamp(m.group(1))
+                w_end = api._from_stamp(m.group(2)) - 1
+                if w_end < start_ms or w_start > end_ms:
+                    continue
+            with gzip.GzipFile(fileobj=io.BytesIO(store.get(key))) as gz:
+                for raw_line in gz:
+                    rec = json.loads(raw_line)
+                    if rec.get("status") != 200:
+                        continue
+                    for item in json.loads(rec["body"]):
+                        t_ms = int(item["fundingTime"])
+                        if t_ms < start_ms or t_ms > end_ms:
+                            continue
+                        rows.append((str(item["symbol"]), t_ms, float(item["fundingRate"])))
+                        if t_ms > max_t:
+                            max_t = t_ms
+    return rows, max_t
+
+
+def _parse_lines_to_klines_df(lines_bytes: bytes) -> pl.DataFrame:
+    rows: list[tuple[str, int, int, float, float, float, float, float, float]] = []
+    with gzip.GzipFile(fileobj=io.BytesIO(lines_bytes)) as gz:
+        for raw_line in gz:
+            rec = json.loads(raw_line)
+            if rec.get("status") != 200:
+                continue
+            sym = str(rec.get("params", {}).get("symbol", ""))
+            if not sym:
+                continue
+            for bar in json.loads(rec["body"]):
+                rows.append(
+                    (
+                        sym,
+                        int(bar[0]),
+                        int(bar[6]),
+                        float(bar[1]),
+                        float(bar[2]),
+                        float(bar[3]),
+                        float(bar[4]),
+                        float(bar[5]),
+                        float(bar[7]),
+                    )
+                )
+    if not rows:
+        return pl.DataFrame(
+            schema={
+                "symbol": pl.String,
+                "open_time": TIME,
+                "close_time": TIME,
+                "open": pl.Float64,
+                "high": pl.Float64,
+                "low": pl.Float64,
+                "close": pl.Float64,
+                "volume": pl.Float64,
+                "quote_volume": pl.Float64,
+            }
+        )
+    return pl.DataFrame(
+        rows,
+        orient="row",
+        schema={
+            "symbol": pl.String,
+            "open_ms": pl.Int64,
+            "close_ms": pl.Int64,
+            "open": pl.Float64,
+            "high": pl.Float64,
+            "low": pl.Float64,
+            "close": pl.Float64,
+            "volume": pl.Float64,
+            "quote_volume": pl.Float64,
+        },
+    ).select(
+        "symbol",
+        pl.from_epoch("open_ms", time_unit="ms").dt.replace_time_zone("UTC").alias("open_time"),
+        pl.from_epoch("close_ms", time_unit="ms").dt.replace_time_zone("UTC").alias("close_time"),
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "quote_volume",
+    )
+
+
+def _parse_lines_to_funding_rows(lines_bytes: bytes) -> list[tuple[str, int, float]]:
+    rows: list[tuple[str, int, float]] = []
+    with gzip.GzipFile(fileobj=io.BytesIO(lines_bytes)) as gz:
+        for raw_line in gz:
+            rec = json.loads(raw_line)
+            if rec.get("status") != 200:
+                continue
+            for item in json.loads(rec["body"]):
+                rows.append(
+                    (str(item["symbol"]), int(item["fundingTime"]), float(item["fundingRate"]))
+                )
+    return rows
+
+
+def load_shadow_history(store: Store) -> list[dict[str, object]]:
+    """Load and SHA-256-verify all prior daily shadow records from append-only storage."""
+    day_keys = sorted(k for k in store.keys(SHADOW_DAYS_PREFIX) if _DAY_KEY.match(k))
+    records = [json.loads(store.get(k)) for k in day_keys]
+    verify_shadow_chain(records)
+    return records
+
+
+# --- Live daily shadow runner (runs in Tokyo `asia-northeast1`) --------------
+
+
+def run_daily_shadow(
+    client: api.Client,
+    store: Store,
+    *,
+    now_ms: int,
+    limit_bytes: int,
+    code_commit: str = "",
+    external_delisting_notices: set[str] = frozenset(),
+    depth_limit: int = DEFAULT_DEPTH_LIMIT,
+) -> ShadowRunSummary:
+    """Execute one daily G5 shadow cycle in Tokyo and append create-only records to GCS."""
+    as_of_utc = datetime.fromtimestamp(now_ms / 1000, UTC)
+    day_utc = as_of_utc.date()
+    day_str = day_utc.isoformat()
+    record_key = f"{SHADOW_DAYS_PREFIX}{day_str}.json"
+
+    # Fail closed if prior hash chain was tampered; idempotent return if today already ran.
+    prior_records = load_shadow_history(store)
+    if store.exists(record_key):
+        existing = json.loads(store.get(record_key))
+        return ShadowRunSummary(
+            day=day_str,
+            is_rebalance_day=bool(existing["is_rebalance_day"]),
+            code_commit=str(existing.get("code_commit", "")),
+            record_key=record_key,
+            record_hash=str(existing["hash"]),
+            prev_hash=str(existing["prev_hash"]),
+            symbols_total=0,
+            frozen_holdings=len(existing["frozen_t0006"]["weights"]),
+            risk_controlled_holdings=len(existing["risk_controlled"]["weights"]),
+            risk_alert_count=len(existing["risk_controlled"]["risk_triggers"]),
+            depth_symbols_recorded=len(existing.get("orderbook_depths", {})),
+            depth_refused=0,
+            already_existed=True,
+        )
+
+    status = api.probe(client)
+    if status != 200:
+        raise api.Unreachable(str(status))
+
+    run_stamp = api.stamp(now_ms, "%Y%m%dT%H%M%SZ")
+    writer = api.Writer(store, run_stamp, limit_bytes, sum(store.sizes().values()), code_commit)
+    raw_report = api.Report()
+    input_manifests: dict[str, str] = {}
+    warnings: list[str] = []
+
+    # 1. Live public `exchangeInfo` & full-market `bookTicker` (2 requests total).
+    fetched_at = as_of_utc.isoformat(timespec="seconds").replace("+00:00", "Z")
+    ex_reply = client.call("general", "/fapi/v1/exchangeInfo", {})
+    if ex_reply.status != 200:
+        raise api.NotFinal(f"/fapi/v1/exchangeInfo：{ex_reply.status}")
+    ex_key = f"{api.RAW_PREFIX}shadow-exchange-info/{run_stamp}.jsonl.gz"
+    ex_lines = api.Lines.of([api._line("/fapi/v1/exchangeInfo", {}, ex_reply, fetched_at)])
+    writer.write("shadow-exchange-info", ex_key, ex_lines, {}, raw_report)
+    if store.exists(api.manifest_key(ex_key)):
+        input_manifests[ex_key] = json.loads(store.get(api.manifest_key(ex_key)))["sha256"]
+
+    bt_reply, bt_lines = api.fetch_book_ticker(client, now=lambda: fetched_at)
+    bt_key = f"{api.RAW_PREFIX}shadow-book-ticker/{run_stamp}.jsonl.gz"
+    writer.write("shadow-book-ticker", bt_key, bt_lines, {}, raw_report)
+    if store.exists(api.manifest_key(bt_key)):
+        input_manifests[bt_key] = json.loads(store.get(api.manifest_key(bt_key)))["sha256"]
+
+    contracts = parse_exchange_info(ex_reply.body)
+    book_tickers = parse_book_ticker(bt_reply.body, fetched_at=fetched_at)
+    symbols = sorted(contracts)
+
+    # 2. Trailing 35d klines-30m & funding up to `day_utc 00:00:00Z` (GCS + Tokyo API tail).
+    day_open_utc = datetime(day_utc.year, day_utc.month, day_utc.day, tzinfo=UTC)
+    rebalance_utc = rebalance_timestamp_for_day(day_utc)
+    day_end_ms = int(day_open_utc.timestamp() * 1000) - 1  # yesterday 23:59:59.999Z
+    funding_end_ms = int(day_open_utc.timestamp() * 1000)  # include 00:00:00Z settlement
+    lookback_start_ms = int(
+        (day_open_utc - timedelta(days=HISTORY_LOOKBACK_DAYS)).timestamp() * 1000
+    )
+
+    k30_df, k30_max_ms = _load_raw_klines_30m_from_store(
+        store, start_ms=lookback_start_ms, end_ms=day_end_ms
+    )
+    if k30_max_ms < day_end_ms:
+        tail_start = max(lookback_start_ms, k30_max_ms + 1)
+        # Align start to an exact hour boundary for clean window filenames.
+        tail_start -= tail_start % api.HOUR_MS
+        tail_window = api.Window(tail_start, day_end_ms)
+        k_hist = api.HISTORIES[0]  # klines-30m
+        k_lines, _ = api.fetch_per_symbol(
+            client,
+            k_hist.group,
+            k_hist.path,
+            k_hist.fixed,
+            api.pieces(tail_window, k_hist),
+            symbols,
+            k_hist.time_of,
+        )
+        k_key = (
+            f"{api.RAW_PREFIX}shadow-klines-30m/"
+            f"{api.stamp(tail_window.start)}_{api.stamp(tail_window.end + 1)}.jsonl.gz"
+        )
+        writer.write(
+            "shadow-klines-30m",
+            k_key,
+            k_lines,
+            {"window": {"start": tail_window.start, "end": tail_window.end}},
+            raw_report,
+        )
+        if store.exists(k_key):
+            tail_df = _parse_lines_to_klines_df(store.get(k_key))
+            k30_df = (
+                pl.concat([k30_df, tail_df], how="vertical") if not tail_df.is_empty() else k30_df
+            )
+            if store.exists(api.manifest_key(k_key)):
+                input_manifests[k_key] = json.loads(store.get(api.manifest_key(k_key)))["sha256"]
+
+    fund_rows, fund_max_ms = _load_raw_funding_from_store(
+        store, start_ms=lookback_start_ms, end_ms=funding_end_ms
+    )
+    if fund_max_ms < funding_end_ms:
+        f_start = max(lookback_start_ms, fund_max_ms + 1)
+        f_start -= f_start % api.HOUR_MS
+        f_end_aligned = funding_end_ms + api.HOUR_MS - 1  # end of 00:00 hour for clean window
+        f_window = api.Window(f_start, funding_end_ms)
+        f_lines, _ = api.fetch_funding(client, f_window, symbols)
+        f_key = (
+            f"{api.RAW_PREFIX}shadow-funding/"
+            f"{api.stamp(f_window.start)}_{api.stamp(f_end_aligned + 1)}.jsonl.gz"
+        )
+        writer.write(
+            "shadow-funding",
+            f_key,
+            f_lines,
+            {"window": {"start": f_window.start, "end": f_window.end}},
+            raw_report,
+        )
+        if store.exists(f_key):
+            fund_rows.extend(_parse_lines_to_funding_rows(store.get(f_key)))
+            if store.exists(api.manifest_key(f_key)):
+                input_manifests[f_key] = json.loads(store.get(api.manifest_key(f_key)))["sha256"]
+
+    klines_1h = combine_30m_to_1h_klines(k30_df)
+    funding_df = _infer_funding_intervals(fund_rows)
+    daily_vol = daily_quote_volume_table(klines_1h, as_of_utc=rebalance_utc)
+    lagged_med = lagged_median_volume_at_day(daily_vol, day_utc)
+
+    # 3. Frozen T-0006 signal on rebalance days + daily delisting risk check.
+    is_reb = is_h0009_rebalance_day(day_utc)
+    frozen_weights = (
+        compute_h0009_frozen_weights(klines_1h, funding_df, rebalance_utc) if is_reb else {}
+    )
+    prev_record = prior_records[-1] if prior_records else None
+    prev_frozen_syms = set(prev_record["frozen_t0006"]["weights"]) if prev_record else set()  # type: ignore[index,arg-type]
+    prev_rc_syms = set(prev_record["risk_controlled"]["weights"]) if prev_record else set()  # type: ignore[index,arg-type]
+
+    # Pre-check risk triggers to know which symbols need live top-20 orderbook depth today.
+    pre_alerts = evaluate_daily_delisting_risk(
+        sorted(prev_rc_syms | (set(frozen_weights) if is_reb else set())),
+        as_of_utc=as_of_utc,
+        contracts=contracts,
+        daily_quote_volume=daily_vol,
+        lagged_median_30d=lagged_med,
+        external_delisting_notices=external_delisting_notices,
+    )
+    depth_targets = sorted(
+        (prev_frozen_syms | prev_rc_syms | set(frozen_weights))
+        if is_reb
+        else {a.symbol for a in pre_alerts}
+    )
+
+    depth_snapshots: dict[str, DepthSnapshot] = {}
+    depth_refused = 0
+    if depth_targets:
+        d_lines, d_bodies, depth_refused = api.fetch_orderbook_depth(
+            client, depth_targets, limit=depth_limit, now=lambda: fetched_at
+        )
+        d_key = f"{api.RAW_PREFIX}shadow-orderbook-depth/{run_stamp}.jsonl.gz"
+        writer.write(
+            "shadow-orderbook-depth",
+            d_key,
+            d_lines,
+            {"symbols": len(depth_targets), "limit": depth_limit, "refused": depth_refused},
+            raw_report,
+        )
+        if store.exists(api.manifest_key(d_key)):
+            input_manifests[d_key] = json.loads(store.get(api.manifest_key(d_key)))["sha256"]
+        for sym, raw_body in d_bodies.items():
+            depth_snapshots[sym] = parse_orderbook_depth(sym, raw_body, fetched_at=fetched_at)
+
+    # 4. Mark prices & settled funding over (prev_as_of, rebalance_utc].
+    mark_prices: dict[str, float] = {}
+    if not klines_1h.is_empty():
+        p_df = prices_at(klines_1h, [rebalance_utc], max_staleness=HOUR)
+        for row in p_df.iter_rows(named=True):
+            mark_prices[str(row["symbol"])] = float(row["price"])
+    for sym, quote in book_tickers.items():
+        if sym not in mark_prices and quote.valid and quote.mid_price is not None:
+            mark_prices[sym] = quote.mid_price
+
+    settled_funding: dict[str, float] = {}
+    if prev_record is not None and not funding_df.is_empty():
+        prev_day_dt = datetime.fromisoformat(f"{prev_record['day']}T00:00:00+00:00")
+        curr_day_dt = day_open_utc
+        period_fund = funding_df.filter(
+            (pl.col("calc_time") > prev_day_dt) & (pl.col("calc_time") <= curr_day_dt)
+        )
+        if not period_fund.is_empty():
+            agg = period_fund.group_by("symbol").agg((-pl.col("funding_rate").sum()).alias("carry"))
+            for row in agg.iter_rows(named=True):
+                settled_funding[str(row["symbol"])] = float(row["carry"])
+
+    # 5. Advance dual-track shadow state and persist append-only JSON record.
+    day_record = step_dual_track_shadow(
+        prev_record,
+        as_of_utc=as_of_utc,
+        is_rebalance_day=is_reb,
+        code_commit=code_commit,
+        frozen_signal_weights=frozen_weights,
+        contracts=contracts,
+        daily_quote_volume=daily_vol,
+        lagged_median_30d=lagged_med,
+        curr_prices=mark_prices,
+        settled_funding=settled_funding,
+        book_tickers=book_tickers,
+        depth_snapshots=depth_snapshots,
+        input_manifests=input_manifests,
+        external_delisting_notices=external_delisting_notices,
+    )
+    record_bytes = json.dumps(day_record, sort_keys=True, ensure_ascii=False, indent=2).encode(
+        "utf-8"
+    )
+    if writer.total_bytes + len(record_bytes) > limit_bytes:
+        raise RuntimeError("写入影子记录将超出存储桶上限，已中止")
+    try:
+        store.put(record_key, record_bytes, content_type="application/json")
+    except ObjectExists:
+        return ShadowRunSummary(
+            day=day_str,
+            is_rebalance_day=is_reb,
+            code_commit=code_commit,
+            record_key=record_key,
+            record_hash=str(day_record["hash"]),
+            prev_hash=str(day_record["prev_hash"]),
+            symbols_total=len(symbols),
+            frozen_holdings=len(day_record["frozen_t0006"]["weights"]),  # type: ignore[index,arg-type]
+            risk_controlled_holdings=len(day_record["risk_controlled"]["weights"]),  # type: ignore[index,arg-type]
+            risk_alert_count=len(day_record["risk_controlled"]["risk_triggers"]),  # type: ignore[index,arg-type]
+            depth_symbols_recorded=len(depth_snapshots),
+            depth_refused=depth_refused,
+            already_existed=True,
+        )
+    if raw_report.failed:
+        warnings.extend(raw_report.failed)
+
+    return ShadowRunSummary(
+        day=day_str,
+        is_rebalance_day=is_reb,
+        code_commit=code_commit,
+        record_key=record_key,
+        record_hash=str(day_record["hash"]),
+        prev_hash=str(day_record["prev_hash"]),
+        symbols_total=len(symbols),
+        frozen_holdings=len(day_record["frozen_t0006"]["weights"]),  # type: ignore[index,arg-type]
+        risk_controlled_holdings=len(day_record["risk_controlled"]["weights"]),  # type: ignore[index,arg-type]
+        risk_alert_count=len(day_record["risk_controlled"]["risk_triggers"]),  # type: ignore[index,arg-type]
+        depth_symbols_recorded=len(depth_snapshots),
+        depth_refused=depth_refused,
+        raw_written=tuple(raw_report.written),
+        warnings=tuple(warnings),
+    )
+
+
+# --- Post-hoc Binance Vision `bookDepth` cross-verification (Decision 0046 §5)
+
+
+def parse_vision_book_depth_csv(csv_bytes: bytes) -> dict[datetime, dict[int, float]]:
+    """Parse a Binance Vision daily `bookDepth` CSV (`timestamp,percentage,depth,notional`).
+
+    Returns `{timestamp_utc: {percentage_int: notional_usd}}` for percentage bands
+    (typically `-5..-1` bids and `+1..+5` asks).
+    """
+    text = csv_bytes.decode("utf-8", errors="replace")
+    reader = csv.reader(io.StringIO(text))
+    by_ts: dict[datetime, dict[int, float]] = {}
+    for row in reader:
+        if len(row) < 4:
+            continue
+        ts_raw = row[0].strip()
+        if not ts_raw or ts_raw.lower() == "timestamp":
+            continue
+        try:
+            ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=UTC)
+            pct = round(float(row[1]))
+            notional = float(row[3])
+        except ValueError:
+            continue
+        if math.isfinite(notional) and notional >= 0.0:
+            by_ts.setdefault(ts, {})[pct] = notional
+    return by_ts
+
+
+def _extract_single_csv_from_zip(zip_bytes: bytes) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        names = zf.namelist()
+        if len(names) != 1:
+            raise ValueError(f"bookDepth 归档应只含 1 个 CSV，实际 {len(names)} 个")
+        return zf.read(names[0])
+
+
+def verify_depth_against_vision(
+    tokyo_depths: dict[str, DepthSnapshot],
+    vision_csv_by_symbol: dict[str, bytes | None],
+    *,
+    day_str: str,
+    max_time_gap_minutes: float = 15.0,
+) -> list[DepthCrossCheck]:
+    """Cross-verify Tokyo live top-20 depth against Binance Vision daily `bookDepth` CSVs."""
+    results: list[DepthCrossCheck] = []
+    for sym in sorted(tokyo_depths):
+        snap = tokyo_depths[sym]
+        target_ts = datetime.fromisoformat(snap.fetched_at.replace("Z", "+00:00"))
+        csv_bytes = vision_csv_by_symbol.get(sym)
+        if csv_bytes is None:
+            results.append(
+                DepthCrossCheck(
+                    symbol=sym,
+                    day=day_str,
+                    tokyo_fetched_at=snap.fetched_at,
+                    vision_nearest_ts=None,
+                    time_gap_minutes=None,
+                    tokyo_bid_depth_usd=snap.bid_depth_usd,
+                    tokyo_ask_depth_usd=snap.ask_depth_usd,
+                    vision_bid_1pct_notional_usd=None,
+                    vision_ask_1pct_notional_usd=None,
+                    status="missing_vision_archive",
+                    detail="Binance Vision 公开归档中缺少该合约当日 bookDepth 文件",
+                )
+            )
+            continue
+        parsed = parse_vision_book_depth_csv(csv_bytes)
+        if not parsed:
+            results.append(
+                DepthCrossCheck(
+                    symbol=sym,
+                    day=day_str,
+                    tokyo_fetched_at=snap.fetched_at,
+                    vision_nearest_ts=None,
+                    time_gap_minutes=None,
+                    tokyo_bid_depth_usd=snap.bid_depth_usd,
+                    tokyo_ask_depth_usd=snap.ask_depth_usd,
+                    vision_bid_1pct_notional_usd=None,
+                    vision_ask_1pct_notional_usd=None,
+                    status="parse_error",
+                    detail="bookDepth CSV 未解析到任何有效深度行",
+                )
+            )
+            continue
+        nearest_ts = min(parsed, key=lambda ts: abs((ts - target_ts).total_seconds()))
+        gap_min = abs((nearest_ts - target_ts).total_seconds()) / 60.0
+        bands = parsed[nearest_ts]
+        v_bid_1 = bands.get(-1)
+        v_ask_1 = bands.get(1)
+        if gap_min > max_time_gap_minutes:
+            status: Literal["ok", "stale_timestamp", "missing_vision_archive", "parse_error"] = (
+                "stale_timestamp"
+            )
+            detail = (
+                f"最近公开深度快照相差 {gap_min:.1f} 分钟（超过 {max_time_gap_minutes:g} 分钟阈值）"
+            )
+        else:
+            status = "ok"
+            detail = "东京实测盘口与 Binance Vision bookDepth 时间对齐核验通过"
+        results.append(
+            DepthCrossCheck(
+                symbol=sym,
+                day=day_str,
+                tokyo_fetched_at=snap.fetched_at,
+                vision_nearest_ts=nearest_ts.isoformat().replace("+00:00", "Z"),
+                time_gap_minutes=rounded(gap_min),
+                tokyo_bid_depth_usd=snap.bid_depth_usd,
+                tokyo_ask_depth_usd=snap.ask_depth_usd,
+                vision_bid_1pct_notional_usd=rounded(v_bid_1) if v_bid_1 is not None else None,
+                vision_ask_1pct_notional_usd=rounded(v_ask_1) if v_ask_1 is not None else None,
+                status=status,
+                detail=detail,
+            )
+        )
+    return results
+
+
+def verify_shadow_day_against_vision(
+    store: Store,
+    day_str: str,
+    *,
+    fetch: vision.Fetch | None = None,
+    max_time_gap_minutes: float = 15.0,
+) -> tuple[list[DepthCrossCheck], str]:
+    """Download public Vision `bookDepth` zips for `day_str` and verify Tokyo snapshots."""
+    fetcher = vision.http_get if fetch is None else fetch
+    record_key = f"{SHADOW_DAYS_PREFIX}{day_str}.json"
+    if not store.exists(record_key):
+        raise FileNotFoundError(f"找不到 {day_str} 的影子记录：{record_key}")
+    record = json.loads(store.get(record_key))
+    raw_depths = record.get("orderbook_depths", {})
+    tokyo_depths = {sym: DepthSnapshot(**vals) for sym, vals in raw_depths.items()}
+    vision_csvs: dict[str, bytes | None] = {}
+    for sym in sorted(tokyo_depths):
+        url = VISION_BOOK_DEPTH_URL.format(symbol=sym, day=day_str)
+        try:
+            zip_bytes = fetcher(url)
+            vision_csvs[sym] = _extract_single_csv_from_zip(zip_bytes)
+        except Exception:
+            vision_csvs[sym] = None
+
+    checks = verify_depth_against_vision(
+        tokyo_depths, vision_csvs, day_str=day_str, max_time_gap_minutes=max_time_gap_minutes
+    )
+    out_key = f"{SHADOW_DEPTH_CHECKS_PREFIX}{day_str}.json"
+    report_obj = {
+        "day": day_str,
+        "shadow_record_hash": record["hash"],
+        "max_time_gap_minutes": max_time_gap_minutes,
+        "checked_symbols": len(checks),
+        "ok_count": sum(1 for c in checks if c.status == "ok"),
+        "checks": [asdict(c) for c in checks],
+    }
+    payload = json.dumps(report_obj, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
+    with contextlib.suppress(ObjectExists):
+        store.put(out_key, payload, content_type="application/json")
+    return checks, out_key

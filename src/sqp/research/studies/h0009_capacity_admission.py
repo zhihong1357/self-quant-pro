@@ -331,11 +331,13 @@ def simulate_band_executions(
     max_abs_drift = 0.0
     max_portfolio_gross_drift = 0.0
     max_portfolio_net_drift = 0.0
+    max_portfolio_l1_drift = 0.0
 
     for t in active_times:
         before_map = drifted_at.pop(t, {})
         target_map = targets_by_time[t]
         actual_map: dict[str, float] = {}
+        l1_drift_t = 0.0
         for sym in sorted(set(before_map) | set(target_map)):
             w_old = before_map.get(sym, 0.0)
             w_tgt = target_map.get(sym, 0.0)
@@ -349,6 +351,7 @@ def simulate_band_executions(
                 dw = abs(w_act - w_old)
                 if t < max_next and dw > 1e-12:
                     trade_records.append((t, t, sym, dw))
+            l1_drift_t += abs(w_act - w_tgt)
             if abs(w_act) > 1e-15:
                 actual_map[sym] = w_act
                 actual_weight_rows.append((sym, t, w_act))
@@ -361,6 +364,7 @@ def simulate_band_executions(
             max_portfolio_gross_drift, abs(actual_gross_t - target_gross_t)
         )
         max_portfolio_net_drift = max(max_portfolio_net_drift, abs(actual_net_t - target_net_t))
+        max_portfolio_l1_drift = max(max_portfolio_l1_drift, l1_drift_t)
 
         gross_t = 0.0
         carry_t = 0.0
@@ -461,6 +465,7 @@ def simulate_band_executions(
         "max_abs_drift_from_target": rounded(max_abs_drift) or 0.0,
         "max_portfolio_gross_exposure_drift": rounded(max_portfolio_gross_drift) or 0.0,
         "max_portfolio_net_exposure_drift": rounded(max_portfolio_net_drift) or 0.0,
+        "max_portfolio_l1_exposure_drift": rounded(max_portfolio_l1_drift) or 0.0,
         "median_leg_adv_usd": rounded(mid_adv) or 0.0,
         "median_leg_daily_vol": rounded(mid_vol) or 0.0,
     }
@@ -505,6 +510,7 @@ def build_executions(
         "band_max_abs_drift_from_target": band_diag["max_abs_drift_from_target"],
         "band_max_portfolio_gross_exposure_drift": band_diag["max_portfolio_gross_exposure_drift"],
         "band_max_portfolio_net_exposure_drift": band_diag["max_portfolio_net_exposure_drift"],
+        "band_max_portfolio_l1_exposure_drift": band_diag["max_portfolio_l1_exposure_drift"],
         "median_leg_adv_usd": raw_diag["median_leg_adv_usd"],
         "median_leg_daily_vol": raw_diag["median_leg_daily_vol"],
     }
@@ -799,7 +805,8 @@ def evaluate(klines: pl.DataFrame, funding: pl.DataFrame, params: dict) -> Outco
             f"（总换手 {leg_diag['band_total_turnover']:.2f}，"
             f"最大单合约偏离 {leg_diag['band_max_abs_drift_from_target']:.4f}，"
             f"组合总敞口最大偏离 {leg_diag['band_max_portfolio_gross_exposure_drift']:.4f}，"
-            f"净敞口最大偏离 {leg_diag['band_max_portfolio_net_exposure_drift']:.4f}），"
+            f"净敞口最大偏离 {leg_diag['band_max_portfolio_net_exposure_drift']:.4f}，"
+            f"L1 总权重偏离 {leg_diag['band_max_portfolio_l1_exposure_drift']:.4f}），"
             f"中位单合约 30 日成交额 ${leg_diag['median_leg_adv_usd']:,.0f}，"
             f"探索集全样本实测持仓 Abdi-Ranaldo 半价差中位数估计为 {emp_spread_bps:.1f} bps"
             "（仅作压力测试参数）。"

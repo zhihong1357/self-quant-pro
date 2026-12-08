@@ -1,0 +1,69 @@
+name: shadow-depth-verify
+
+# 事后交叉核验东京区实测盘口深度与 Binance Vision 公开日频 bookDepth 归档（决策 0046 第 5 条、决策 0048）。
+# 仅访问 data.binance.vision（无美区 IP 限制，零绕过地区限制）与私有存储桶，日志不打印任何价格或深度数值（规则 3）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "要核验的 UTC 日期（YYYY-MM-DD，例如 2026-12-10；留空则核验昨天）"
+        required: false
+        default: ""
+      max_gap_minutes:
+        description: "东京采集时间与公开归档快照允许的最大时间差（分钟）"
+        required: false
+        default: "15"
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: shadow-depth-verify
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+      - name: 安装依赖
+        run: uv sync --locked
+      - name: 读取存储配置
+        id: cfg
+        run: |
+          uv run python - >> "$GITHUB_OUTPUT" <<'PY'
+          import tomllib
+          with open("config/storage.toml", "rb") as f:
+              gcp = tomllib.load(f)["gcp"]
+          print(f"provider={gcp['workload_identity_provider']}")
+          print(f"project={gcp['project_id']}")
+          PY
+      - name: 连上谷歌云（只增/只读联合身份，无密钥）
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ steps.cfg.outputs.provider }}
+          project_id: ${{ steps.cfg.outputs.project }}
+      - name: 交叉核验东京盘口与 Binance Vision bookDepth
+        env:
+          TARGET_DATE: ${{ inputs.date }}
+          MAX_GAP: ${{ inputs.max_gap_minutes }}
+        run: |
+          if [ -n "$TARGET_DATE" ] && ! [[ "$TARGET_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "日期格式必须是 YYYY-MM-DD"
+            exit 1
+          fi
+          if ! [[ "$MAX_GAP" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+            echo "max_gap_minutes 必须是正数"
+            exit 1
+          fi
+          args=(--max-gap-minutes "$MAX_GAP")
+          if [ -n "$TARGET_DATE" ]; then args+=(--date "$TARGET_DATE"); fi
+          uv run sqp shadow verify-depth "${args[@]}"

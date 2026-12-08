@@ -52,17 +52,20 @@ LOOKBACK_MS = 29 * DAY_MS
 SETTLE_MS = HOUR_MS
 USER_AGENT = "self-quant-pro-recorder (github.com/zhihong1357/self-quant-pro)"
 
-# Every path this module may call: public market data only.
+# Every path this module may call: public market data only (zero account, zero order paths).
 PATHS = frozenset(
     {
         "/fapi/v1/time",
         "/fapi/v1/exchangeInfo",
         "/fapi/v1/premiumIndex",
+        "/fapi/v1/ticker/bookTicker",
+        "/fapi/v1/depth",
         "/fapi/v1/fundingRate",
         "/fapi/v1/klines",
         "/futures/data/openInterestHist",
     }
 )
+DEPTH_LIMITS = frozenset({5, 10, 20, 50, 100, 500, 1000})
 
 # Seconds between two requests of a group, at half or less of Binance's published limits
 # (2,400 weight a minute in general; funding history 500 requests per 5 minutes;
@@ -528,10 +531,53 @@ def heal(store: Store, raw_keys: list[str], writer: Writer, report: Report) -> N
             report.failed.append(f"{dataset}：清单还是没写成，下次运行再补")
 
 
+def fetch_book_ticker(
+    client: Client,
+    now: Callable[[], str] = _now_text,
+) -> tuple[Reply, Lines]:
+    """Fetch top-of-book bid/ask quotes for all USD-M contracts in one public request."""
+    path = "/fapi/v1/ticker/bookTicker"
+    reply = client.call("general", path, {})
+    if reply.status != 200:
+        raise NotFinal(f"{path}：{_status(reply.status)}")
+    return reply, Lines.of([_line(path, {}, reply, now())])
+
+
+def fetch_orderbook_depth(
+    client: Client,
+    symbols: list[str],
+    *,
+    limit: int = 20,
+    now: Callable[[], str] = _now_text,
+) -> tuple[Lines, dict[str, bytes], int]:
+    """Fetch public top-N orderbook depth for selected contracts (Decision 0046 §5).
+
+    A final 400 answer (e.g. already delisted contract) is recorded in the raw archive
+    and counted under `refused` without aborting the remaining contracts.
+    """
+    if limit not in DEPTH_LIMITS:
+        raise ValueError(f"depth limit 必须是 {sorted(DEPTH_LIMITS)} 之一，收到 {limit}")
+    path = "/fapi/v1/depth"
+    lines = Lines()
+    bodies: dict[str, bytes] = {}
+    refused = 0
+    for symbol in sorted(set(symbols)):
+        params = {"symbol": symbol, "limit": limit}
+        reply = client.call("general", path, params)
+        lines.append(_line(path, params, reply, now()))
+        if reply.status == 400:
+            refused += 1
+            continue
+        if reply.status != 200:
+            raise NotFinal(f"{path} {symbol}：{_status(reply.status)}")
+        bodies[symbol] = reply.body
+    return lines, bodies, refused
+
+
 def record(
     client: Client, store: Store, *, now_ms: int, limit_bytes: int, code_commit: str = ""
 ) -> Report:
-    """One run: two snapshots, then every history dataset from where it stopped.
+    """One run: three snapshots, then every history dataset from where it stopped.
     `code_commit` (the commit of main that is running) goes into every manifest."""
     report = Report()
     status = probe(client)
@@ -546,6 +592,7 @@ def record(
     for dataset, path in (
         ("exchange-info", "/fapi/v1/exchangeInfo"),
         ("premium-index", "/fapi/v1/premiumIndex"),
+        ("book-ticker", "/fapi/v1/ticker/bookTicker"),
     ):
         reply = client.call("general", path, {})
         if reply.status != 200:

@@ -616,6 +616,11 @@ def test_b1_stateful_no_trade_band_execution_exact_accounting() -> None:
         diag_band["max_abs_drift_from_target"],
         abs_tol=1e-6,
     )
+    assert math.isclose(
+        diag_band["max_portfolio_l1_exposure_drift"],
+        diag_band["max_abs_drift_from_target"],
+        abs_tol=1e-6,
+    )
 
     # Check (3): realized-weight engine.portfolio_returns matches stateful variant to 1e-12.
     eng_actual = engine.portfolio_returns(actual_wts, returns, carry=carry, cost_rate=0.0)
@@ -633,6 +638,7 @@ def test_b1_stateful_no_trade_band_execution_exact_accounting() -> None:
     )
     assert diag_zero["max_portfolio_gross_exposure_drift"] == 0.0
     assert diag_zero["max_portfolio_net_exposure_drift"] == 0.0
+    assert diag_zero["max_portfolio_l1_exposure_drift"] == 0.0
     execs_raw, _, _ = h0009_capacity_admission.build_executions(
         weights, returns, carry, liq, vol_tbl, min_volume=10_000_000.0, micro_drift_band=0.01
     )
@@ -682,6 +688,11 @@ def test_b1_stateful_no_trade_band_execution_exact_accounting() -> None:
     assert diag_m["max_portfolio_gross_exposure_drift"] >= 0.0
     assert diag_m["max_portfolio_net_exposure_drift"] > 0.0
     assert diag_m["max_portfolio_net_exposure_drift"] <= 2 * 0.01 + 1e-9
+    assert diag_m["max_portfolio_l1_exposure_drift"] >= max(
+        diag_m["max_portfolio_gross_exposure_drift"],
+        diag_m["max_portfolio_net_exposure_drift"],
+    )
+    assert diag_m["max_portfolio_l1_exposure_drift"] <= 2 * 0.01 + 1e-9
     eng_m = engine.portfolio_returns(w_m, multi_r, carry=multi_c, cost_rate=0.0)
     # Period 2 flips A (+ -> -) and exits B -> enters C, so period 2 MUST execute all 3 legs!
     assert len(ex_m[2].legs) == 3
