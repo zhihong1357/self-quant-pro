@@ -88,6 +88,10 @@ SHADOW_DAYS_PREFIX = f"{SHADOW_PREFIX}days/"
 SHADOW_DEPTH_CHECKS_PREFIX = f"{SHADOW_PREFIX}depth-checks/"
 SHADOW_RECONCILE_PREFIX = f"{SHADOW_PREFIX}vision-reconcile/"
 SHADOW_SETTLEMENT_PREFIX = f"{SHADOW_PREFIX}settlement-audits/"
+SHADOW_REHEARSAL_PREFIX = f"{SHADOW_PREFIX}rehearsal/"
+SHADOW_REHEARSAL_DEPTH_CHECKS_PREFIX = f"{SHADOW_REHEARSAL_PREFIX}depth-checks/"
+SHADOW_REHEARSAL_RECONCILE_PREFIX = f"{SHADOW_REHEARSAL_PREFIX}vision-reconcile/"
+SHADOW_REHEARSAL_SETTLEMENT_PREFIX = f"{SHADOW_REHEARSAL_PREFIX}settlement-audits/"
 VISION_BOOK_DEPTH_URL = (
     "https://data.binance.vision/data/futures/um/daily/bookDepth/"
     "{symbol}/{symbol}-bookDepth-{day}.zip"
@@ -2695,9 +2699,12 @@ def verify_shadow_day_against_vision(
     agg_windows_ms: tuple[int, ...] | None = None,
     bbo_tolerance_bps: float | None = None,
     code_commit: str = "",
+    output_prefix: str = SHADOW_DEPTH_CHECKS_PREFIX,
 ) -> ShadowVerifyOutcome:
     """Download Vision `bookDepth`, `aggTrades`, and `1m klines` symbol-by-symbol (O(1) RAM)
     and verify both rebalance `orderbook_depths` and daily `live_quotes` BBO (N6c, N9, N10)."""
+    if not output_prefix.endswith("/"):
+        raise ValueError(f"核验输出前缀必须以 / 结尾，实际收到：{output_prefix!r}")
     fetcher = vision.http_get if fetch is None else fetch
     raw_commit = code_commit.strip()
     norm_commit = raw_commit if HEX40_RE.match(raw_commit) else ""
@@ -2846,7 +2853,7 @@ def verify_shadow_day_against_vision(
         "quote_bbo_checks": [asdict(c) for c in quote_bbo_checks],
     }
     payload = json.dumps(report_obj, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
-    base_key = f"{SHADOW_DEPTH_CHECKS_PREFIX}{day_str}"
+    base_key = f"{output_prefix}{day_str}"
     out_key = f"{base_key}.json"
     rev = 0
     written = False

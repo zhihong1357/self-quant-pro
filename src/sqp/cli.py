@@ -391,6 +391,7 @@ def _shadow_verify_depth(args: argparse.Namespace) -> int:
 def _shadow_settle_audit(args: argparse.Namespace) -> int:
     from datetime import date
 
+    rehearsal = bool(getattr(args, "rehearsal", False))
     factory, _ = _store_factory(args)
     try:
         code_commit = _resolve_verify_code_commit(args)
@@ -400,11 +401,13 @@ def _shadow_settle_audit(args: argparse.Namespace) -> int:
             )
         start_d = date.fromisoformat(args.start_date)
         end_d = date.fromisoformat(args.end_date)
+        if start_d > end_d:
+            raise ValueError(f"起始日期 {args.start_date} 不能晚于结束日期 {args.end_date}")
     except ValueError as exc:
         print(str(exc))
-        return 2
+        return 1 if rehearsal else 2
     span_days = (end_d - start_d).days + 1
-    if span_days < shadow_settle.DEFAULT_MIN_SETTLEMENT_DAYS:
+    if not rehearsal and span_days < shadow_settle.DEFAULT_MIN_SETTLEMENT_DAYS:
         print(
             f"G5 结算审计窗口过短（共 {span_days} 天，少于最低要求 "
             f"{shadow_settle.DEFAULT_MIN_SETTLEMENT_DAYS} 天），拒绝运行"
@@ -417,10 +420,11 @@ def _shadow_settle_audit(args: argparse.Namespace) -> int:
             end_day=args.end_date,
             code_commit=code_commit,
             min_coverage_rate=args.min_coverage,
+            rehearsal=rehearsal,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"G5 结算审计无法执行：{exc}")
-        return 2
+        return 1 if rehearsal else 2
     except Exception as exc:
         print(f"G5 结算审计失败：{type(exc).__name__}: {exc}"[:300])
         return 1
@@ -432,8 +436,9 @@ def _shadow_settle_audit(args: argparse.Namespace) -> int:
         "fallback_recorded_half_spread": "回退实测半价差",
     }
     basis_txt = basis_labels.get(outcome.tercile_grouping_basis, outcome.tercile_grouping_basis)
+    title_txt = "G5 聚合 BBO 演练审计（不作正式结算，" if rehearsal else "G5 聚合 BBO 结算审计（"
     print(
-        f"G5 聚合 BBO 结算审计（{outcome.start_day} 至 {outcome.end_day}，"
+        f"{title_txt}{outcome.start_day} 至 {outcome.end_day}，"
         f"代码 {outcome.code_commit[:12]}）：{verdict_txt}"
     )
     print(
@@ -463,6 +468,11 @@ def _shadow_settle_audit(args: argparse.Namespace) -> int:
         else f"与已有审计报告相同，未新写：{outcome.out_key}"
     )
     print(write_msg)
+    if rehearsal:
+        if outcome.passed:
+            print("演练完成（不作正式结算，退出码 3）")
+            return 3
+        return 1
     if outcome.passed:
         return 0
     has_bias_fail = (not outcome.symbol_gate_passed) or any(
@@ -475,6 +485,9 @@ def _shadow_settle_audit(args: argparse.Namespace) -> int:
 
 
 def _shadow_reconcile_vision(args: argparse.Namespace) -> int:
+    from datetime import date
+
+    rehearsal = bool(getattr(args, "rehearsal", False))
     factory, _ = _store_factory(args)
     try:
         code_commit = _resolve_verify_code_commit(args)
@@ -482,9 +495,13 @@ def _shadow_reconcile_vision(args: argparse.Namespace) -> int:
             raise ValueError(
                 "N3 Vision 对账必须显式绑定 40 位小写代码提交号（--code-commit 或 GITHUB_SHA）"
             )
+        start_d = date.fromisoformat(args.start_date)
+        end_d = date.fromisoformat(args.end_date)
+        if start_d > end_d:
+            raise ValueError(f"起始日期 {args.start_date} 不能晚于结束日期 {args.end_date}")
     except ValueError as exc:
         print(str(exc))
-        return 2
+        return 1 if rehearsal else 2
     try:
         outcome = shadow_settle.reconcile_frozen_track_with_vision(
             factory(),
@@ -492,16 +509,22 @@ def _shadow_reconcile_vision(args: argparse.Namespace) -> int:
             end_day=args.end_date,
             code_commit=code_commit,
             weight_l1_tol=args.l1_tol,
+            rehearsal=rehearsal,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"N3 Vision 对账无法执行：{exc}")
-        return 2
+        return 1 if rehearsal else 2
     except Exception as exc:
         print(f"N3 Vision 对账失败：{type(exc).__name__}: {exc}"[:300])
         return 1
 
+    title_txt = (
+        "G5 冻结轨 T+1 Vision 演练对账（不作正式结算，"
+        if rehearsal
+        else "G5 冻结轨 T+1 Vision 对账（"
+    )
     print(
-        f"G5 冻结轨 T+1 Vision 对账（{outcome.start_day} 至 {outcome.end_day}，"
+        f"{title_txt}{outcome.start_day} 至 {outcome.end_day}，"
         f"代码 {outcome.code_commit[:12]}）：调仓日 {outcome.rebalance_days_checked} 天，"
         f"一致 {outcome.matched_count}，权重不一致 {outcome.mismatch_count}，"
         f"缺 Vision 月表 {outcome.missing_vision_count}"
@@ -512,9 +535,14 @@ def _shadow_reconcile_vision(args: argparse.Namespace) -> int:
         else f"与已有对账报告相同，未新写：{outcome.out_key}"
     )
     print(write_msg)
+    if rehearsal:
+        if outcome.passed:
+            print("演练完成（不作正式结算，退出码 3）")
+            return 3
+        return 1
     if outcome.mismatch_count > 0:
         return 1
-    if outcome.missing_vision_count > 0:
+    if outcome.missing_vision_count > 0 or outcome.rebalance_days_checked == 0:
         return 2
     return 0
 
@@ -1106,6 +1134,14 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="结算冻结的 40 位小写代码提交号（默认取 SQP_CODE_COMMIT / GITHUB_SHA / HEAD）",
     )
+    sa.add_argument(
+        "--rehearsal",
+        action="store_true",
+        help=(
+            "演练模式（N14）：允许少于 28 天，报告写入 rehearsal/ 前缀，"
+            "绝不返回 0（无失败返回 3，失败返回 1）"
+        ),
+    )
     sa.set_defaults(func=_shadow_settle_audit)
 
     rv = shadow_sub.add_parser(
@@ -1126,6 +1162,11 @@ def main(argv: list[str] | None = None) -> int:
         "--code-commit",
         default="",
         help="对账绑定的 40 位小写代码提交号（默认取 SQP_CODE_COMMIT / GITHUB_SHA / HEAD）",
+    )
+    rv.add_argument(
+        "--rehearsal",
+        action="store_true",
+        help="演练模式（N14）：报告写入 rehearsal/ 前缀，绝不返回 0（无失败返回 3，失败返回 1）",
     )
     rv.set_defaults(func=_shadow_reconcile_vision)
 

@@ -2,6 +2,27 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-09（PR #57，决策 0053，G5 N14 结算工作流与演练模式）· Antigravity · 新增主分支手动结算/演练通道与隔离演练模式，彻底清零 G5 结算前全部工程项
+
+**进展**
+- **PR #56（N13 结算封板）已获模型 B 第 33 轮签字并由所有者合并进 `main`（`c51c805`）**；东京影子作业继续钉死在 `815d69d` 原样零干预推进 30 天计时。
+- **本 PR #57（分支 `antigravity/g5-n14-settlement-workflow-rehearsal`，新增 [决策 0053](decisions/0053-g5-settlement-workflow-and-rehearsal-n14.md) 并按规则 5 写明新增冻结路径 `.github/workflows/g5-settlement.yml`，零改动任何已合并决策、其他工作流、`config/`、`registry/` 或 `STAGE`）一次性闭合模型 B 第 33 轮新开的最后一项 G5 结算前置工程 N14**：
+  1. **新增 G5 结算与演练工作流（`.github/workflows/g5-settlement.yml`）**：
+     - 仅限 `main` 分支手动触发（`workflow_dispatch`），超时 `240` 分钟（`≥ 180`），并发锁 `g5-settlement`（`cancel-in-progress: false`），全部第三方 Actions 钉死 40 位 SHA，无静态密钥，零 `${{ inputs.* }}` 直接注入 shell；
+     - 开头即强制断言 `GITHUB_REF == refs/heads/main`、`expected_commit =~ ^[0-9a-f]{40}$` 且 `expected_commit == GITHUB_SHA`，检出后再核对 `git rev-parse HEAD == expected_commit`，将“事先登记结算提交号”变成可机检规则；
+     - 支持 `mode=rehearsal`（默认）与 `mode=formal`，依次运行 `sqp shadow settle-audit` 与 `sqp shadow reconcile-vision`（正式模式必跑对账且支持 `reconcile_end_date=2026-12-31` 用于第一阶段 12 月 4 次调仓对账；演练模式留空对账日期则自动跳过尚未发布的月度表），日志与 `$GITHUB_STEP_SUMMARY` 严格只写非数值元数据（规则 3）。
+  2. **演练模式 `--rehearsal` 与全量前缀隔离（`src/sqp/shadow/u1_h0009.py`、`src/sqp/shadow/u1_settlement.py`、`src/sqp/cli.py`）**：
+     - `sqp shadow settle-audit --rehearsal` 允许窗口 `< 28` 天（正式模式仍拒收 `< 28` 天返回 `2`）；`settle-audit --rehearsal` 与 `reconcile-vision --rehearsal` **绝不返回 `0`**：无任何失败返回 **`3`**（“演练完成，不作正式结算”），有任何失败或异常一律返回 **`1`**；工作流侧若检测到演练 CLI 返回 `0` 视作致命错误立即失败；
+     - 演练产生的全部对象——含逐日核验（`rehearsal/depth-checks/`）、聚合审计（`rehearsal/settlement-audits/`）与 Vision 对账（`rehearsal/vision-reconcile/`）——严格写入 `derived/shadow/u1-h0009/rehearsal/`，绝不污染正式前缀，且报告 JSON 显式标明 `"mode": "rehearsal"`、`"rehearsal": true`、`"settlement_valid": false`。
+  3. **顺手封堵 `reconcile-vision` 零调仓日空过**：`reconcile_frozen_track_with_vision` 新增 `len(days_out) > 0` 门禁（正式模式 0 调仓日返回 `2`，演练模式返回 `1`）。
+  4. **回归测试与操作指南（`tests/test_g5_shadow.py`、`docs/gcp-shadow-u1.md`）**：新增 `test_n14_rehearsal_mode_never_returns_zero_and_isolates_storage_prefix`（覆盖 15 天/30 天演练退出 `3`、全部失败路径退出 `1`、零写正式前缀、规则 3 零行情输出与 `reconcile-vision` 演练/零调仓日拦截）及 `test_n14_settlement_workflow_yaml_and_commit_mismatch_enforcement`（解析工作流 YAML 并在真实 `bash` 子进程运行提取出的提交号断言、主分支拦截与 `0/1/2/3` 退出码处理逻辑）；同步在 [docs/gcp-shadow-u1.md](gcp-shadow-u1.md) 补齐所有者演练与两阶段结算操作步骤。
+
+**下一步**
+- 将 **第 34 轮复审包（`review_package_b34_pr57_n14_settlement_workflow.md`，全部 40 位提交号由 `git rev-parse` 原样复制）** 交模型 B 核验签字；
+- 签字后所有者用 **`Create a merge commit`** 合并 PR #57（仍**不要**重跑 `setup-shadow-u1.sh` 或重部署东京作业），自此冻结 `src/sqp/shadow/` 结算审计代码；
+- 建议在 **2026-12-22 至 2026-12-24（次日 UTC 06:00 后）** 于 GitHub Actions 触发一次 `g5-settlement`（`mode=rehearsal`，`start_date=2026-12-08`，`end_date=2026-12-21` 或 `2026-12-23`，`expected_commit` 填当时已登记的 `main` 最新 40 位提交号）完成首次真实数据演练；2027-01-05 确认 `data-sync` 绿勾；
+- PR #57 合并后立即开 **PR #58（0 美元 U2 美联储 DDP H.15 1962+ 接入与 1962–2015 高通胀股债双杀压测）**。
+
 ## 2026-12-09（PR #56，G5 N13 最终结算封板 + 第 32 轮 §2.3/§3.2 小修）· Antigravity · 封堵短窗口零达标合约空过、收紧单侧样本下限与 N5 多余条件检查
 
 **进展**

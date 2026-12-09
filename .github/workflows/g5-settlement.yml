@@ -1,0 +1,243 @@
+name: g5-settlement
+
+# G5 30 天结算与演练工作流（决策 0053 / 模型 B 第 33 轮 N14）：
+# 仅允许从 main 分支手动触发，开头强制校验预期提交号 == GITHUB_SHA，
+# 依次运行 BBO 聚合/单合约结算审计（settle-audit）与冻结轨 T+1 Vision 对账（reconcile-vision）。
+# 演练模式（rehearsal）写入独立 rehearsal/ 前缀，CLI 绝不返回 0（无失败返回 3，失败返回 1）。
+# 日志与运行摘要仅记录计数、模式与提交号，绝不打印任何行情或价差数值（规则 3）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "运行模式：rehearsal（演练，写入 rehearsal/，不作正式结算）或 formal（正式结算，要求 ≥28 天）"
+        type: choice
+        required: true
+        default: rehearsal
+        options:
+          - rehearsal
+          - formal
+      start_date:
+        description: "BBO 审计起始 UTC 日期（YYYY-MM-DD，例如 2026-12-08）"
+        type: string
+        required: true
+      end_date:
+        description: "BBO 审计结束 UTC 日期（YYYY-MM-DD，例如演练 2026-12-23 或正式 2027-01-06）"
+        type: string
+        required: true
+      expected_commit:
+        description: "事先登记的 40 位小写结算提交号（必须逐字等于 GITHUB_SHA）"
+        type: string
+        required: true
+      reconcile_start_date:
+        description: "可选：N3 Vision 对账起始 UTC 日期（留空默认同 start_date）"
+        type: string
+        required: false
+        default: ""
+      reconcile_end_date:
+        description: "可选：N3 Vision 对账结束 UTC 日期（正式第一阶段填 2026-12-31；正式留空同 end_date；演练留空跳过未发布月表）"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: g5-settlement
+  cancel-in-progress: false
+
+jobs:
+  settle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: 校验主分支、预期提交号与输入参数
+        env:
+          MODE: ${{ inputs.mode }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+          RECONCILE_START_DATE: ${{ inputs.reconcile_start_date }}
+          RECONCILE_END_DATE: ${{ inputs.reconcile_end_date }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF:-}" != "refs/heads/main" ]; then
+            echo "拒绝：G5 结算与演练工作流只能从 main 分支触发，当前为 ${GITHUB_REF:-<空>}"
+            exit 1
+          fi
+          if ! [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "拒绝：expected_commit 必须是 40 位小写十六进制提交号，实际收到：${EXPECTED_COMMIT}"
+            exit 1
+          fi
+          if [ "$EXPECTED_COMMIT" != "${GITHUB_SHA:-}" ]; then
+            echo "拒绝：预期提交号（${EXPECTED_COMMIT}）与当前运行提交号 GITHUB_SHA（${GITHUB_SHA:-<空>}）不一致"
+            exit 1
+          fi
+          if [ "$MODE" != "rehearsal" ] && [ "$MODE" != "formal" ]; then
+            echo "拒绝：mode 必须是 rehearsal 或 formal，实际收到：${MODE}"
+            exit 1
+          fi
+          for d in "$START_DATE" "$END_DATE"; do
+            if ! [[ "$d" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+              echo "拒绝：日期格式必须是 YYYY-MM-DD，实际收到：${d}"
+              exit 1
+            fi
+          done
+          if [ "$START_DATE" \> "$END_DATE" ]; then
+            echo "拒绝：start_date（${START_DATE}）不能晚于 end_date（${END_DATE}）"
+            exit 1
+          fi
+          for d in "$RECONCILE_START_DATE" "$RECONCILE_END_DATE"; do
+            if [ -n "$d" ] && ! [[ "$d" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+              echo "拒绝：对账日期格式必须是 YYYY-MM-DD，实际收到：${d}"
+              exit 1
+            fi
+          done
+          if [ "$MODE" = "formal" ] || [ -n "$RECONCILE_START_DATE" ] || [ -n "$RECONCILE_END_DATE" ]; then
+            REC_START="${RECONCILE_START_DATE:-$START_DATE}"
+            REC_END="${RECONCILE_END_DATE:-$END_DATE}"
+            if [ "$REC_START" \> "$REC_END" ]; then
+              echo "拒绝：reconcile_start_date（${REC_START}）不能晚于 reconcile_end_date（${REC_END}）"
+              exit 1
+            fi
+          fi
+          echo "前置校验通过：mode=${MODE}，主分支提交号已锁死为 ${EXPECTED_COMMIT}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 核对检出提交号与预期提交号一致
+        env:
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ "$HEAD_SHA" != "$EXPECTED_COMMIT" ]; then
+            echo "拒绝：工作区 HEAD（${HEAD_SHA}）与预期提交号（${EXPECTED_COMMIT}）不一致"
+            exit 1
+          fi
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+      - name: 安装依赖
+        run: uv sync --locked
+      - name: 读取存储配置
+        id: cfg
+        run: |
+          uv run python - >> "$GITHUB_OUTPUT" <<'PY'
+          import tomllib
+          with open("config/storage.toml", "rb") as f:
+              gcp = tomllib.load(f)["gcp"]
+          print(f"provider={gcp['workload_identity_provider']}")
+          print(f"project={gcp['project_id']}")
+          PY
+      - name: 连上谷歌云（只增/只读联合身份，无密钥）
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ steps.cfg.outputs.provider }}
+          project_id: ${{ steps.cfg.outputs.project }}
+      - name: 运行 G5 聚合与单合约 BBO 结算审计（settle-audit）
+        env:
+          MODE: ${{ inputs.mode }}
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "formal" ]; then
+            uv run sqp shadow settle-audit \
+              --start-date "$START_DATE" \
+              --end-date "$END_DATE" \
+              --code-commit "$EXPECTED_COMMIT"
+          else
+            set +e
+            uv run sqp shadow settle-audit \
+              --rehearsal \
+              --start-date "$START_DATE" \
+              --end-date "$END_DATE" \
+              --code-commit "$EXPECTED_COMMIT"
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              echo "致命错误：演练模式绝不允许返回退出码 0"
+              exit 1
+            elif [ "$rc" -eq 3 ]; then
+              echo "演练模式 settle-audit 完成（退出码 3：仅演练，不作正式结算，报告位于 rehearsal/）"
+            else
+              echo "演练模式 settle-audit 未通过（退出码 ${rc}），请查看私有存储 rehearsal/ 报告"
+              exit 1
+            fi
+          fi
+      - name: 运行 G5 冻结轨 T+1 Vision 月度对账（reconcile-vision）
+        env:
+          MODE: ${{ inputs.mode }}
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+          RECONCILE_START_DATE: ${{ inputs.reconcile_start_date }}
+          RECONCILE_END_DATE: ${{ inputs.reconcile_end_date }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "rehearsal" ] && [ -z "$RECONCILE_START_DATE" ] && [ -z "$RECONCILE_END_DATE" ]; then
+            echo "演练模式未填对账日期，本次跳过月度 Vision 对账（月表尚未发布前属正常；月表入库后可填入 reconcile_end_date 演练）"
+            exit 0
+          fi
+          REC_START="${RECONCILE_START_DATE:-$START_DATE}"
+          REC_END="${RECONCILE_END_DATE:-$END_DATE}"
+          if [ "$REC_START" \> "$REC_END" ]; then
+            echo "拒绝：reconcile_start_date（${REC_START}）不能晚于 reconcile_end_date（${REC_END}）"
+            exit 1
+          fi
+          if [ "$MODE" = "formal" ]; then
+            uv run sqp shadow reconcile-vision \
+              --start-date "$REC_START" \
+              --end-date "$REC_END" \
+              --code-commit "$EXPECTED_COMMIT"
+          else
+            set +e
+            uv run sqp shadow reconcile-vision \
+              --rehearsal \
+              --start-date "$REC_START" \
+              --end-date "$REC_END" \
+              --code-commit "$EXPECTED_COMMIT"
+            rc=$?
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              echo "致命错误：演练模式绝不允许返回退出码 0"
+              exit 1
+            elif [ "$rc" -eq 3 ]; then
+              echo "演练模式 reconcile-vision 完成（退出码 3：仅演练，不作正式结算，报告位于 rehearsal/）"
+            else
+              echo "演练模式 reconcile-vision 未通过（退出码 ${rc}），请查看私有存储 rehearsal/ 报告"
+              exit 1
+            fi
+          fi
+      - name: 写入非数值运行摘要
+        env:
+          MODE: ${{ inputs.mode }}
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+          RECONCILE_START_DATE: ${{ inputs.reconcile_start_date }}
+          RECONCILE_END_DATE: ${{ inputs.reconcile_end_date }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: |
+          set -euo pipefail
+          {
+            if [ "$MODE" = "rehearsal" ]; then
+              echo "### ⚠️ G5 结算演练完成（REHEARSAL — 不作正式结算）"
+              echo "- 报告前缀：\`derived/shadow/u1-h0009/rehearsal/\`（与正式结算报告完全隔离）"
+              echo "- CLI 退出码：\`3\`（演练完成，不作结算）"
+            else
+              echo "### G5 正式结算完成（FORMAL）"
+              echo "- 报告前缀：\`derived/shadow/u1-h0009/settlement-audits/\` 与 \`vision-reconcile/\`"
+              echo "- CLI 退出码：\`0\`"
+            fi
+            echo "- 锁定提交号：\`${EXPECTED_COMMIT}\`"
+            echo "- BBO 审计区间：\`${START_DATE}\` 至 \`${END_DATE}\`"
+            if [ "$MODE" = "formal" ] || [ -n "$RECONCILE_START_DATE" ] || [ -n "$RECONCILE_END_DATE" ]; then
+              echo "- Vision 对账区间：\`${RECONCILE_START_DATE:-$START_DATE}\` 至 \`${RECONCILE_END_DATE:-$END_DATE}\`"
+            else
+              echo "- Vision 对账：演练模式未填区间，已跳过（月表发布后可单独填入演练）"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
