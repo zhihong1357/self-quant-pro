@@ -2938,7 +2938,8 @@ def test_n13_short_window_zero_eligible_symbols_and_one_sided_min_samples(
     # 28-day boundary (2026-12-09..2027-01-05) passes the CLI length check!
     called_28d: list[tuple[str, str]] = []
 
-    def _fake_audit(store, *, start_day, end_day, code_commit, min_coverage_rate):
+    def _fake_audit(store, *, start_day, end_day, code_commit, min_coverage_rate, rehearsal=False):
+        assert rehearsal is False
         called_28d.append((start_day, end_day))
         return settle.SettlementAuditOutcome(
             start_day=start_day,
@@ -3024,3 +3025,687 @@ def test_n13_short_window_zero_eligible_symbols_and_one_sided_min_samples(
     assert sym_res.eligible is False
     assert sym_res.passed is None
     assert sym_res.cost_conclusion_allowed is False
+
+
+def test_n14_rehearsal_mode_never_returns_zero_and_isolates_storage_prefix(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """Round-33 N14: --rehearsal permits <28-day windows, writes strictly under
+    derived/shadow/u1-h0009/rehearsal/ (including per-day depth-checks), NEVER returns exit 0
+    (returns 3 when clean and 1 on any failure), and closes 0-rebalance-day empty pass."""
+    import hashlib
+    from dataclasses import asdict
+
+    from sqp import cli
+    from sqp.data import build as data_build
+
+    base_d = date(2026, 12, 9)
+    syms = ["RH0USDT", "RH1USDT", "RH2USDT"]
+    agg_zips: dict[str, bytes] = {}
+    k1m_zips: dict[str, bytes] = {}
+
+    # 1. Build 15 real shadow days (2026-12-09..2026-12-23, < 28 days) with clean Vision archives.
+    store_15d = LocalStore(tmp_path / "rehearsal_15d")
+    prev_h = sh.GENESIS_HASH
+    for d_idx in range(15):
+        day_s = (base_d + timedelta(days=d_idx)).isoformat()
+        e_ms = int(datetime.fromisoformat(f"{day_s}T00:05:00+00:00").timestamp() * 1000)
+        fetched_at = f"{day_s}T00:05:00Z"
+        quotes = {
+            sym: asdict(
+                sh.BookQuote(
+                    symbol=sym,
+                    bid_price=99.98,
+                    bid_qty=50.0,
+                    ask_price=100.02,
+                    ask_qty=50.0,
+                    mid_price=100.0,
+                    half_spread_bps=2.0,
+                    top_bid_notional_usd=4999.0,
+                    top_ask_notional_usd=5001.0,
+                    quote_time_ms=e_ms,
+                    fetched_at=fetched_at,
+                    valid=True,
+                )
+            )
+            for sym in syms
+        }
+        rec = {
+            "schema_version": 1,
+            "day": day_s,
+            "is_rebalance_day": False,
+            "prev_hash": prev_h,
+            "orderbook_depths": {},
+            "live_quotes": quotes,
+        }
+        rec["hash"] = sh.canonical_record_hash(rec)
+        prev_h = rec["hash"]
+        store_15d.put(f"{sh.SHADOW_DAYS_PREFIX}{day_s}.json", json.dumps(rec).encode())
+
+        agg_csv = (
+            "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+            f"1,100.02,1.0,1,1,{e_ms + 50},false\n"
+            f"2,99.98,1.0,2,2,{e_ms - 50},true\n"
+        ).encode()
+        agg_zips[day_s] = _make_zip_with_comment("agg.csv", agg_csv, b"")
+        k1m_rows = ["open_time,open,high,low,close,volume,close_time"]
+        for m_off in range(30, 0, -1):
+            t_m = e_ms - m_off * 60_000
+            p_m = 100.0 + (0.01 if m_off % 2 == 0 else -0.01)
+            k1m_rows.append(f"{t_m},{p_m},{p_m + 0.01},{p_m - 0.01},{p_m},10,{t_m + 59999}")
+        k1m_zips[day_s] = _make_zip_with_comment(
+            "k1m.csv", ("\n".join(k1m_rows) + "\n").encode(), b""
+        )
+
+    def _fetch_clean(url: str, **kw) -> bytes:
+        for d_s, blob in agg_zips.items():
+            if f"-aggTrades-{d_s}.zip" in url:
+                return blob
+        for d_s, blob in k1m_zips.items():
+            if f"-1m-{d_s}.zip" in url:
+                return blob
+        raise OSError("404")
+
+    monkeypatch.setattr(sh.vision, "http_get", _fetch_clean)
+
+    # Formal mode MUST still refuse the 15-day window (exit 2) and write NOTHING!
+    rc_formal_short = cli.main(
+        [
+            "shadow",
+            "settle-audit",
+            "--local",
+            str(tmp_path / "rehearsal_15d"),
+            "--start-date",
+            "2026-12-09",
+            "--end-date",
+            "2026-12-23",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    capsys.readouterr()
+    assert rc_formal_short == 2
+    assert not store_15d.keys(sh.SHADOW_SETTLEMENT_PREFIX)
+    assert not store_15d.keys(sh.SHADOW_DEPTH_CHECKS_PREFIX)
+    assert not store_15d.keys(sh.SHADOW_REHEARSAL_PREFIX)
+
+    # Rehearsal mode allows 15-day window, exits 3 (NEVER 0!), writes strictly under rehearsal/!
+    rc_reh_ok = cli.main(
+        [
+            "shadow",
+            "settle-audit",
+            "--rehearsal",
+            "--local",
+            str(tmp_path / "rehearsal_15d"),
+            "--start-date",
+            "2026-12-09",
+            "--end-date",
+            "2026-12-23",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    out_reh = capsys.readouterr().out
+    assert rc_reh_ok == 3
+    assert "演练审计（不作正式结算" in out_reh
+    assert "演练完成（不作正式结算，退出码 3）" in out_reh
+    for sym in syms:
+        assert sym not in out_reh  # Rule 3: zero symbol names in CLI stdout
+    for canary in ("99.98", "100.02"):
+        assert canary not in out_reh
+
+    # Complete storage isolation: ZERO files under formal prefixes, ALL files under rehearsal/!
+    assert not store_15d.keys(sh.SHADOW_SETTLEMENT_PREFIX)
+    assert not store_15d.keys(sh.SHADOW_DEPTH_CHECKS_PREFIX)
+    assert not store_15d.keys(sh.SHADOW_RECONCILE_PREFIX)
+    reh_audits = store_15d.keys(sh.SHADOW_REHEARSAL_SETTLEMENT_PREFIX)
+    reh_depths = store_15d.keys(sh.SHADOW_REHEARSAL_DEPTH_CHECKS_PREFIX)
+    assert reh_audits == [f"{sh.SHADOW_REHEARSAL_SETTLEMENT_PREFIX}2026-12-09_2026-12-23.json"]
+    assert len(reh_depths) == 15
+    rep = json.loads(store_15d.get(reh_audits[0]))
+    assert rep["mode"] == "rehearsal"
+    assert rep["rehearsal"] is True
+    assert rep["passed"] is True
+    assert rep["settlement_valid"] is False
+
+    # Rehearsal on >= 28-day window STILL returns 3 (NEVER 0!) and stays under rehearsal/!
+    rc_reh_30 = cli.main(
+        [
+            "shadow",
+            "settle-audit",
+            "--rehearsal",
+            "--local",
+            str(tmp_path / "rehearsal_15d"),
+            "--start-date",
+            "2026-12-09",
+            "--end-date",
+            "2027-01-07",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    capsys.readouterr()
+    assert rc_reh_30 == 3
+    assert not store_15d.keys(sh.SHADOW_SETTLEMENT_PREFIX)
+
+    # Rehearsal failures (10d zero eligible symbols, missing archives, empty store, bad commit,
+    # inverted dates) MUST ALL return 1 (NEVER 0!).
+    rc_reh_10d = cli.main(
+        [
+            "shadow",
+            "settle-audit",
+            "--rehearsal",
+            "--local",
+            str(tmp_path / "rehearsal_15d"),
+            "--start-date",
+            "2026-12-09",
+            "--end-date",
+            "2026-12-18",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    out_10d = capsys.readouterr().out
+    assert rc_reh_10d == 1
+    assert "symbol_bias_no_eligible_symbols" in out_10d
+
+    monkeypatch.setattr(sh.vision, "http_get", lambda url, **kw: (_ for _ in ()).throw(OSError()))
+    rc_reh_miss = cli.main(
+        [
+            "shadow",
+            "settle-audit",
+            "--rehearsal",
+            "--local",
+            str(tmp_path / "rehearsal_15d"),
+            "--start-date",
+            "2026-12-09",
+            "--end-date",
+            "2026-12-23",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    capsys.readouterr()
+    assert rc_reh_miss == 1
+
+    for bad_args in (
+        ["--start-date", "2026-12-09", "--end-date", "2026-12-23", "--code-commit", "main"],
+        ["--start-date", "2026-12-23", "--end-date", "2026-12-09", "--code-commit", SHA40],
+        ["--start-date", "2027-02-01", "--end-date", "2027-02-15", "--code-commit", SHA40],
+    ):
+        rc_err = cli.main(
+            [
+                "shadow",
+                "settle-audit",
+                "--rehearsal",
+                "--local",
+                str(tmp_path / "rehearsal_15d"),
+                *bad_args,
+            ]
+        )
+        capsys.readouterr()
+        assert rc_err == 1
+
+    # 2. reconcile-vision --rehearsal & 0-rebalance-day guard (no empty pass!).
+    LocalStore(tmp_path / "rehearsal_rec")
+    # Empty / 0-rebalance-day window: formal exits 2 (never 0!), rehearsal exits 1 (never 0!).
+    rc_rec_zero_formal = cli.main(
+        [
+            "shadow",
+            "reconcile-vision",
+            "--local",
+            str(tmp_path / "rehearsal_rec"),
+            "--start-date",
+            "2026-12-10",
+            "--end-date",
+            "2026-12-11",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    capsys.readouterr()
+    assert rc_rec_zero_formal == 2
+    rc_rec_zero_reh = cli.main(
+        [
+            "shadow",
+            "reconcile-vision",
+            "--rehearsal",
+            "--local",
+            str(tmp_path / "rehearsal_rec"),
+            "--start-date",
+            "2026-12-10",
+            "--end-date",
+            "2026-12-11",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    capsys.readouterr()
+    assert rc_rec_zero_reh == 1
+
+    # Build a clean matched Vision rebalance day and verify reconcile-vision --rehearsal exits 3!
+    rebalance = datetime(2026, 12, 9, 0, 1, tzinfo=UTC)
+    rec_syms = [f"R{i:02d}USDT" for i in range(24)]
+    k_rows: list[tuple] = []
+    f_rows: list[tuple] = []
+    cur = datetime(2026, 11, 4, 0, 0, tzinfo=UTC)
+    while cur < datetime(2026, 12, 9, 0, 0, tzinfo=UTC):
+        h_idx = int((cur - datetime(2026, 11, 4, 0, 0, tzinfo=UTC)).total_seconds() // 3600)
+        for i, sym in enumerate(rec_syms):
+            c = (10.0 + i * 0.5) * (1.0 + 0.004 * ((h_idx + i) % 3 - 1))
+            qv = (1_500_000.0 + i * 400_000.0) / 24.0
+            k_rows.append(
+                (
+                    sym,
+                    cur,
+                    cur + timedelta(minutes=59, milliseconds=999),
+                    cur + timedelta(hours=1),
+                    c,
+                    c * 1.002,
+                    c * 0.998,
+                    c,
+                    qv / c,
+                    qv,
+                )
+            )
+            if cur.hour in (0, 8, 16):
+                f_rows.append((sym, cur, cur, 8, -0.0004 + i * 0.00004))
+        cur += timedelta(hours=1)
+    for i, sym in enumerate(rec_syms):
+        f_rows.append(
+            (
+                sym,
+                datetime(2026, 12, 9, 0, 0, tzinfo=UTC),
+                datetime(2026, 12, 9, 0, 0, tzinfo=UTC),
+                8,
+                -0.0004 + i * 0.00004,
+            )
+        )
+    k_df = pl.DataFrame(
+        k_rows,
+        orient="row",
+        schema={
+            "symbol": pl.String,
+            "open_time": TIME,
+            "close_time": TIME,
+            "knowable_time": TIME,
+            "open": pl.Float64,
+            "high": pl.Float64,
+            "low": pl.Float64,
+            "close": pl.Float64,
+            "volume": pl.Float64,
+            "quote_volume": pl.Float64,
+        },
+    )
+    f_df = pl.DataFrame(
+        f_rows,
+        orient="row",
+        schema={
+            "symbol": pl.String,
+            "calc_time": TIME,
+            "knowable_time": TIME,
+            "funding_interval_hours": pl.Int64,
+            "funding_rate": pl.Float64,
+        },
+    )
+    expected_w = sh.compute_h0009_frozen_weights(k_df, f_df, rebalance)
+    store_rec_ok = LocalStore(tmp_path / "rehearsal_rec_ok")
+    for month, m_start, m_end in (
+        ("2026-11", datetime(2026, 11, 1, tzinfo=UTC), datetime(2026, 12, 1, tzinfo=UTC)),
+        ("2026-12", datetime(2026, 12, 1, tzinfo=UTC), datetime(2027, 1, 1, tzinfo=UTC)),
+    ):
+        for ds_name, df_part in (
+            (
+                "um-klines-1h",
+                k_df.filter((pl.col("open_time") >= m_start) & (pl.col("open_time") < m_end)),
+            ),
+            (
+                "um-funding",
+                f_df.filter((pl.col("calc_time") >= m_start) & (pl.col("calc_time") < m_end)),
+            ),
+        ):
+            buf = io.BytesIO()
+            df_part.write_parquet(buf)
+            raw = buf.getvalue()
+            pkey = f"{data_build.DATASET_PREFIX}{ds_name}/{data_build.VERSION}/{month}.r01.parquet"
+            store_rec_ok.put(pkey, raw)
+            store_rec_ok.put(
+                data_build.checksum_key(pkey),
+                json.dumps(
+                    {"key": pkey, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+                ).encode(),
+            )
+            store_rec_ok.put(
+                pkey.removesuffix(".parquet") + ".inputs.json", json.dumps({"inputs": []}).encode()
+            )
+    day_rec = {
+        "schema_version": 1,
+        "day": "2026-12-09",
+        "is_rebalance_day": True,
+        "prev_hash": sh.GENESIS_HASH,
+        "frozen_t0006": {"weights": expected_w},
+    }
+    day_rec["hash"] = sh.canonical_record_hash(day_rec)
+    store_rec_ok.put(f"{sh.SHADOW_DAYS_PREFIX}2026-12-09.json", json.dumps(day_rec).encode())
+
+    rc_rec_reh_ok = cli.main(
+        [
+            "shadow",
+            "reconcile-vision",
+            "--rehearsal",
+            "--local",
+            str(tmp_path / "rehearsal_rec_ok"),
+            "--start-date",
+            "2026-12-09",
+            "--end-date",
+            "2026-12-09",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    out_rec_ok = capsys.readouterr().out
+    assert rc_rec_reh_ok == 3
+    assert "演练对账（不作正式结算" in out_rec_ok
+    assert "演练完成（不作正式结算，退出码 3）" in out_rec_ok
+    for sym in expected_w:
+        assert sym not in out_rec_ok
+    assert not store_rec_ok.keys(sh.SHADOW_RECONCILE_PREFIX)
+    reh_rec_keys = store_rec_ok.keys(sh.SHADOW_REHEARSAL_RECONCILE_PREFIX)
+    assert reh_rec_keys == [f"{sh.SHADOW_REHEARSAL_RECONCILE_PREFIX}2026-12-09_2026-12-09.json"]
+    rec_rep = json.loads(store_rec_ok.get(reh_rec_keys[0]))
+    assert rec_rep["mode"] == "rehearsal"
+    assert rec_rep["rehearsal"] is True
+    assert rec_rep["passed"] is True
+    assert rec_rep["settlement_valid"] is False
+
+    # Missing Vision month under --rehearsal returns 1 (never 0!).
+    store_rec_miss = LocalStore(tmp_path / "rehearsal_rec_miss")
+    store_rec_miss.put(f"{sh.SHADOW_DAYS_PREFIX}2026-12-09.json", json.dumps(day_rec).encode())
+    rc_rec_reh_miss = cli.main(
+        [
+            "shadow",
+            "reconcile-vision",
+            "--rehearsal",
+            "--local",
+            str(tmp_path / "rehearsal_rec_miss"),
+            "--start-date",
+            "2026-12-09",
+            "--end-date",
+            "2026-12-09",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    capsys.readouterr()
+    assert rc_rec_reh_miss == 1
+    assert not store_rec_miss.keys(sh.SHADOW_RECONCILE_PREFIX)
+
+
+def _parse_workflow_yaml(text: str) -> dict[str, object]:
+    """Minimal indentation-aware parser for GitHub Actions workflow YAML (zero external deps)."""
+    lines = text.splitlines()
+    top_keys: dict[str, list[str]] = {}
+    cur_top: str | None = None
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace() and ":" in line:
+            k, _, rest = line.partition(":")
+            cur_top = k.strip()
+            top_keys[cur_top] = [rest.strip()] if rest.strip() else []
+        elif cur_top is not None:
+            top_keys[cur_top].append(line)
+
+    # Parse `on:` triggers and `workflow_dispatch.inputs` names
+    on_triggers: list[str] = []
+    dispatch_inputs: dict[str, dict[str, str]] = {}
+    in_inputs = False
+    cur_input: str | None = None
+    for line in top_keys.get("on", []):
+        indent = len(line) - len(line.lstrip())
+        s = line.strip()
+        if indent == 2 and s.endswith(":"):
+            on_triggers.append(s[:-1])
+            in_inputs = False
+        elif indent == 4 and s == "inputs:":
+            in_inputs = True
+        elif in_inputs and indent == 6 and s.endswith(":"):
+            cur_input = s[:-1]
+            dispatch_inputs[cur_input] = {}
+        elif in_inputs and cur_input and indent == 8 and ":" in s:
+            ik, _, iv = s.partition(":")
+            dispatch_inputs[cur_input][ik.strip()] = iv.strip().strip('"')
+
+    # Parse `jobs.settle` timeout-minutes and `steps` list (name, uses, env, run block).
+    timeout_min: int | None = None
+    steps: list[dict[str, object]] = []
+    job_lines = top_keys.get("jobs", [])
+    i = 0
+    while i < len(job_lines):
+        line = job_lines[i]
+        s = line.strip()
+        if s.startswith("timeout-minutes:"):
+            timeout_min = int(s.split(":", 1)[1].strip())
+        if re.match(r"^ {6}- ", line):
+            step: dict[str, object] = {"env": {}, "run": ""}
+            first = line[8:]
+            if ":" in first:
+                fk, _, fv = first.partition(":")
+                step[fk.strip()] = fv.strip()
+            i += 1
+            while i < len(job_lines) and not re.match(r"^ {6}- ", job_lines[i]):
+                sub = job_lines[i]
+                sub_s = sub.strip()
+                sub_ind = len(sub) - len(sub.lstrip())
+                if sub_ind == 8 and sub_s == "run: |":
+                    i += 1
+                    run_lines: list[str] = []
+                    while i < len(job_lines) and (
+                        not job_lines[i].strip()
+                        or len(job_lines[i]) - len(job_lines[i].lstrip()) >= 10
+                    ):
+                        run_lines.append(job_lines[i][10:] if len(job_lines[i]) >= 10 else "")
+                        i += 1
+                    step["run"] = "\n".join(run_lines)
+                    continue
+                if sub_ind == 8 and sub_s == "env:":
+                    i += 1
+                    env_map: dict[str, str] = {}
+                    while i < len(job_lines) and (
+                        len(job_lines[i]) - len(job_lines[i].lstrip()) >= 10
+                    ):
+                        ek, _, ev = job_lines[i].strip().partition(":")
+                        env_map[ek.strip()] = ev.strip()
+                        i += 1
+                    step["env"] = env_map
+                    continue
+                if sub_ind == 8 and ":" in sub_s:
+                    sk, _, sv = sub_s.partition(":")
+                    step[sk.strip()] = sv.strip()
+                i += 1
+            steps.append(step)
+            continue
+        i += 1
+
+    return {
+        "top_keys": top_keys,
+        "on_triggers": on_triggers,
+        "inputs": dispatch_inputs,
+        "timeout_minutes": timeout_min,
+        "steps": steps,
+    }
+
+
+def test_n14_settlement_workflow_yaml_and_commit_mismatch_enforcement(tmp_path: Path):
+    """Round-33 N14: parse `.github/workflows/g5-settlement.yml`, verify timeout >=180,
+    concurrency, pinned SHAs, and run the workflow's actual bash scripts in subprocesses to
+    confirm commit mismatch / non-main / rehearsal-exit-0 all fail closed."""
+    wf_path = ROOT / ".github/workflows/g5-settlement.yml"
+    wf_text = wf_path.read_text(encoding="utf-8")
+    parsed = _parse_workflow_yaml(wf_text)
+
+    # 1. Structural assertions from parsed YAML.
+    assert parsed["on_triggers"] == ["workflow_dispatch"]
+    inputs = parsed["inputs"]
+    assert isinstance(inputs, dict)
+    for req_in in ("mode", "start_date", "end_date", "expected_commit"):
+        assert req_in in inputs and inputs[req_in]["required"] == "true"
+    assert inputs["mode"]["default"] == "rehearsal"
+    assert "reconcile_start_date" in inputs and "reconcile_end_date" in inputs
+
+    timeout_min = parsed["timeout_minutes"]
+    assert isinstance(timeout_min, int) and timeout_min >= 180
+
+    top_keys = parsed["top_keys"]
+    assert isinstance(top_keys, dict)
+    conc_text = "\n".join(top_keys["concurrency"])
+    assert "group: g5-settlement" in conc_text
+    assert "cancel-in-progress: false" in conc_text
+    perm_text = "\n".join(top_keys["permissions"])
+    assert "contents: read" in perm_text and "id-token: write" in perm_text
+
+    steps = parsed["steps"]
+    assert isinstance(steps, list) and len(steps) >= 8
+    uses_list = [str(st["uses"]) for st in steps if "uses" in st]
+    assert len(uses_list) == 3
+    for u in uses_list:
+        ref = u.split("#", 1)[0].strip()
+        assert re.fullmatch(r"[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+@[0-9a-f]{40}", ref), ref
+
+    # No direct `${{ inputs.* }}` interpolation inside any shell `run:` script!
+    for st in steps:
+        assert "${{ inputs." not in str(st.get("run", ""))
+
+    by_name = {str(st.get("name", "")): st for st in steps}
+    guard_script = str(by_name["校验主分支、预期提交号与输入参数"]["run"])
+    audit_script = str(by_name["运行 G5 聚合与单合约 BBO 结算审计（settle-audit）"]["run"])
+    reconcile_script = str(by_name["运行 G5 冻结轨 T+1 Vision 月度对账（reconcile-vision）"]["run"])
+
+    def _run_bash(script: str, env_vars: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **env_vars}
+        return subprocess.run(
+            ["bash", "-c", script],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 2. Execute extracted Step 1 commit/branch/date guard in real bash subprocess!
+    valid_env = {
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_SHA": SHA40,
+        "EXPECTED_COMMIT": SHA40,
+        "MODE": "rehearsal",
+        "START_DATE": "2026-12-08",
+        "END_DATE": "2026-12-23",
+        "RECONCILE_START_DATE": "",
+        "RECONCILE_END_DATE": "",
+    }
+    assert _run_bash(guard_script, valid_env).returncode == 0
+
+    # Commit mismatch -> MUST FAIL!
+    bad_mismatch = _run_bash(guard_script, {**valid_env, "EXPECTED_COMMIT": "b" * 40})
+    assert bad_mismatch.returncode != 0 and "不一致" in bad_mismatch.stdout
+
+    # Non-HEX40 ("main", uppercase, empty) -> MUST FAIL!
+    for bad_sha in ("main", SHA40.upper(), "", "deadbeef"):
+        r = _run_bash(guard_script, {**valid_env, "EXPECTED_COMMIT": bad_sha})
+        assert r.returncode != 0, bad_sha
+
+    # Non-main branch even with matching SHA -> MUST FAIL!
+    r_branch = _run_bash(guard_script, {**valid_env, "GITHUB_REF": "refs/heads/feature"})
+    assert r_branch.returncode != 0 and "main 分支" in r_branch.stdout
+
+    # Invalid mode or inverted dates (audit or reconcile) -> MUST FAIL!
+    assert _run_bash(guard_script, {**valid_env, "MODE": "bypass"}).returncode != 0
+    assert _run_bash(guard_script, {**valid_env, "START_DATE": "2026-12-24"}).returncode != 0
+    assert (
+        _run_bash(
+            guard_script,
+            {
+                **valid_env,
+                "MODE": "formal",
+                "RECONCILE_START_DATE": "2026-12-20",
+                "RECONCILE_END_DATE": "2026-12-10",
+            },
+        ).returncode
+        != 0
+    )
+
+    # 3. Execute extracted Step 7 & Step 8 wrappers with stub `uv` returning 0 / 1 / 2 / 3!
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    uv_stub = stub_bin / "uv"
+    uv_stub.write_text(
+        '#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "$STUB_ARGS_FILE"\nexit "$STUB_RC"\n',
+        encoding="utf-8",
+    )
+    uv_stub.chmod(0o755)
+    stub_path = f"{stub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+
+    def _run_step(script: str, *, mode: str, stub_rc: int, extra: dict[str, str] | None = None):
+        args_file = tmp_path / f"args_{mode}_{stub_rc}.txt"
+        args_file.unlink(missing_ok=True)
+        env = {
+            "PATH": stub_path,
+            "MODE": mode,
+            "START_DATE": "2026-12-08",
+            "END_DATE": "2027-01-06",
+            "RECONCILE_START_DATE": "",
+            "RECONCILE_END_DATE": "",
+            "EXPECTED_COMMIT": SHA40,
+            "STUB_RC": str(stub_rc),
+            "STUB_ARGS_FILE": str(args_file),
+            **(extra or {}),
+        }
+        res = _run_bash(script, env)
+        invoked = args_file.read_text(encoding="utf-8").strip() if args_file.exists() else ""
+        return res, invoked
+
+    # Step 7 rehearsal: ONLY CLI exit 3 succeeds; exit 0 (bug!) and 1/2 MUST FAIL!
+    res3, cmd3 = _run_step(audit_script, mode="rehearsal", stub_rc=3)
+    assert res3.returncode == 0 and "--rehearsal" in cmd3 and "仅演练" in res3.stdout
+    res0, _ = _run_step(audit_script, mode="rehearsal", stub_rc=0)
+    assert res0.returncode != 0 and "绝不允许返回退出码 0" in res0.stdout
+    assert _run_step(audit_script, mode="rehearsal", stub_rc=1)[0].returncode != 0
+    assert _run_step(audit_script, mode="rehearsal", stub_rc=2)[0].returncode != 0
+
+    # Step 7 formal: ONLY CLI exit 0 succeeds (and NEVER passes --rehearsal); 1/2/3 FAIL!
+    res_f0, cmd_f0 = _run_step(audit_script, mode="formal", stub_rc=0)
+    assert res_f0.returncode == 0 and "--rehearsal" not in cmd_f0
+    for bad_rc in (1, 2, 3):
+        assert _run_step(audit_script, mode="formal", stub_rc=bad_rc)[0].returncode != 0
+
+    # Step 8 rehearsal: empty reconcile dates skip cleanly; explicit date runs --rehearsal!
+    res_skip, cmd_skip = _run_step(reconcile_script, mode="rehearsal", stub_rc=1)
+    assert res_skip.returncode == 0 and cmd_skip == ""
+    res_rec3, cmd_rec3 = _run_step(
+        reconcile_script,
+        mode="rehearsal",
+        stub_rc=3,
+        extra={"RECONCILE_END_DATE": "2026-12-31"},
+    )
+    assert res_rec3.returncode == 0 and "--rehearsal" in cmd_rec3 and "2026-12-31" in cmd_rec3
+    assert (
+        _run_step(
+            reconcile_script,
+            mode="rehearsal",
+            stub_rc=0,
+            extra={"RECONCILE_END_DATE": "2026-12-31"},
+        )[0].returncode
+        != 0
+    )
+
+    # Step 8 formal: mandatory even if reconcile dates blank; uses Phase-1 end date when supplied!
+    res_rf0, cmd_rf0 = _run_step(
+        reconcile_script,
+        mode="formal",
+        stub_rc=0,
+        extra={"RECONCILE_END_DATE": "2026-12-31"},
+    )
+    assert (
+        res_rf0.returncode == 0
+        and "--rehearsal" not in cmd_rf0
+        and "--start-date 2026-12-08 --end-date 2026-12-31" in cmd_rf0
+    )

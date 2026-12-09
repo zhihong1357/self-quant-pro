@@ -50,3 +50,27 @@
 - **查看日志（不含价格/收益数值，只看状态）**：在 Cloud Shell 运行 `bash sqp-shadow.sh self-quant-pro logs`，或打开 `console.cloud.google.com/run/jobs` 点 `sqp-shadow-u1` 看每天是不是绿色对勾。
 - **事后核对公开盘口深度**：在 GitHub **Actions** 里点 **shadow-depth-verify** → **Run workflow**（留空日期默认核验昨天），点一次就能用 `data.binance.vision` 的公开日频深度归档交叉核验东京实测盘口。
 - **费用核对**：预计每月花费约 0 美元（在 Cloud Run 免费额度与 100 GB 免费流出额度之内，并有每月 10 美元赠金和 3 美元 Cloud Run 封顶预算兜底）。
+- **30 天计时期间铁律（决策 0052）**：在 30 天连续计时完成之前，**不要**重跑 `setup-shadow-u1.sh`，也**不要**重新点 `deploy-g5-shadow` 部署东京作业。
+
+---
+
+## 演练与两阶段结算（不用写代码，决策 0052、0053）
+
+在 GitHub **Actions** 页面左侧选 **g5-settlement** → 右侧点 **Run workflow**（全程只在 `main` 分支运行，且开头会自动核对 `expected_commit` 必须等于当前 `main` 的 40 位提交号）：
+
+1. **第 15 天演练（建议 2026-12-22 至 2026-12-24，次日 UTC 06:00 / 马来西亚时间 14:00 后）**：
+   - `mode` 选 `rehearsal`（默认）
+   - `start_date` 填 `2026-12-08`，`end_date` 填 `2026-12-21`（或 `2026-12-23`）
+   - `expected_commit` 填当时 `main` 最新 40 位提交号（在仓库主页顶部提交记录点复制图标）
+   - `reconcile_start_date`、`reconcile_end_date` 留空（12 月月表此时尚未发布，自动跳过）
+   - 演练报告单独写入私有存储桶 `derived/shadow/u1-h0009/rehearsal/`，绝不混入正式结算报告，CLI 无失败返回退出码 `3`（不作正式结算）。
+2. **第一阶段临时结算（约 2027-01-07/08，先确认 2027-01-05 的 `data-sync` 是绿勾）**：
+   - `mode` 选 `formal`
+   - `start_date` 填 `2026-12-08`，`end_date` 填 `2027-01-06`
+   - `reconcile_start_date` 填 `2026-12-08`，`reconcile_end_date` 填 `2026-12-31`（对账 12 月的 4 个调仓日）
+   - `expected_commit` 填事先登记的 `main` 40 位提交号
+   - 临时结算仅供研究判断盘口成本，**此阶段不推进 `STAGE`、不做任何不可逆动作**。
+3. **第二阶段最终结算（2027 年 2 月初，1 月 Vision 月表入库后）**：
+   - `mode` 选 `formal`，`start_date` 填 `2026-12-08`，`end_date` 填 `2027-01-06`
+   - `reconcile_start_date` 填 `2026-12-08`，`reconcile_end_date` 填 `2027-01-07`（覆盖全部 5 个调仓日）
+   - `expected_commit` 填事先登记的 `main` 40 位提交号；全绿后方可形成 G5 正式验收决策。

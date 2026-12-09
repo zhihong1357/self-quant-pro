@@ -140,6 +140,7 @@ class SettlementAuditOutcome:
     failed_symbol_count: int = 0
     failed_symbol_ratio: float = 0.0
     symbol_gate_passed: bool = True
+    rehearsal: bool = False
 
 
 @dataclass(frozen=True)
@@ -170,6 +171,7 @@ class VisionReconcileOutcome:
     missing_vision_count: int
     days: list[VisionReconcileDay]
     passed: bool
+    rehearsal: bool = False
 
 
 def _require_hex40(code_commit: str, *, context: str) -> str:
@@ -525,16 +527,23 @@ def audit_g5_bbo_settlement(
     symbol_min_side_samples: int = DEFAULT_SYMBOL_MIN_SIDE_SAMPLES,
     symbol_se_multiplier: float = DEFAULT_SYMBOL_SE_MULTIPLIER,
     max_failed_symbol_ratio: float = DEFAULT_MAX_FAILED_SYMBOL_RATIO,
+    rehearsal: bool = False,
 ) -> SettlementAuditOutcome:
-    """Run the G5 30-day aggregate & per-symbol BBO settlement audit (N9, N10, N11, N13).
+    """Run the G5 30-day aggregate & per-symbol BBO settlement audit (N9, N10, N11, N13, N14).
 
     If `outcomes` is omitted, deterministically re-verifies every shadow day in
     `[start_day, end_day]` under the single frozen `code_commit` (N8 settlement discipline).
+    When `rehearsal=True`, ALL written reports (both per-day depth checks and the aggregate
+    audit report) go strictly under `derived/shadow/u1-h0009/rehearsal/` and the report marks
+    `settlement_valid = False` so rehearsal artifacts can never be mistaken for formal settlement.
     """
     norm_commit = _require_hex40(code_commit, context="G5 BBO 结算审计")
     if start_day > end_day:
         raise ValueError(f"起始日期 {start_day} 不能晚于结束日期 {end_day}")
 
+    depth_out_prefix = (
+        sh.SHADOW_REHEARSAL_DEPTH_CHECKS_PREFIX if rehearsal else sh.SHADOW_DEPTH_CHECKS_PREFIX
+    )
     if outcomes is None:
         history = sh.load_shadow_history(store)
         target_days = [str(r["day"]) for r in history if start_day <= str(r["day"]) <= end_day]
@@ -546,6 +555,7 @@ def audit_g5_bbo_settlement(
                 day_s,
                 fetch=fetch,
                 code_commit=norm_commit,
+                output_prefix=depth_out_prefix,
             )
             for day_s in target_days
         ]
@@ -701,6 +711,9 @@ def audit_g5_bbo_settlement(
 
     report_obj: dict[str, object] = {
         "schema_version": 2,
+        "mode": "rehearsal" if rehearsal else "formal",
+        "rehearsal": rehearsal,
+        "settlement_valid": (not rehearsal) and passed,
         "start_day": start_day,
         "end_day": end_day,
         "code_commit": norm_commit,
@@ -728,9 +741,10 @@ def audit_g5_bbo_settlement(
         "source_groups": [asdict(g) for g in source_groups],
         "symbol_checks": [asdict(s) for s in symbol_checks],
     }
+    out_prefix = sh.SHADOW_REHEARSAL_SETTLEMENT_PREFIX if rehearsal else sh.SHADOW_SETTLEMENT_PREFIX
     out_key, written = _write_append_only_json(
         store,
-        f"{sh.SHADOW_SETTLEMENT_PREFIX}{start_day}_{end_day}",
+        f"{out_prefix}{start_day}_{end_day}",
         report_obj,
     )
     return SettlementAuditOutcome(
@@ -753,6 +767,7 @@ def audit_g5_bbo_settlement(
         failed_symbol_count=failed_sym_n,
         failed_symbol_ratio=rounded(failed_sym_ratio) or 0.0,
         symbol_gate_passed=symbol_gate_passed,
+        rehearsal=rehearsal,
     )
 
 
@@ -817,6 +832,7 @@ def reconcile_frozen_track_with_vision(
     vision_klines_1h: pl.DataFrame | None = None,
     vision_funding: pl.DataFrame | None = None,
     weight_l1_tol: float = DEFAULT_RECONCILE_L1_TOL,
+    rehearsal: bool = False,
 ) -> VisionReconcileOutcome:
     """Post-hoc T+1 reconciliation of Tokyo frozen shadow weights vs Binance Vision tables (N3).
 
@@ -825,6 +841,8 @@ def reconcile_frozen_track_with_vision(
       `um-klines-1h` and `um-funding` tables (strictly forward segment `>= 2026-11-01`).
     - Flags `missing_vision_month` if Vision tables do not yet cover `[rebalance - 30d, rebalance]`.
     - Flags `weight_mismatch` if L1 weight difference exceeds `weight_l1_tol`.
+    - When `rehearsal=True`, writes strictly under `derived/shadow/u1-h0009/rehearsal/` and marks
+      `settlement_valid = False` so rehearsal reports can never be mistaken for formal settlement.
     """
     norm_commit = _require_hex40(code_commit, context="N3 Vision 对账")
     if start_day > end_day:
@@ -948,10 +966,13 @@ def reconcile_frozen_track_with_vision(
     matched_n = sum(1 for d in days_out if d.status == "matched")
     mismatch_n = sum(1 for d in days_out if d.status == "weight_mismatch")
     missing_n = sum(1 for d in days_out if d.status == "missing_vision_month")
-    passed = mismatch_n == 0 and missing_n == 0
+    passed = len(days_out) > 0 and mismatch_n == 0 and missing_n == 0
 
     report_obj: dict[str, object] = {
         "schema_version": 1,
+        "mode": "rehearsal" if rehearsal else "formal",
+        "rehearsal": rehearsal,
+        "settlement_valid": (not rehearsal) and passed,
         "start_day": start_day,
         "end_day": end_day,
         "code_commit": norm_commit,
@@ -963,9 +984,10 @@ def reconcile_frozen_track_with_vision(
         "passed": passed,
         "days": [asdict(d) for d in days_out],
     }
+    out_prefix = sh.SHADOW_REHEARSAL_RECONCILE_PREFIX if rehearsal else sh.SHADOW_RECONCILE_PREFIX
     out_key, written = _write_append_only_json(
         store,
-        f"{sh.SHADOW_RECONCILE_PREFIX}{start_day}_{end_day}",
+        f"{out_prefix}{start_day}_{end_day}",
         report_obj,
     )
     return VisionReconcileOutcome(
@@ -980,4 +1002,5 @@ def reconcile_frozen_track_with_vision(
         missing_vision_count=missing_n,
         days=days_out,
         passed=passed,
+        rehearsal=rehearsal,
     )

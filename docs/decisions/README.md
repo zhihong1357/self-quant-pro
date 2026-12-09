@@ -56,3 +56,4 @@
 | [0050](0050-g5-aggtrades-bbo-verify-n7-n8-and-upper-bound-quant.md) | G5 盘口 `aggTrades` 买一/卖一核验（N6(c)）、N7 严格退出码、N8 `code_commit` 与结算全量重跑规则，以及单侧上界检出门槛量化（补充决策 0049） |
 | [0051](0051-g5-step2b-bbo-strength-coverage-n2-n5-settlement.md) | G5 结算前置全闭：外生动态 BBO 容差与 30 天聚合偏差/三分位覆盖审计（N9/N10，更正决策 0050 第 2 条）、每日 `live_quotes` 覆盖与渐进扩窗、`no_trades_in_window` 退出 `2`、§3.3 三项工程小修及 N2–N5（数据质量分离、T+1 Vision 对账、镜像/依赖哈希钉死、GCS 写前缀收紧） |
 | [0052](0052-g5-step2c-per-symbol-bbo-n11-and-settlement-timing-n12.md) | G5 结算前收口：单合约 BBO 偏差检验与外生 Vision 30 日成交额三分位分组（N11）、两阶段结算时间规则（方案 A）与更正决策 0051 N4/N5 生效时机（N12，计时期间禁重跑 setup 与重部署），以及 N5 先加后删与末尾策略断言 |
+| [0053](0053-g5-settlement-workflow-and-rehearsal-n14.md) | G5 结算执行通道与演练模式（N14）：新增主分支手动触发的 `.github/workflows/g5-settlement.yml`（开头机检 `expected_commit == GITHUB_SHA`、240 分钟超时、并发锁）与 `--rehearsal` 演练模式（允许 `<28` 天、写入隔离 `rehearsal/` 前缀、绝不返回 0），并封堵 `reconcile-vision` 零调仓日空过 |
