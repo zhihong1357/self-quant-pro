@@ -89,6 +89,12 @@ VISION_BOOK_DEPTH_URL = (
     "https://data.binance.vision/data/futures/um/daily/bookDepth/"
     "{symbol}/{symbol}-bookDepth-{day}.zip"
 )
+VISION_AGG_TRADES_URL = (
+    "https://data.binance.vision/data/futures/um/daily/aggTrades/"
+    "{symbol}/{symbol}-aggTrades-{day}.zip"
+)
+DEFAULT_AGG_WINDOW_MS = 2_000
+DEFAULT_BBO_TOLERANCE_BPS = 20.0
 _DAY_KEY = re.compile(r"^derived/shadow/u1-h0009/days/(\d{4}-\d{2}-\d{2})\.json$")
 _VALID_FUNDING_INTERVALS = frozenset({1, 2, 4, 8})
 _PERP_DEFAULT_DELIVERY_MS = 4_000_000_000_000  # ~year 2096; Binance perpetuals use year 2100
@@ -223,6 +229,50 @@ class DepthCrossCheck:
     ask_1pct_ratio: float | None
     status: DepthCheckStatus
     detail: str
+
+
+BboCheckStatus = Literal[
+    "ok",
+    "one_sided_ok",
+    "no_trades_in_window",
+    "bbo_mismatch",
+    "invalid_bbo",
+    "missing_agg_archive",
+    "parse_error",
+]
+
+
+@dataclass(frozen=True)
+class BboCrossCheck:
+    symbol: str
+    day: str
+    anchor_time_ms: int
+    anchor_source: Literal["event_time_ms", "fetched_at"]
+    window_ms: int
+    tolerance_bps: float
+    tokyo_best_bid: float | None
+    tokyo_best_ask: float | None
+    tokyo_top_half_spread_bps: float | None
+    nearest_buy_price: float | None
+    nearest_buy_gap_ms: int | None
+    buy_vs_ask_bps: float | None
+    nearest_sell_price: float | None
+    nearest_sell_gap_ms: int | None
+    sell_vs_bid_bps: float | None
+    agg_implied_half_spread_bps: float | None
+    window_trade_count: int
+    status: BboCheckStatus
+    detail: str
+
+
+@dataclass(frozen=True)
+class ShadowVerifyOutcome:
+    day: str
+    code_commit: str
+    out_key: str
+    written: bool
+    depth_checks: list[DepthCrossCheck]
+    bbo_checks: list[BboCrossCheck]
 
 
 @dataclass(frozen=True)
@@ -1748,7 +1798,7 @@ def verify_depth_against_vision(
     """Cross-verify Tokyo live top-20 depth against Binance Vision daily `bookDepth` CSVs.
 
     Checks both timestamp alignment (`<= max_time_gap_minutes`) and cumulative `±1%`
-    orderbook depth consistency (Decision 0048 & Decision 0049 / N6):
+    orderbook depth consistency (Decision 0048, Decision 0049 / N6, Decision 0050):
     - When both sides cover `±1%` (`covers_bid_1pct` and `covers_ask_1pct`), both
       `tokyo / vision` ratios must lie in `[min_depth_ratio, max_depth_ratio]` (default
       `[0.5, 2.0]`) to be `ok`; otherwise status is `depth_mismatch`.
@@ -1757,11 +1807,14 @@ def verify_depth_against_vision(
       `±1%`, so `tokyo_1pct_depth <= vision_1pct_notional * max_depth_ratio` must still hold
       (while any covered side still enforces `[min_depth_ratio, max_depth_ratio]`). Violating
       the bound yields `depth_mismatch`; satisfying it yields `bound_ok`.
-    - Limitation: `bound_ok` is a one-sided upper bound. It catches over-reporting bugs
-      (unit/multiplier mistakes, symbol swaps, inflated quantities), NOT under-reporting
-      bugs; catching under-reporting is deferred to G5 Step 2 (`aggTrades` BBO cross-check).
-    - Snapshots missing `bid_depth_1pct_usd` / `ask_depth_1pct_usd` (legacy or invalid
-      books) yield `levels_insufficient`.
+    - Quantitative limitation (Decision 0050): `bound_ok` is a one-sided upper bound whose
+      minimum detectable inflation factor is approximately `max_depth_ratio / top20_share`
+      (where `top20_share = tokyo_top20_usd / vision_1pct_usd`, e.g., ~84x on BTC where
+      top-20 is ~2.4% of `±1%` depth, ~10x on thinner contracts at 20% share). It catches
+      gross over-reporting only, NOT under-reporting; exact top-of-book bid/ask accuracy is
+      verified by `verify_bbo_against_agg_trades` (N6(c)).
+    - Snapshots missing `bid_depth_1pct_usd` / `ask_depth_1pct_usd` (crossed or empty books,
+      or pre-B2 records) yield `levels_insufficient` (hard failure exit 1 under N7).
     """
     results: list[DepthCrossCheck] = []
     for sym in sorted(tokyo_depths):
@@ -1891,6 +1944,296 @@ def verify_depth_against_vision(
     return results
 
 
+# --- Post-hoc Binance Vision `aggTrades` BBO cross-verification (Decision 0050 / N6(c))
+
+
+@dataclass(frozen=True)
+class AggTradeRow:
+    agg_trade_id: int
+    price: float
+    quantity: float
+    transact_time_ms: int
+    is_buyer_maker: bool
+
+
+def extract_agg_trades_in_window(
+    raw_bytes: bytes,
+    *,
+    center_ms: int,
+    window_ms: int = DEFAULT_AGG_WINDOW_MS,
+) -> tuple[int, list[AggTradeRow]]:
+    """Stream a Binance Vision daily UM `aggTrades` ZIP or CSV and collect rows in `[E-w, E+w]`.
+
+    Uses O(1) streaming decompression and stops early once `transact_time_ms` passes
+    `center_ms + window_ms + 60_000`, so `00:05 UTC` shadow runs avoid decompressing the
+    remaining ~99.6% of multi-million-row daily BTC/ETH archives.
+    Returns `(valid_rows_seen, rows_in_window)`.
+    """
+    if not raw_bytes:
+        return 0, []
+    start_ms = center_ms - window_ms
+    end_ms = center_ms + window_ms
+    early_stop_ms = end_ms + 60_000
+    valid_rows = 0
+    in_window: list[AggTradeRow] = []
+
+    def _scan(text_stream: io.TextIOBase) -> None:
+        nonlocal valid_rows
+        reader = csv.reader(text_stream)
+        for row in reader:
+            if len(row) < 7:
+                continue
+            first = row[0].strip()
+            if not first or not first.isdigit():
+                continue
+            ibm_raw = row[6].strip().lower()
+            if ibm_raw not in ("true", "false"):
+                continue
+            try:
+                agg_id = int(first)
+                price = float(row[1])
+                qty = float(row[2])
+                ts_raw = int(row[5])
+            except ValueError:
+                continue
+            if not (math.isfinite(price) and price > 0.0 and math.isfinite(qty) and qty >= 0.0):
+                continue
+            ts_ms = ts_raw // 1000 if ts_raw > 10**14 else ts_raw
+            if ts_ms <= 0:
+                continue
+            valid_rows += 1
+            if start_ms <= ts_ms <= end_ms:
+                in_window.append(
+                    AggTradeRow(
+                        agg_trade_id=agg_id,
+                        price=price,
+                        quantity=qty,
+                        transact_time_ms=ts_ms,
+                        is_buyer_maker=(ibm_raw == "true"),
+                    )
+                )
+            elif ts_ms > early_stop_ms and ts_ms < 4_000_000_000_000:
+                break
+
+    if raw_bytes[:2] == b"PK":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                names = zf.namelist()
+                if len(names) != 1:
+                    return 0, []
+                with (
+                    zf.open(names[0]) as raw_fp,
+                    io.TextIOWrapper(raw_fp, encoding="utf-8", errors="replace") as txt_fp,
+                ):
+                    _scan(txt_fp)
+        except (zipfile.BadZipFile, OSError, ValueError):
+            return 0, []
+    else:
+        with io.TextIOWrapper(io.BytesIO(raw_bytes), encoding="utf-8", errors="replace") as txt_fp:
+            _scan(txt_fp)
+    return valid_rows, in_window
+
+
+def verify_bbo_against_agg_trades(
+    tokyo_depths: dict[str, DepthSnapshot],
+    agg_bytes_by_symbol: dict[str, bytes | None],
+    *,
+    day_str: str,
+    window_ms: int = DEFAULT_AGG_WINDOW_MS,
+    tolerance_bps: float = DEFAULT_BBO_TOLERANCE_BPS,
+) -> list[BboCrossCheck]:
+    """Cross-verify Tokyo `(best_bid, best_ask)` against Binance Vision daily `aggTrades` (N6(c)).
+
+    In `[E - window_ms, E + window_ms]` around the snapshot exchange timestamp `E`:
+    - Nearest aggressive buy (`is_buyer_maker == False`) must match `best_ask` within
+      `±tolerance_bps` of mid (catches both inflated/wide spreads and collapsed/shifted asks).
+    - Nearest aggressive sell (`is_buyer_maker == True`) must match `best_bid` within
+      `±tolerance_bps` of mid (catches both inflated/wide spreads and collapsed/shifted bids).
+    - Invalid/crossed Tokyo BBO is checked FIRST so a broken recording never hides behind a
+      missing Vision archive.
+    """
+    results: list[BboCrossCheck] = []
+    for sym in sorted(tokyo_depths):
+        snap = tokyo_depths[sym]
+        if snap.event_time_ms is not None and snap.event_time_ms > 0:
+            anchor_ms = snap.event_time_ms
+            anchor_src: Literal["event_time_ms", "fetched_at"] = "event_time_ms"
+        else:
+            anchor_ms = int(
+                datetime.fromisoformat(snap.fetched_at.replace("Z", "+00:00")).timestamp() * 1000
+            )
+            anchor_src = "fetched_at"
+
+        if (
+            snap.best_bid is None
+            or snap.best_ask is None
+            or not (math.isfinite(snap.best_bid) and math.isfinite(snap.best_ask))
+            or snap.best_bid <= 0.0
+            or snap.best_ask <= 0.0
+            or snap.best_bid > snap.best_ask
+        ):
+            results.append(
+                BboCrossCheck(
+                    symbol=sym,
+                    day=day_str,
+                    anchor_time_ms=anchor_ms,
+                    anchor_source=anchor_src,
+                    window_ms=window_ms,
+                    tolerance_bps=tolerance_bps,
+                    tokyo_best_bid=snap.best_bid,
+                    tokyo_best_ask=snap.best_ask,
+                    tokyo_top_half_spread_bps=snap.top_half_spread_bps,
+                    nearest_buy_price=None,
+                    nearest_buy_gap_ms=None,
+                    buy_vs_ask_bps=None,
+                    nearest_sell_price=None,
+                    nearest_sell_gap_ms=None,
+                    sell_vs_bid_bps=None,
+                    agg_implied_half_spread_bps=None,
+                    window_trade_count=0,
+                    status="invalid_bbo",
+                    detail="东京快照买一/卖一缺失、非正或倒挂（录制异常）",
+                )
+            )
+            continue
+
+        raw_agg = agg_bytes_by_symbol.get(sym)
+        if raw_agg is None:
+            results.append(
+                BboCrossCheck(
+                    symbol=sym,
+                    day=day_str,
+                    anchor_time_ms=anchor_ms,
+                    anchor_source=anchor_src,
+                    window_ms=window_ms,
+                    tolerance_bps=tolerance_bps,
+                    tokyo_best_bid=snap.best_bid,
+                    tokyo_best_ask=snap.best_ask,
+                    tokyo_top_half_spread_bps=snap.top_half_spread_bps,
+                    nearest_buy_price=None,
+                    nearest_buy_gap_ms=None,
+                    buy_vs_ask_bps=None,
+                    nearest_sell_price=None,
+                    nearest_sell_gap_ms=None,
+                    sell_vs_bid_bps=None,
+                    agg_implied_half_spread_bps=None,
+                    window_trade_count=0,
+                    status="missing_agg_archive",
+                    detail="Binance Vision 公开归档中缺少该合约当日 aggTrades 文件",
+                )
+            )
+            continue
+
+        valid_rows, window_rows = extract_agg_trades_in_window(
+            raw_agg, center_ms=anchor_ms, window_ms=window_ms
+        )
+        if valid_rows == 0:
+            results.append(
+                BboCrossCheck(
+                    symbol=sym,
+                    day=day_str,
+                    anchor_time_ms=anchor_ms,
+                    anchor_source=anchor_src,
+                    window_ms=window_ms,
+                    tolerance_bps=tolerance_bps,
+                    tokyo_best_bid=snap.best_bid,
+                    tokyo_best_ask=snap.best_ask,
+                    tokyo_top_half_spread_bps=snap.top_half_spread_bps,
+                    nearest_buy_price=None,
+                    nearest_buy_gap_ms=None,
+                    buy_vs_ask_bps=None,
+                    nearest_sell_price=None,
+                    nearest_sell_gap_ms=None,
+                    sell_vs_bid_bps=None,
+                    agg_implied_half_spread_bps=None,
+                    window_trade_count=0,
+                    status="parse_error",
+                    detail="aggTrades 归档损坏或未解析到任何有效成交行",
+                )
+            )
+            continue
+
+        mid = 0.5 * (snap.best_bid + snap.best_ask)
+        buys = [t for t in window_rows if not t.is_buyer_maker]
+        sells = [t for t in window_rows if t.is_buyer_maker]
+        nearest_buy = (
+            min(buys, key=lambda t: (abs(t.transact_time_ms - anchor_ms), t.agg_trade_id))
+            if buys
+            else None
+        )
+        nearest_sell = (
+            min(sells, key=lambda t: (abs(t.transact_time_ms - anchor_ms), t.agg_trade_id))
+            if sells
+            else None
+        )
+
+        buy_diff_bps = (
+            10_000.0 * (nearest_buy.price - snap.best_ask) / mid
+            if nearest_buy is not None
+            else None
+        )
+        sell_diff_bps = (
+            10_000.0 * (nearest_sell.price - snap.best_bid) / mid
+            if nearest_sell is not None
+            else None
+        )
+        implied_half_bps = (
+            10_000.0 * 0.5 * (nearest_buy.price - nearest_sell.price) / mid
+            if (nearest_buy is not None and nearest_sell is not None)
+            else None
+        )
+
+        status: BboCheckStatus
+        if nearest_buy is None and nearest_sell is None:
+            status = "no_trades_in_window"
+            detail = f"快照时间 ±{window_ms / 1000:g} 秒窗口内无公开成交，无法比对买一/卖一"
+        else:
+            buy_bad = buy_diff_bps is not None and abs(buy_diff_bps) > tolerance_bps
+            sell_bad = sell_diff_bps is not None and abs(sell_diff_bps) > tolerance_bps
+            if buy_bad or sell_bad:
+                status = "bbo_mismatch"
+                detail = (
+                    f"东京买一/卖一与公开 aggTrades 成交价偏差超限（允许 ±{tolerance_bps:g} bps）"
+                )
+            elif nearest_buy is not None and nearest_sell is not None:
+                status = "ok"
+                detail = "东京买一与卖一均通过公开 aggTrades 双向成交核验"
+            else:
+                status = "one_sided_ok"
+                detail = "窗口内仅单侧有公开成交，该侧买一/卖一核验通过"
+
+        results.append(
+            BboCrossCheck(
+                symbol=sym,
+                day=day_str,
+                anchor_time_ms=anchor_ms,
+                anchor_source=anchor_src,
+                window_ms=window_ms,
+                tolerance_bps=tolerance_bps,
+                tokyo_best_bid=snap.best_bid,
+                tokyo_best_ask=snap.best_ask,
+                tokyo_top_half_spread_bps=snap.top_half_spread_bps,
+                nearest_buy_price=nearest_buy.price if nearest_buy is not None else None,
+                nearest_buy_gap_ms=(
+                    nearest_buy.transact_time_ms - anchor_ms if nearest_buy is not None else None
+                ),
+                buy_vs_ask_bps=rounded(buy_diff_bps) if buy_diff_bps is not None else None,
+                nearest_sell_price=nearest_sell.price if nearest_sell is not None else None,
+                nearest_sell_gap_ms=(
+                    nearest_sell.transact_time_ms - anchor_ms if nearest_sell is not None else None
+                ),
+                sell_vs_bid_bps=rounded(sell_diff_bps) if sell_diff_bps is not None else None,
+                agg_implied_half_spread_bps=(
+                    rounded(implied_half_bps) if implied_half_bps is not None else None
+                ),
+                window_trade_count=len(window_rows),
+                status=status,
+                detail=detail,
+            )
+        )
+    return results
+
+
 def verify_shadow_day_against_vision(
     store: Store,
     day_str: str,
@@ -1899,8 +2242,11 @@ def verify_shadow_day_against_vision(
     max_time_gap_minutes: float = 15.0,
     min_depth_ratio: float = DEPTH_RATIO_MIN,
     max_depth_ratio: float = DEPTH_RATIO_MAX,
-) -> tuple[list[DepthCrossCheck], str]:
-    """Download public Vision `bookDepth` zips for `day_str` and verify Tokyo snapshots."""
+    agg_window_ms: int = DEFAULT_AGG_WINDOW_MS,
+    bbo_tolerance_bps: float = DEFAULT_BBO_TOLERANCE_BPS,
+    code_commit: str = "",
+) -> ShadowVerifyOutcome:
+    """Download Vision `bookDepth` & `aggTrades` zips for `day_str` and verify Tokyo snapshots."""
     fetcher = vision.http_get if fetch is None else fetch
     record_key = f"{SHADOW_DAYS_PREFIX}{day_str}.json"
     if not store.exists(record_key):
@@ -1908,51 +2254,95 @@ def verify_shadow_day_against_vision(
     record = json.loads(store.get(record_key))
     raw_depths = record.get("orderbook_depths", {})
     tokyo_depths = {sym: DepthSnapshot(**vals) for sym, vals in raw_depths.items()}
-    vision_csvs: dict[str, bytes | None] = {}
-    for sym in sorted(tokyo_depths):
-        url = VISION_BOOK_DEPTH_URL.format(symbol=sym, day=day_str)
-        try:
-            zip_bytes = fetcher(url)
-            vision_csvs[sym] = _extract_single_csv_from_zip(zip_bytes)
-        except Exception:
-            vision_csvs[sym] = None
 
-    checks = verify_depth_against_vision(
+    vision_depth_csvs: dict[str, bytes | None] = {}
+    vision_agg_raw: dict[str, bytes | None] = {}
+    for sym in sorted(tokyo_depths):
+        depth_url = VISION_BOOK_DEPTH_URL.format(symbol=sym, day=day_str)
+        try:
+            depth_zip = fetcher(depth_url)
+        except Exception:
+            vision_depth_csvs[sym] = None
+        else:
+            try:
+                vision_depth_csvs[sym] = _extract_single_csv_from_zip(depth_zip)
+            except Exception:
+                vision_depth_csvs[sym] = b""  # archive fetched but corrupt -> parse_error
+
+        agg_url = VISION_AGG_TRADES_URL.format(symbol=sym, day=day_str)
+        try:
+            vision_agg_raw[sym] = fetcher(agg_url)
+        except Exception:
+            vision_agg_raw[sym] = None
+
+    depth_checks = verify_depth_against_vision(
         tokyo_depths,
-        vision_csvs,
+        vision_depth_csvs,
         day_str=day_str,
         max_time_gap_minutes=max_time_gap_minutes,
         min_depth_ratio=min_depth_ratio,
         max_depth_ratio=max_depth_ratio,
     )
+    bbo_checks = verify_bbo_against_agg_trades(
+        tokyo_depths,
+        vision_agg_raw,
+        day_str=day_str,
+        window_ms=agg_window_ms,
+        tolerance_bps=bbo_tolerance_bps,
+    )
     report_obj = {
         "day": day_str,
+        "code_commit": code_commit,
         "shadow_record_hash": record["hash"],
         "max_time_gap_minutes": max_time_gap_minutes,
         "depth_ratio_band": [min_depth_ratio, max_depth_ratio],
-        "checked_symbols": len(checks),
-        "ok_count": sum(1 for c in checks if c.status == "ok"),
-        "bound_ok_count": sum(1 for c in checks if c.status == "bound_ok"),
-        "levels_insufficient_count": sum(1 for c in checks if c.status == "levels_insufficient"),
-        "depth_mismatch_count": sum(1 for c in checks if c.status == "depth_mismatch"),
-        "missing_vision_archive_count": sum(
-            1 for c in checks if c.status == "missing_vision_archive"
+        "agg_window_ms": agg_window_ms,
+        "bbo_tolerance_bps": bbo_tolerance_bps,
+        "checked_symbols": len(depth_checks),
+        "ok_count": sum(1 for c in depth_checks if c.status == "ok"),
+        "bound_ok_count": sum(1 for c in depth_checks if c.status == "bound_ok"),
+        "levels_insufficient_count": sum(
+            1 for c in depth_checks if c.status == "levels_insufficient"
         ),
-        "stale_timestamp_count": sum(1 for c in checks if c.status == "stale_timestamp"),
-        "parse_error_count": sum(1 for c in checks if c.status == "parse_error"),
-        "checks": [asdict(c) for c in checks],
+        "depth_mismatch_count": sum(1 for c in depth_checks if c.status == "depth_mismatch"),
+        "missing_vision_archive_count": sum(
+            1 for c in depth_checks if c.status == "missing_vision_archive"
+        ),
+        "stale_timestamp_count": sum(1 for c in depth_checks if c.status == "stale_timestamp"),
+        "parse_error_count": sum(1 for c in depth_checks if c.status == "parse_error"),
+        "bbo_ok_count": sum(1 for c in bbo_checks if c.status == "ok"),
+        "bbo_one_sided_ok_count": sum(1 for c in bbo_checks if c.status == "one_sided_ok"),
+        "bbo_no_trades_count": sum(1 for c in bbo_checks if c.status == "no_trades_in_window"),
+        "bbo_mismatch_count": sum(1 for c in bbo_checks if c.status == "bbo_mismatch"),
+        "bbo_invalid_count": sum(1 for c in bbo_checks if c.status == "invalid_bbo"),
+        "bbo_missing_archive_count": sum(
+            1 for c in bbo_checks if c.status == "missing_agg_archive"
+        ),
+        "bbo_parse_error_count": sum(1 for c in bbo_checks if c.status == "parse_error"),
+        "checks": [asdict(c) for c in depth_checks],
+        "bbo_checks": [asdict(c) for c in bbo_checks],
     }
     payload = json.dumps(report_obj, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
     base_key = f"{SHADOW_DEPTH_CHECKS_PREFIX}{day_str}"
     out_key = f"{base_key}.json"
     rev = 0
+    written = False
     while True:
         try:
             store.put(out_key, payload, content_type="application/json")
+            written = True
             break
         except ObjectExists:
             if store.get(out_key) == payload:
+                written = False
                 break
             rev += 1
             out_key = f"{base_key}.r{rev:02d}.json"
-    return checks, out_key
+    return ShadowVerifyOutcome(
+        day=day_str,
+        code_commit=code_commit,
+        out_key=out_key,
+        written=written,
+        depth_checks=depth_checks,
+        bbo_checks=bbo_checks,
+    )

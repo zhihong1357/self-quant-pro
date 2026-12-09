@@ -2,6 +2,22 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-08（PR #53，决策 0050，G5 第 2A 步，闭合第 29 轮全部四项必做）· Antigravity · 落地 `aggTrades` 买一/卖一核验（N6(c)）、N7 严格退出码、N8 `code_commit` 与上界检出门槛量化
+
+**进展**
+- **PR #52（决策 0049）已获模型 B 第 29 轮签字并由所有者合并进 `main`（`8c339bc`）**；东京影子作业仍钉死在 `815d69d` 持续运行（30 天计时零打扰）。
+- **本 PR #53（分支 `antigravity/g5-step2a-aggtrades-bbo-n7-n8`，零改动任何冻结文件，新增 [决策 0050](decisions/0050-g5-aggtrades-bbo-verify-n7-n8-and-upper-bound-quant.md)）一次性闭合模型 B 第 29 轮 §7 全部四项必做要求 + 可选小事**：
+  1. **N6(c)（必做：`aggTrades` 买一/卖一核验）**：`src/sqp/shadow/u1_h0009.py` 新增 `VISION_AGG_TRADES_URL`、O(1) 内存流式解压且越过 `E + window + 60s` 提前中止的 `extract_agg_trades_in_window`、`verify_bbo_against_agg_trades`（`±2` 秒窗口、`±20 bps` 容差，先检 `invalid_bbo` 再检归档缺失，同毫秒按 `agg_trade_id` 最小取盘口顶部首笔成交），并接入 `verify_shadow_day_against_vision` 与 `sqp shadow verify-depth`（严格零价格/价差输出，规则 3）。
+  2. **N7（必做：消除部分空转与异常盘口绿灯）**：`src/sqp/cli.py` 将 `levels_insufficient > 0`（PR #51 起仅代表空侧或交叉盘口）以及 `bbo_mismatch` / `invalid_bbo` / `aggTrades parse_error` 均归为硬失败返回退出码 `1`；任意部分或全部 `missing_vision_archive` / `missing_agg_archive` 或 0 条有效数值核验一律返回退出码 `2`；0 合约非调仓日仍返回 `0`。
+  3. **N8（必做：版本绑定与结算重跑规则）**：核验报告顶层新增 `code_commit`（自动取 `--code-commit` / `SQP_CODE_COMMIT` / `GITHUB_SHA` / `HEAD`，不改冻结工作流即自动携带 `GITHUB_SHA`）；`ShadowVerifyOutcome.written` 区分新写与幂等命中（幂等时 CLI 改打印“与已有报告相同，未新写”）；决策 0050 明确规定 G5 结算时必须用冻结结算提交号重跑全部 30 天核验，不得按“最大修订号”取数。
+  4. **上界检出门槛量化文档（必做）**：在决策 0050 与 `verify_depth_against_vision` docstring 明确量化 `bound_ok` 最小检出倍数约为 `max_depth_ratio ÷ 前 20 档占比`（BTC 约 84 倍，20% 占比冷门币约 10 倍）。
+  5. **测试补齐（`tests/test_g5_shadow.py`）**：补齐 `aggTrades` 双向通过、价差虚高/压扁拦截、交叉盘口即使缺归档也优先 `invalid_bbo` 退出 `1`、流式提前停止与微秒时间戳兼容、N7 部分缺失退出 `2` / 交叉盘口退出 `1`、N8 `code_commit` 换版本生成 `.r01.json` 及幂等提示语回归测试。
+
+**下一步**
+- 将 **第 30 轮复审包（`review_package_b30_pr53_aggtrades_n7_n8.md`）** 交模型 B 核验签字；
+- 模型 B 签字后所有者用 **`Create a merge commit`** 合并 PR #53（同样无需重部署东京作业），周四（2026-12-10）即可用完整版 `bookDepth` + `aggTrades` 核验周三首轮周度调仓实测盘口；
+- 剩余 30 天静默期平滑推进：① G5 第 2B 步（N2 区分数据缺失与真低成交额 + N3 次月 Vision 月归档对账冻结轨 + N4/N5 供应链/前缀加固）；② 0 美元 U2 美联储 DDP H.15（1962 年高通胀股债双杀）免费压测。
+
 ## 2026-12-08（PR #52，决策 0049，闭合模型 B 第 28 轮 N6）· Antigravity · G5 东京区已正式开机启动 30 天计时，补齐盘口深度单侧上界核验与空转退出码 2
 
 **进展**

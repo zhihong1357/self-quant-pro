@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import secrets
+import subprocess
 import sys
 import tomllib
 import traceback
@@ -231,16 +232,42 @@ def _shadow_run_u1(args: argparse.Namespace) -> int:
     return 1 if summary.warnings else 0
 
 
+def _resolve_verify_code_commit(args: argparse.Namespace) -> str:
+    explicit = (getattr(args, "code_commit", "") or "").strip()
+    if explicit:
+        return explicit
+    for env_key in ("SQP_CODE_COMMIT", "GITHUB_SHA"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(Path(args.repo).resolve()), "rev-parse", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        if len(out) == 40:
+            return out
+    except Exception:
+        pass
+    return ""
+
+
 def _shadow_verify_depth(args: argparse.Namespace) -> int:
     from datetime import timedelta
 
     factory, _ = _store_factory(args)
     day_str = args.date if args.date else (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
+    code_commit = _resolve_verify_code_commit(args)
+    agg_window_ms = round(args.agg_window_seconds * 1000)
     try:
-        checks, out_key = shadow_u1.verify_shadow_day_against_vision(
+        outcome = shadow_u1.verify_shadow_day_against_vision(
             factory(),
             day_str,
             max_time_gap_minutes=args.max_gap_minutes,
+            agg_window_ms=agg_window_ms,
+            bbo_tolerance_bps=args.bbo_tolerance_bps,
+            code_commit=code_commit,
         )
     except FileNotFoundError as exc:
         print(str(exc))
@@ -248,9 +275,18 @@ def _shadow_verify_depth(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"盘口深度交叉核验失败：{type(exc).__name__}: {exc}"[:300])
         return 1
+
+    checks = outcome.depth_checks
+    bbo_checks = outcome.bbo_checks
+    write_msg = (
+        f"详细核验结果已写入私有存储：{outcome.out_key}"
+        if outcome.written
+        else f"与已有报告相同，未新写：{outcome.out_key}"
+    )
     if not checks:
-        print(f"{day_str} 无调仓或风控触发的盘口深度记录（0 个合约）；核验报告已写 {out_key}")
+        print(f"{day_str} 无调仓或风控触发的盘口深度记录（0 个合约）；{write_msg}")
         return 0
+
     ok_n = sum(1 for c in checks if c.status == "ok")
     bound_ok_n = sum(1 for c in checks if c.status == "bound_ok")
     insuff_n = sum(1 for c in checks if c.status == "levels_insufficient")
@@ -258,17 +294,42 @@ def _shadow_verify_depth(args: argparse.Namespace) -> int:
     missing_n = sum(1 for c in checks if c.status == "missing_vision_archive")
     stale_n = sum(1 for c in checks if c.status == "stale_timestamp")
     err_n = sum(1 for c in checks if c.status == "parse_error")
+
+    bbo_ok_n = sum(1 for c in bbo_checks if c.status == "ok")
+    bbo_one_n = sum(1 for c in bbo_checks if c.status == "one_sided_ok")
+    bbo_notrade_n = sum(1 for c in bbo_checks if c.status == "no_trades_in_window")
+    bbo_mis_n = sum(1 for c in bbo_checks if c.status == "bbo_mismatch")
+    bbo_inv_n = sum(1 for c in bbo_checks if c.status == "invalid_bbo")
+    bbo_miss_n = sum(1 for c in bbo_checks if c.status == "missing_agg_archive")
+    bbo_err_n = sum(1 for c in bbo_checks if c.status == "parse_error")
+
+    commit_label = outcome.code_commit[:12] if outcome.code_commit else "未设"
     print(
-        f"Binance Vision bookDepth 核验完成（{day_str}）：共 {len(checks)} 个合约，"
-        f"双边通过 {ok_n}、单侧上界通过 {bound_ok_n}、档位缺失 {insuff_n}、"
-        f"深度偏差超限 {mismatch_n}、缺公开归档 {missing_n}、"
+        f"Binance Vision bookDepth 核验完成（{day_str}，代码 {commit_label}）："
+        f"共 {len(checks)} 个合约，双边通过 {ok_n}、单侧上界通过 {bound_ok_n}、"
+        f"档位缺失 {insuff_n}、深度偏差超限 {mismatch_n}、缺公开归档 {missing_n}、"
         f"时间差超限 {stale_n}、解析失败 {err_n}"
     )
-    print(f"详细核验结果已写入私有存储：{out_key}")
-    if mismatch_n > 0 or stale_n > 0 or err_n > 0:
+    print(
+        f"Binance Vision aggTrades 买一/卖一核验（{day_str}）："
+        f"共 {len(bbo_checks)} 个合约，双向通过 {bbo_ok_n}、单侧通过 {bbo_one_n}、"
+        f"窗口无成交 {bbo_notrade_n}、BBO偏差超限 {bbo_mis_n}、BBO无效 {bbo_inv_n}、"
+        f"缺成交归档 {bbo_miss_n}、解析失败 {bbo_err_n}"
+    )
+    print(write_msg)
+
+    if (
+        mismatch_n > 0
+        or stale_n > 0
+        or err_n > 0
+        or insuff_n > 0
+        or bbo_mis_n > 0
+        or bbo_inv_n > 0
+        or bbo_err_n > 0
+    ):
         return 1
-    if ok_n + bound_ok_n == 0:
-        print("今天没有做任何数值比对，不算通过（公开归档通常次日发布，可稍后重跑）")
+    if missing_n > 0 or bbo_miss_n > 0 or (ok_n + bound_ok_n == 0) or (bbo_ok_n + bbo_one_n == 0):
+        print("今天核验不完整或未完成有效数值比对，不算通过（公开归档通常次日发布，可稍后重跑）")
         return 2
     return 0
 
@@ -808,7 +869,7 @@ def main(argv: list[str] | None = None) -> int:
     sr.set_defaults(func=_shadow_run_u1)
     sv = shadow_sub.add_parser(
         "verify-depth",
-        help="用 Binance Vision 公开日频 bookDepth 归档交叉核验东京实测盘口深度",
+        help="用 Binance Vision 公开 bookDepth 与 aggTrades 交叉核验东京盘口深度与买一/卖一",
     )
     sv.add_argument("--repo", default=".", help="读哪个仓库的存储配置")
     sv.add_argument("--local", help="读取和写入这个本机目录，而不是谷歌云存储桶")
@@ -817,7 +878,24 @@ def main(argv: list[str] | None = None) -> int:
         "--max-gap-minutes",
         type=float,
         default=15.0,
-        help="东京实测与公开归档快照允许的最大时间差（分钟，默认 15）",
+        help="东京实测与公开深度归档快照允许的最大时间差（分钟，默认 15）",
+    )
+    sv.add_argument(
+        "--agg-window-seconds",
+        type=float,
+        default=2.0,
+        help="aggTrades 买一/卖一核验的时间窗口半径（秒，默认 ±2）",
+    )
+    sv.add_argument(
+        "--bbo-tolerance-bps",
+        type=float,
+        default=shadow_u1.DEFAULT_BBO_TOLERANCE_BPS,
+        help="东京买一/卖一与公开成交价允许的最大偏差（bps，默认 20）",
+    )
+    sv.add_argument(
+        "--code-commit",
+        default="",
+        help="可选：显式写入核验报告的代码提交号（默认取 SQP_CODE_COMMIT / GITHUB_SHA / HEAD）",
     )
     sv.set_defaults(func=_shadow_verify_depth)
 
