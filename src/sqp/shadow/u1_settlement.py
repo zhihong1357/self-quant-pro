@@ -1,7 +1,8 @@
-"""G5 30-day settlement audits: aggregate BBO bias/coverage (N9, N10) & Vision reconciliation (N3).
+"""G5 30-day settlement audits: aggregate & per-symbol BBO bias/coverage (N9, N10, N11) and Vision
+reconciliation (N3).
 
-Implements Decision 0051:
-1. **Aggregate BBO bias & coverage settlement audit (N9 #1 + N10 #4)**:
+Implements Decision 0051 & Decision 0052:
+1. **Aggregate & per-symbol BBO bias & coverage settlement audit (N9 #1, N10 #4, N11)**:
    - Requires an explicit 40-char lowercase `code_commit` and verifies every included day under
      that exact frozen commit (N8 + Round-30 §3.3).
    - Evaluates signed residuals:
@@ -9,16 +10,25 @@ Implements Decision 0051:
        * `d_bid = 10_000 * (tokyo_best_bid - nearest_sell) / mid` (`= -sell_vs_bid_bps`)
      so systematic spread compression shifts BOTH `d_ask` and `d_bid` positive, while spread
      inflation shifts BOTH negative.
-   - Splits snapshots into liquidity terciles (`tight`, `medium`, `wide`) by recorded half-spread
-     AND also audits each non-empty endpoint source (`orderbook_depth`, `live_quote`) separately
-     so bias in one endpoint cannot hide behind sample volume in the other.
+   - Splits snapshots into liquidity terciles (`tight`, `medium`, `wide`) preferably using
+     **exogenous liquidity** (30-day median daily quote volume from public Binance Vision
+     `um-klines-1h`, strictly inside `U1` forward segment `>= 2026-11-01`, or caller-supplied
+     exogenous liquidity; falls back to recorded half-spread only when unavailable and labels
+     `tercile_grouping_basis` explicitly), AND audits each non-empty endpoint source
+     (`orderbook_depth`, `live_quote`) separately.
    - Every group must satisfy:
        * Verified coverage `>= 90%` (N10 #4; `< 90%` fails the group — no cost conclusion allowed)
        * `|median(d_ask)| <= max(0.5 bps, 0.25 * group_median_recorded_half_spread_bps)`
        * `|median(d_bid)| <= max(0.5 bps, 0.25 * group_median_recorded_half_spread_bps)`
      alongside deterministic bootstrap 95% CIs and `agg_implied_half_spread_bps` median comparison.
+   - **Per-symbol bias gate (N11, Decision 0052)**: catches partial-symbol spread compression
+     diluted out of group medians. For every symbol `c` with `>= 15` trade-matched snapshots:
+       * `|median(d_ask)| <= max(0.5 bps, 0.25 * sym_median_recorded_half_spread_bps, 3 * se_ask)`
+       * `|median(d_bid)| <= max(0.5 bps, 0.25 * sym_median_recorded_half_spread_bps, 3 * se_bid)`
+     Any failing symbol cannot support cost conclusions (`cost_conclusion_allowed=False`);
+     if `> 10%` of eligible symbols fail, the entire settlement audit fails.
 
-2. **T+1 Vision frozen-track reconciliation (N3)**:
+2. **T+1 Vision frozen-track reconciliation (N3, Decision 0051 & 0052)**:
    - Recomputes `frozen_t0006` weights on each shadow rebalance day directly from committed
      Binance Vision monthly `um-klines-1h` and `um-funding` tables (strictly inside `U1` forward
      segment `>= 2026-11-01T00:00:00Z`, NEVER reading the vault — Rule 9) and compares against
@@ -33,7 +43,7 @@ import json
 import math
 import random
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 
 import polars as pl
@@ -49,6 +59,9 @@ DEFAULT_BIAS_FLOOR_BPS = 0.5
 DEFAULT_BIAS_SPREAD_FRACTION = 0.25
 DEFAULT_BOOTSTRAP_DRAWS = 1_000
 DEFAULT_BOOTSTRAP_SEED = 42
+DEFAULT_SYMBOL_MIN_SAMPLES = 15
+DEFAULT_SYMBOL_SE_MULTIPLIER = 3.0
+DEFAULT_MAX_FAILED_SYMBOL_RATIO = 0.10
 DEFAULT_RECONCILE_L1_TOL = 1e-4
 
 # U1 `segments.forward.start` from frozen `registry/universes/U1.toml` (Rule 9: NEVER read vault).
@@ -84,6 +97,27 @@ class SettlementBboGroup:
 
 
 @dataclass(frozen=True)
+class SettlementSymbolBboCheck:
+    """N11 per-symbol bias test result (Decision 0052)."""
+
+    symbol: str
+    total_snapshots: int
+    trade_matched_count: int
+    eligible: bool
+    median_recorded_half_spread_bps: float | None
+    n_ask_samples: int
+    median_d_ask_bps: float | None
+    bootstrap_se_d_ask_bps: float | None
+    ask_limit_bps: float | None
+    n_bid_samples: int
+    median_d_bid_bps: float | None
+    bootstrap_se_d_bid_bps: float | None
+    bid_limit_bps: float | None
+    passed: bool | None
+    cost_conclusion_allowed: bool
+
+
+@dataclass(frozen=True)
 class SettlementAuditOutcome:
     start_day: str
     end_day: str
@@ -98,6 +132,12 @@ class SettlementAuditOutcome:
     source_groups: list[SettlementBboGroup]
     passed: bool
     fail_reasons: tuple[str, ...]
+    tercile_grouping_basis: str = "fallback_recorded_half_spread"
+    symbol_checks: list[SettlementSymbolBboCheck] = field(default_factory=list)
+    eligible_symbol_count: int = 0
+    failed_symbol_count: int = 0
+    failed_symbol_ratio: float = 0.0
+    symbol_gate_passed: bool = True
 
 
 @dataclass(frozen=True)
@@ -161,17 +201,18 @@ def _quantile_sorted(sorted_vals: list[float], q: float) -> float:
     return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
 
 
-def _bootstrap_median_ci(
+def _bootstrap_median_stats(
     vals: list[float],
     *,
     draws: int = DEFAULT_BOOTSTRAP_DRAWS,
     seed: int = DEFAULT_BOOTSTRAP_SEED,
-) -> tuple[float, float] | None:
+) -> tuple[tuple[float, float], float] | None:
+    """Return `(ci95, bootstrap_se)` of the sample median using a deterministic RNG."""
     if not vals:
         return None
     if len(vals) == 1 or draws <= 0:
         v = rounded(vals[0]) or vals[0]
-        return (v, v)
+        return (v, v), 0.0
     rng = random.Random(seed)
     n = len(vals)
     boot: list[float] = []
@@ -180,10 +221,24 @@ def _bootstrap_median_ci(
         med = _median(sample)
         if med is not None:
             boot.append(med)
+    mean_b = sum(boot) / len(boot)
+    var_b = sum((x - mean_b) ** 2 for x in boot) / (len(boot) - 1) if len(boot) > 1 else 0.0
+    se = math.sqrt(max(0.0, var_b))
     boot.sort()
     lo = _quantile_sorted(boot, 0.025)
     hi = _quantile_sorted(boot, 0.975)
-    return (rounded(lo) if lo is not None else lo, rounded(hi) if hi is not None else hi)
+    ci = (rounded(lo) if lo is not None else lo, rounded(hi) if hi is not None else hi)
+    return ci, se
+
+
+def _bootstrap_median_ci(
+    vals: list[float],
+    *,
+    draws: int = DEFAULT_BOOTSTRAP_DRAWS,
+    seed: int = DEFAULT_BOOTSTRAP_SEED,
+) -> tuple[float, float] | None:
+    stats = _bootstrap_median_stats(vals, draws=draws, seed=seed)
+    return None if stats is None else stats[0]
 
 
 def _evaluate_group(
@@ -281,6 +336,153 @@ def _evaluate_group(
     )
 
 
+def _evaluate_symbol(
+    symbol: str,
+    checks: list[sh.BboCrossCheck],
+    *,
+    symbol_min_samples: int,
+    bias_floor_bps: float,
+    bias_spread_fraction: float,
+    symbol_se_multiplier: float,
+    bootstrap_draws: int,
+    seed: int,
+) -> SettlementSymbolBboCheck:
+    """N11 per-symbol bias check (Decision 0052 / Model B Round-31 §3.3)."""
+    total = len(checks)
+    trade_matched = sum(1 for c in checks if c.status in ("ok", "one_sided_ok", "bbo_mismatch"))
+    eligible = trade_matched >= symbol_min_samples
+
+    rec_spreads = [
+        c.tokyo_top_half_spread_bps
+        for c in checks
+        if c.tokyo_top_half_spread_bps is not None and math.isfinite(c.tokyo_top_half_spread_bps)
+    ]
+    med_rec = _median(rec_spreads)
+    med_rec_pos = med_rec if (med_rec is not None and med_rec > 0.0) else 0.0
+
+    d_ask_vals = [
+        c.buy_vs_ask_bps
+        for c in checks
+        if c.buy_vs_ask_bps is not None and math.isfinite(c.buy_vs_ask_bps)
+    ]
+    d_bid_vals = [
+        -c.sell_vs_bid_bps
+        for c in checks
+        if c.sell_vs_bid_bps is not None and math.isfinite(c.sell_vs_bid_bps)
+    ]
+    med_ask = _median(d_ask_vals)
+    med_bid = _median(d_bid_vals)
+
+    ask_stats = _bootstrap_median_stats(d_ask_vals, draws=bootstrap_draws, seed=seed)
+    bid_stats = _bootstrap_median_stats(d_bid_vals, draws=bootstrap_draws, seed=seed + 1009)
+    se_ask = None if ask_stats is None else ask_stats[1]
+    se_bid = None if bid_stats is None else bid_stats[1]
+
+    ask_limit = (
+        max(
+            bias_floor_bps,
+            bias_spread_fraction * med_rec_pos,
+            symbol_se_multiplier * se_ask,
+        )
+        if se_ask is not None
+        else None
+    )
+    bid_limit = (
+        max(
+            bias_floor_bps,
+            bias_spread_fraction * med_rec_pos,
+            symbol_se_multiplier * se_bid,
+        )
+        if se_bid is not None
+        else None
+    )
+
+    sym_passed: bool | None
+    if not eligible:
+        sym_passed = None
+    else:
+        sym_passed = (
+            med_ask is not None
+            and med_bid is not None
+            and ask_limit is not None
+            and bid_limit is not None
+            and abs(med_ask) <= ask_limit
+            and abs(med_bid) <= bid_limit
+        )
+
+    return SettlementSymbolBboCheck(
+        symbol=symbol,
+        total_snapshots=total,
+        trade_matched_count=trade_matched,
+        eligible=eligible,
+        median_recorded_half_spread_bps=rounded(med_rec) if med_rec is not None else None,
+        n_ask_samples=len(d_ask_vals),
+        median_d_ask_bps=rounded(med_ask) if med_ask is not None else None,
+        bootstrap_se_d_ask_bps=rounded(se_ask) if se_ask is not None else None,
+        ask_limit_bps=rounded(ask_limit) if ask_limit is not None else None,
+        n_bid_samples=len(d_bid_vals),
+        median_d_bid_bps=rounded(med_bid) if med_bid is not None else None,
+        bootstrap_se_d_bid_bps=rounded(se_bid) if se_bid is not None else None,
+        bid_limit_bps=rounded(bid_limit) if bid_limit is not None else None,
+        passed=sym_passed,
+        cost_conclusion_allowed=bool(sym_passed),
+    )
+
+
+def _median_daily_volume_by_symbol(k_df: pl.DataFrame) -> dict[str, float]:
+    if k_df.is_empty():
+        return {}
+    daily = (
+        k_df.filter(pl.col("quote_volume").is_finite() & (pl.col("quote_volume") >= 0.0))
+        .with_columns(pl.col("open_time").dt.truncate("1d").alias("day"))
+        .group_by(["symbol", "day"])
+        .agg(pl.col("quote_volume").sum().alias("daily_qv"))
+    )
+    if daily.is_empty():
+        return {}
+    med_df = daily.group_by("symbol").agg(pl.col("daily_qv").median().alias("med_qv"))
+    out: dict[str, float] = {}
+    for row in med_df.iter_rows(named=True):
+        val = row["med_qv"]
+        if val is not None and math.isfinite(float(val)):
+            out[str(row["symbol"])] = float(val)
+    return out
+
+
+def _load_exogenous_liquidity_from_vision(
+    store: Store,
+    *,
+    start_day: str,
+    end_day: str,
+) -> dict[str, float]:
+    """Load exogenous 30-day median daily quote volume (USD) per symbol from committed
+    Binance Vision `um-klines-1h` strictly within U1 forward segment (Rule 9).
+
+    Prioritizes strictly pre-window `[max(2026-11-01, start_day - 30d), start_day)` bars;
+    any symbol listed mid-window falls back to its public Vision volume in `[start_day, end_day]`.
+    """
+    start_dt = datetime.fromisoformat(f"{start_day}T00:00:00+00:00")
+    end_dt = datetime.fromisoformat(f"{end_day}T00:00:00+00:00") + timedelta(days=1)
+    if end_dt <= U1_FORWARD_START_UTC:
+        return {}
+    lookback_start = max(U1_FORWARD_START_UTC, start_dt - timedelta(days=sh.T0006_LIQUIDITY_DAYS))
+    k_df = _load_vision_forward_table(
+        store,
+        "um-klines-1h",
+        start_utc=lookback_start,
+        end_utc=end_dt,
+        dedup_keys=["symbol", "open_time"],
+    )
+    if k_df.is_empty():
+        return {}
+    pre_df = k_df.filter(pl.col("knowable_time") <= start_dt)
+    out = _median_daily_volume_by_symbol(pre_df)
+    in_df = k_df.filter(pl.col("knowable_time") > start_dt)
+    for sym, vol in _median_daily_volume_by_symbol(in_df).items():
+        out.setdefault(sym, vol)
+    return out
+
+
 def _write_append_only_json(
     store: Store, base_key: str, report_obj: dict[str, object]
 ) -> tuple[str, bool]:
@@ -306,13 +508,17 @@ def audit_g5_bbo_settlement(
     code_commit: str,
     outcomes: list[sh.ShadowVerifyOutcome] | None = None,
     fetch: vision.Fetch | None = None,
+    exogenous_liquidity_by_symbol: dict[str, float] | None = None,
     min_coverage_rate: float = DEFAULT_MIN_COVERAGE_RATE,
     bias_floor_bps: float = DEFAULT_BIAS_FLOOR_BPS,
     bias_spread_fraction: float = DEFAULT_BIAS_SPREAD_FRACTION,
     bootstrap_draws: int = DEFAULT_BOOTSTRAP_DRAWS,
     seed: int = DEFAULT_BOOTSTRAP_SEED,
+    symbol_min_samples: int = DEFAULT_SYMBOL_MIN_SAMPLES,
+    symbol_se_multiplier: float = DEFAULT_SYMBOL_SE_MULTIPLIER,
+    max_failed_symbol_ratio: float = DEFAULT_MAX_FAILED_SYMBOL_RATIO,
 ) -> SettlementAuditOutcome:
-    """Run the G5 30-day aggregate BBO bias & liquidity-tercile coverage audit (N9 + N10).
+    """Run the G5 30-day aggregate & per-symbol BBO settlement audit (N9, N10, N11).
 
     If `outcomes` is omitted, deterministically re-verifies every shadow day in
     `[start_day, end_day]` under the single frozen `code_commit` (N8 settlement discipline).
@@ -352,12 +558,43 @@ def audit_g5_bbo_settlement(
     hard_errors = sum(1 for c in all_checks if c.status in ("invalid_bbo", "parse_error"))
     missing_archives = sum(1 for c in all_checks if c.status == "missing_agg_archive")
 
-    # Group by liquidity terciles using recorded half-spread (checks with missing half-spread
-    # stay counted in hard_errors and are placed into the widest group so coverage never inflates).
-    def _sort_key(c: sh.BboCrossCheck) -> tuple[int, float, str, str, str]:
-        if c.tokyo_top_half_spread_bps is not None and math.isfinite(c.tokyo_top_half_spread_bps):
-            return (0, c.tokyo_top_half_spread_bps, c.day, c.symbol, c.source)
-        return (1, float("inf"), c.day, c.symbol, c.source)
+    # Resolve exogenous liquidity grouping basis (N11 §3.3 #3): prefer caller-supplied or public
+    # Vision 30d median daily quote volume so grouping cannot be distorted by tampered spreads.
+    audited_syms = {c.symbol for c in all_checks}
+    exog_liq: dict[str, float] = {}
+    grouping_basis = "fallback_recorded_half_spread"
+    if exogenous_liquidity_by_symbol is not None:
+        clean_supplied = {
+            str(k): float(v)
+            for k, v in exogenous_liquidity_by_symbol.items()
+            if math.isfinite(float(v)) and float(v) >= 0.0
+        }
+        if clean_supplied and (audited_syms & set(clean_supplied)):
+            exog_liq = clean_supplied
+            grouping_basis = "exogenous_supplied_liquidity"
+    else:
+        vision_liq = _load_exogenous_liquidity_from_vision(
+            store, start_day=start_day, end_day=end_day
+        )
+        if vision_liq and (audited_syms & set(vision_liq)):
+            exog_liq = vision_liq
+            grouping_basis = "exogenous_vision_30d_volume"
+
+    if exog_liq:
+
+        def _sort_key(c: sh.BboCrossCheck) -> tuple[int, float, str, str, str]:
+            vol = exog_liq.get(c.symbol)
+            if vol is not None and math.isfinite(vol) and vol >= 0.0:
+                return (0, -vol, c.day, c.symbol, c.source)
+            return (1, 0.0, c.day, c.symbol, c.source)
+    else:
+
+        def _sort_key(c: sh.BboCrossCheck) -> tuple[int, float, str, str, str]:
+            if c.tokyo_top_half_spread_bps is not None and math.isfinite(
+                c.tokyo_top_half_spread_bps
+            ):
+                return (0, c.tokyo_top_half_spread_bps, c.day, c.symbol, c.source)
+            return (1, float("inf"), c.day, c.symbol, c.source)
 
     ordered = sorted(all_checks, key=_sort_key)
     n = len(ordered)
@@ -406,6 +643,30 @@ def audit_g5_bbo_settlement(
                 )
             )
 
+    # N11: Per-symbol bias check across all symbols with >= symbol_min_samples matched trades.
+    by_sym: dict[str, list[sh.BboCrossCheck]] = {}
+    for c in all_checks:
+        by_sym.setdefault(c.symbol, []).append(c)
+    symbol_checks = [
+        _evaluate_symbol(
+            sym,
+            by_sym[sym],
+            symbol_min_samples=symbol_min_samples,
+            bias_floor_bps=bias_floor_bps,
+            bias_spread_fraction=bias_spread_fraction,
+            symbol_se_multiplier=symbol_se_multiplier,
+            bootstrap_draws=bootstrap_draws,
+            seed=seed + 2_000 + idx * 31,
+        )
+        for idx, sym in enumerate(sorted(by_sym))
+    ]
+    eligible_syms = [s for s in symbol_checks if s.eligible]
+    failed_syms = [s for s in eligible_syms if s.passed is False]
+    eligible_sym_n = len(eligible_syms)
+    failed_sym_n = len(failed_syms)
+    failed_sym_ratio = (failed_sym_n / eligible_sym_n) if eligible_sym_n > 0 else 0.0
+    symbol_gate_passed = failed_sym_ratio <= max_failed_symbol_ratio if eligible_sym_n > 0 else True
+
     fail_reasons: list[str] = []
     if not all_checks:
         fail_reasons.append("zero_bbo_snapshots")
@@ -418,11 +679,15 @@ def audit_g5_bbo_settlement(
             fail_reasons.append(f"coverage_below_threshold:{grp.group_name}")
         if not grp.bias_passed:
             fail_reasons.append(f"bias_exceeds_limit:{grp.group_name}")
+    if not symbol_gate_passed:
+        fail_reasons.append(
+            f"symbol_bias_failure_rate_exceeds_limit:{failed_sym_n}/{eligible_sym_n}"
+        )
 
     passed = len(fail_reasons) == 0
 
     report_obj: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "start_day": start_day,
         "end_day": end_day,
         "code_commit": norm_commit,
@@ -435,10 +700,19 @@ def audit_g5_bbo_settlement(
         "bias_spread_fraction": bias_spread_fraction,
         "bootstrap_draws": bootstrap_draws,
         "bootstrap_seed": seed,
+        "tercile_grouping_basis": grouping_basis,
+        "symbol_min_samples": symbol_min_samples,
+        "symbol_se_multiplier": symbol_se_multiplier,
+        "max_failed_symbol_ratio": max_failed_symbol_ratio,
+        "eligible_symbol_count": eligible_sym_n,
+        "failed_symbol_count": failed_sym_n,
+        "failed_symbol_ratio": rounded(failed_sym_ratio) or 0.0,
+        "symbol_gate_passed": symbol_gate_passed,
         "passed": passed,
         "fail_reasons": fail_reasons,
         "tercile_groups": [asdict(g) for g in tercile_groups],
         "source_groups": [asdict(g) for g in source_groups],
+        "symbol_checks": [asdict(s) for s in symbol_checks],
     }
     out_key, written = _write_append_only_json(
         store,
@@ -459,6 +733,12 @@ def audit_g5_bbo_settlement(
         source_groups=source_groups,
         passed=passed,
         fail_reasons=tuple(fail_reasons),
+        tercile_grouping_basis=grouping_basis,
+        symbol_checks=symbol_checks,
+        eligible_symbol_count=eligible_sym_n,
+        failed_symbol_count=failed_sym_n,
+        failed_symbol_ratio=rounded(failed_sym_ratio) or 0.0,
+        symbol_gate_passed=symbol_gate_passed,
     )
 
 

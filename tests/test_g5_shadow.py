@@ -2501,3 +2501,313 @@ def test_n4_n5_supply_chain_pinning_and_gcs_prefix_condition():
         "ledger/approvals/1.used.json",
     ):
         assert not any(denied_key.startswith(p) for p in allowed_prefixes), denied_key
+
+    # Round-31 §2.5 N5 polish: add conditional binding FIRST, remove unconditional SECOND,
+    # and assert via get-iam-policy + N5_VERIFY_CODE that zero unconditional binding remains.
+    add_pos = setup_src.index('--condition="expression=${CREATOR_COND},')
+    rem_pos = setup_src.index("remove-iam-policy-binding")
+    assert add_pos < rem_pos, "must add conditional binding before removing legacy unconditional"
+    m_verify = re.search(r'^readonly N5_VERIFY_CODE="([^"]+)"$', setup_src, re.M)
+    assert m_verify is not None
+    verify_code = m_verify.group(1)
+    assert "get-iam-policy" in setup_src
+
+    sa_member = "serviceAccount:sqp-shadow-u1@demo.iam.gserviceaccount.com"
+    want_expr = creator_cond.replace("${BUCKET}", "demo-sqp-data")
+
+    def _run_verify(policy: dict) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", verify_code, sa_member, want_expr],
+            input=json.dumps(policy),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Valid policy: only conditional objectCreator + unconditional objectViewer -> exit 0!
+    ok_res = _run_verify(
+        {
+            "bindings": [
+                {
+                    "role": "roles/storage.objectCreator",
+                    "members": [sa_member],
+                    "condition": {"expression": want_expr, "title": "t"},
+                },
+                {"role": "roles/storage.objectViewer", "members": [sa_member]},
+            ]
+        }
+    )
+    assert ok_res.returncode == 0
+
+    # Leaked legacy unconditional binding alongside conditional -> MUST FAIL!
+    leaked_res = _run_verify(
+        {
+            "bindings": [
+                {
+                    "role": "roles/storage.objectCreator",
+                    "members": [sa_member],
+                    "condition": {"expression": want_expr, "title": "t"},
+                },
+                {"role": "roles/storage.objectCreator", "members": [sa_member]},
+            ]
+        }
+    )
+    assert leaked_res.returncode != 0
+    assert "无条件 objectCreator" in leaked_res.stderr
+
+    # Missing or wrong conditional expression -> MUST FAIL!
+    wrong_res = _run_verify(
+        {
+            "bindings": [
+                {
+                    "role": "roles/storage.objectCreator",
+                    "members": [sa_member],
+                    "condition": {"expression": "true", "title": "wrong"},
+                }
+            ]
+        }
+    )
+    assert wrong_res.returncode != 0
+
+
+def test_n11_per_symbol_bias_probe_and_exogenous_liquidity_terciles(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """Round-31 N11: exact 6/30-symbol 1 bps compression probe passes old group medians yet fails
+    per-symbol check; <=10% failing excludes only those symbols; Vision 30d volume drives terciles;
+    CLI prints counts only (zero symbol names or bps values, Rule 3)."""
+    import hashlib
+    import random
+
+    from sqp import cli
+    from sqp.data import build as data_build
+    from sqp.shadow import u1_settlement as settle
+
+    syms = [f"S{i:02d}USDT" for i in range(30)]
+    # 6/30 symbols (20%, 2 per spread tier) compressed 1.0 bps across 1.2..4.1 bps spreads.
+    compressed_6 = {syms[i] for i in (2, 7, 12, 17, 22, 27)}
+
+    def _build_probe_outcomes(
+        compressed: set[str],
+        *,
+        extra_short_sym: bool = False,
+        tamper_spread_on_low_vol: bool = False,
+    ) -> list[sh.ShadowVerifyOutcome]:
+        rng = random.Random(31415)
+        base_d = date(2026, 12, 9)
+        outcomes: list[sh.ShadowVerifyOutcome] = []
+        for d_idx in range(30):
+            day_s = (base_d + timedelta(days=d_idx)).isoformat()
+            q_checks: list[sh.BboCrossCheck] = []
+            for idx, sym in enumerate(syms):
+                is_comp = sym in compressed
+                bias = 1.0 if is_comp else 0.0
+                # True half-spreads span 1.2..4.1 bps; compressed symbols drop by 1.0 bps, so
+                # <=30% of each tercile is affected (old tercile medians stay well below limit!).
+                true_half = 1.2 + 0.1 * idx
+                rec_half = round(true_half - bias, 4)
+                if tamper_spread_on_low_vol:
+                    rec_half = 0.5 if idx >= 20 else 3.0
+                d_ask = bias + rng.gauss(0.0, 0.3)
+                d_bid = bias + rng.gauss(0.0, 0.3)
+                # All individual snapshots stay < 2.0 bps tol -> status == "ok"!
+                d_ask = max(-1.85, min(1.85, d_ask))
+                d_bid = max(-1.85, min(1.85, d_bid))
+                q_checks.append(
+                    sh.BboCrossCheck(
+                        symbol=sym,
+                        day=day_s,
+                        anchor_time_ms=1_765_238_700_000,
+                        anchor_source="quote_time_ms",
+                        window_ms=2_000,
+                        tolerance_bps=2.0,
+                        tokyo_best_bid=100.0 * (1.0 - rec_half / 10_000.0),
+                        tokyo_best_ask=100.0 * (1.0 + rec_half / 10_000.0),
+                        tokyo_top_half_spread_bps=rec_half,
+                        nearest_buy_price=100.0,
+                        nearest_buy_gap_ms=40,
+                        buy_vs_ask_bps=d_ask,
+                        nearest_sell_price=100.0,
+                        nearest_sell_gap_ms=-40,
+                        sell_vs_bid_bps=-d_bid,
+                        agg_implied_half_spread_bps=rec_half + 0.5 * (d_ask + d_bid),
+                        window_trade_count=2,
+                        status="ok",
+                        detail="probe",
+                        source="live_quote",
+                    )
+                )
+            if extra_short_sym and d_idx < 10:
+                # Only 10 samples (< 15 min) -> ineligible for per-symbol bias test!
+                q_checks.append(
+                    sh.BboCrossCheck(
+                        symbol="SHORTUSDT",
+                        day=day_s,
+                        anchor_time_ms=1_765_238_700_000,
+                        anchor_source="quote_time_ms",
+                        window_ms=2_000,
+                        tolerance_bps=2.0,
+                        tokyo_best_bid=99.97,
+                        tokyo_best_ask=100.03,
+                        tokyo_top_half_spread_bps=3.0,
+                        nearest_buy_price=100.03,
+                        nearest_buy_gap_ms=40,
+                        buy_vs_ask_bps=0.05,
+                        nearest_sell_price=99.97,
+                        nearest_sell_gap_ms=-40,
+                        sell_vs_bid_bps=-0.05,
+                        agg_implied_half_spread_bps=3.0,
+                        window_trade_count=2,
+                        status="ok",
+                        detail="short",
+                        source="live_quote",
+                    )
+                )
+            outcomes.append(
+                sh.ShadowVerifyOutcome(
+                    day=day_s,
+                    code_commit=SHA40,
+                    out_key=f"derived/shadow/u1-h0009/depth-checks/{day_s}.json",
+                    written=False,
+                    depth_checks=[],
+                    bbo_checks=[],
+                    quote_bbo_checks=q_checks,
+                )
+            )
+        return outcomes
+
+    # 1. Model B Round-31 §3.2 exact probe: old group medians ALL pass, N11 catches all 6/30!
+    store = LocalStore(tmp_path / "probe6")
+    probe_out = settle.audit_g5_bbo_settlement(
+        store,
+        start_day="2026-12-09",
+        end_day="2027-01-07",
+        code_commit=SHA40,
+        outcomes=_build_probe_outcomes(compressed_6),
+    )
+    assert all(g.passed for g in probe_out.tercile_groups), "old terciles must pass on 6/30 probe"
+    assert all(g.passed for g in probe_out.source_groups), "old source group must pass on probe"
+    assert probe_out.eligible_symbol_count == 30
+    assert probe_out.failed_symbol_count == 6
+    assert probe_out.failed_symbol_ratio == 0.2
+    assert probe_out.symbol_gate_passed is False
+    assert probe_out.passed is False
+    assert "symbol_bias_failure_rate_exceeds_limit:6/30" in probe_out.fail_reasons
+    sym_map = {s.symbol: s for s in probe_out.symbol_checks}
+    for s in syms:
+        if s in compressed_6:
+            assert sym_map[s].passed is False and sym_map[s].cost_conclusion_allowed is False
+        else:
+            assert sym_map[s].passed is True and sym_map[s].cost_conclusion_allowed is True
+
+    # 2. Sub-10% (2/30 = 6.7%) + short-lived symbol (< 15 samples): overall passes, 2 excluded!
+    compressed_2 = {syms[0], syms[1]}
+    sub10_out = settle.audit_g5_bbo_settlement(
+        LocalStore(tmp_path / "probe2"),
+        start_day="2026-12-09",
+        end_day="2027-01-07",
+        code_commit=SHA40,
+        outcomes=_build_probe_outcomes(compressed_2, extra_short_sym=True),
+    )
+    assert sub10_out.eligible_symbol_count == 30
+    assert sub10_out.failed_symbol_count == 2
+    assert sub10_out.symbol_gate_passed is True
+    assert sub10_out.passed is True
+    s2_map = {s.symbol: s for s in sub10_out.symbol_checks}
+    assert s2_map[syms[0]].passed is False and s2_map[syms[0]].cost_conclusion_allowed is False
+    assert s2_map[syms[1]].passed is False and s2_map[syms[1]].cost_conclusion_allowed is False
+    assert s2_map["SHORTUSDT"].eligible is False
+    assert s2_map["SHORTUSDT"].passed is None
+    assert s2_map["SHORTUSDT"].cost_conclusion_allowed is False
+
+    # 3. Exogenous liquidity terciles from committed forward Vision `um-klines-1h` (2026-11):
+    # S00..S09 = $50M/day, S10..S19 = $5M/day, S20..S29 = $1.2M/day. Even if Tokyo tampers
+    # S20..S29's recorded half-spread down to 0.5 bps, exogenous volume pins them in tercile_wide!
+    store_vis = LocalStore(tmp_path / "exog_vis")
+    k_rows: list[tuple] = []
+    for d_off in range(5):
+        bar_t = datetime(2026, 11, 15 + d_off, 0, 0, tzinfo=UTC)
+        for idx, sym in enumerate(syms):
+            qv = 50_000_000.0 if idx < 10 else (5_000_000.0 if idx < 20 else 1_200_000.0)
+            k_rows.append(
+                (
+                    sym,
+                    bar_t,
+                    bar_t + timedelta(minutes=59, milliseconds=999),
+                    bar_t + timedelta(hours=1),
+                    100.0,
+                    100.5,
+                    99.5,
+                    100.0,
+                    qv / 100.0,
+                    qv,
+                )
+            )
+    k_df = pl.DataFrame(
+        k_rows,
+        orient="row",
+        schema={
+            "symbol": pl.String,
+            "open_time": TIME,
+            "close_time": TIME,
+            "knowable_time": TIME,
+            "open": pl.Float64,
+            "high": pl.Float64,
+            "low": pl.Float64,
+            "close": pl.Float64,
+            "volume": pl.Float64,
+            "quote_volume": pl.Float64,
+        },
+    )
+    buf = io.BytesIO()
+    k_df.write_parquet(buf)
+    raw_pq = buf.getvalue()
+    pkey = f"{data_build.DATASET_PREFIX}um-klines-1h/{data_build.VERSION}/2026-11.r01.parquet"
+    store_vis.put(pkey, raw_pq)
+    store_vis.put(
+        data_build.checksum_key(pkey),
+        json.dumps(
+            {"key": pkey, "bytes": len(raw_pq), "sha256": hashlib.sha256(raw_pq).hexdigest()}
+        ).encode(),
+    )
+    store_vis.put(
+        pkey.removesuffix(".parquet") + ".inputs.json", json.dumps({"inputs": []}).encode()
+    )
+
+    exog_out = settle.audit_g5_bbo_settlement(
+        store_vis,
+        start_day="2026-12-09",
+        end_day="2027-01-07",
+        code_commit=SHA40,
+        outcomes=_build_probe_outcomes(set(), tamper_spread_on_low_vol=True),
+    )
+    assert exog_out.tercile_grouping_basis == "exogenous_vision_30d_volume"
+    assert exog_out.passed is True
+    # S20..S29 (fake 0.5 bps spread, lowest Vision volume) MUST stay in tercile_wide!
+    t_by = {g.group_name: g for g in exog_out.tercile_groups}
+    assert t_by["tercile_wide"].median_recorded_half_spread_bps == 0.5
+    assert t_by["tercile_tight"].median_recorded_half_spread_bps == 3.0
+
+    # 4. CLI `sqp shadow settle-audit` returns exit 1 and prints ZERO symbol names / bps values!
+    monkeypatch.setattr(settle, "audit_g5_bbo_settlement", lambda *a, **kw: probe_out)
+    rc = cli.main(
+        [
+            "shadow",
+            "settle-audit",
+            "--local",
+            str(tmp_path / "probe6"),
+            "--start-date",
+            "2026-12-09",
+            "--end-date",
+            "2027-01-07",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    cli_out = capsys.readouterr().out
+    assert rc == 1
+    assert "单合约偏差检验：达标样本合约 30 个，不通过 6 个（单合约门禁 不过）" in cli_out
+    for sym in syms:
+        assert sym not in cli_out
+    for canary in ("1.02", "0.94", "1.07", "2.0", "3.0"):
+        assert canary not in cli_out
