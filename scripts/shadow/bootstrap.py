@@ -25,7 +25,24 @@ import zipfile
 
 REPO = "zhihong1357/self-quant-pro"
 UV = "0.11.32"
+# Official PyPI SHA-256 hashes for uv==0.11.32 Linux wheels (x86_64 & aarch64, glibc & musl;
+# verified against https://pypi.org/pypi/uv/0.11.32/json on 2026-12-09, Decision 0051 / N4).
+UV_HASHES = (
+    "3da76cd4e2697de30928b8a8524bd39183ac1e08cb7e72833807c022b7cba6c4",  # manylinux_2_17_x86_64
+    "77f4356548ee8dc47efae154efd4e930c65570e7d4971c57bdef592f6eefb39c",  # musllinux_1_1_x86_64
+    "125c142363d0842c8506a057da56bae182e2aa3957344f57dd9ef20ea10f06b0",  # manylinux_2_17_aarch64
+    "be0799f1ad70c755d10de5aaf46af94199d4f16a992f90278f2662350cd3f4fe",  # manylinux_2_28_aarch64
+)
 SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+def build_uv_requirements() -> str:
+    """Return a pip `--require-hashes` requirements snippet pinning exact `uv` wheels."""
+    lines = [f"uv=={UV} \\"]
+    for idx, digest in enumerate(UV_HASHES):
+        suffix = " \\" if idx < len(UV_HASHES) - 1 else ""
+        lines.append(f"    --hash=sha256:{digest}{suffix}")
+    return "\n".join(lines) + "\n"
 
 
 def _get(url: str, timeout: float = 120, attempts: int = 3) -> bytes:
@@ -73,7 +90,21 @@ def main() -> int:
         bundle.extractall(work)
     print(f"G5 影子作业开始：已审批提交 {sha}", flush=True)
     root = os.path.join(work, tops.pop())
-    pip = [sys.executable, "-m", "pip", "install", "--quiet", "--no-cache-dir", f"uv=={UV}"]
+    req_path = os.path.join(work, "uv-requirements.txt")
+    with open(req_path, "w", encoding="utf-8") as fh:
+        fh.write(build_uv_requirements())
+    pip = [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "--quiet",
+        "--no-cache-dir",
+        "--only-binary=:all:",
+        "--require-hashes",
+        "-r",
+        req_path,
+    ]
     subprocess.run(pip, check=True)
     env = dict(os.environ, UV_CACHE_DIR=os.path.join(work, ".uv-cache"), SQP_CODE_COMMIT=sha)
     command = ["uv", "run", "--locked", "--no-dev", "--directory", root]

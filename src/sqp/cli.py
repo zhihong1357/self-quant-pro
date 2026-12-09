@@ -22,6 +22,7 @@ from sqp.data.pit import PointInTime
 from sqp.repo import GitError, Repo
 from sqp.research import calibration, replay, run
 from sqp.shadow import u1_h0009 as shadow_u1
+from sqp.shadow import u1_settlement as shadow_settle
 
 
 def _check(args: argparse.Namespace) -> int:
@@ -222,6 +223,10 @@ def _shadow_run_u1(args: argparse.Namespace) -> int:
         f"（400 已下架拒绝 {summary.depth_refused} 个）"
     )
     print(
+        f"数据质量：丢弃不完整小时 {summary.dropped_incomplete_hours}，"
+        f"缺失估价 {summary.missing_mark_prices}"
+    )
+    print(
         f"私有存储记录：{summary.record_key}（哈希 {summary.record_hash[:12]}，"
         f"前序 {summary.prev_hash[:12]}）"
     )
@@ -235,10 +240,14 @@ def _shadow_run_u1(args: argparse.Namespace) -> int:
 def _resolve_verify_code_commit(args: argparse.Namespace) -> str:
     explicit = (getattr(args, "code_commit", "") or "").strip()
     if explicit:
+        if not shadow_u1.HEX40_RE.match(explicit):
+            raise ValueError(
+                f"--code-commit 必须是 40 位小写十六进制提交号，实际收到：{explicit!r}"
+            )
         return explicit
     for env_key in ("SQP_CODE_COMMIT", "GITHUB_SHA"):
         val = os.environ.get(env_key, "").strip()
-        if val:
+        if shadow_u1.HEX40_RE.match(val):
             return val
     try:
         out = subprocess.check_output(
@@ -246,11 +255,23 @@ def _resolve_verify_code_commit(args: argparse.Namespace) -> str:
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
-        if len(out) == 40:
+        if shadow_u1.HEX40_RE.match(out):
             return out
     except Exception:
         pass
     return ""
+
+
+def _bbo_status_counts(checks: list[shadow_u1.BboCrossCheck]) -> dict[str, int]:
+    return {
+        "ok": sum(1 for c in checks if c.status == "ok"),
+        "one_sided_ok": sum(1 for c in checks if c.status == "one_sided_ok"),
+        "no_trades_in_window": sum(1 for c in checks if c.status == "no_trades_in_window"),
+        "bbo_mismatch": sum(1 for c in checks if c.status == "bbo_mismatch"),
+        "invalid_bbo": sum(1 for c in checks if c.status == "invalid_bbo"),
+        "missing_agg_archive": sum(1 for c in checks if c.status == "missing_agg_archive"),
+        "parse_error": sum(1 for c in checks if c.status == "parse_error"),
+    }
 
 
 def _shadow_verify_depth(args: argparse.Namespace) -> int:
@@ -258,8 +279,14 @@ def _shadow_verify_depth(args: argparse.Namespace) -> int:
 
     factory, _ = _store_factory(args)
     day_str = args.date if args.date else (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
-    code_commit = _resolve_verify_code_commit(args)
-    agg_window_ms = round(args.agg_window_seconds * 1000)
+    try:
+        code_commit = _resolve_verify_code_commit(args)
+    except ValueError as exc:
+        print(str(exc))
+        return 2
+    agg_window_ms = (
+        round(args.agg_window_seconds * 1000) if args.agg_window_seconds is not None else None
+    )
     try:
         outcome = shadow_u1.verify_shadow_day_against_vision(
             factory(),
@@ -278,13 +305,14 @@ def _shadow_verify_depth(args: argparse.Namespace) -> int:
 
     checks = outcome.depth_checks
     bbo_checks = outcome.bbo_checks
+    quote_bbo_checks = outcome.quote_bbo_checks
     write_msg = (
         f"详细核验结果已写入私有存储：{outcome.out_key}"
         if outcome.written
         else f"与已有报告相同，未新写：{outcome.out_key}"
     )
-    if not checks:
-        print(f"{day_str} 无调仓或风控触发的盘口深度记录（0 个合约）；{write_msg}")
+    if not checks and not quote_bbo_checks:
+        print(f"{day_str} 无调仓、风控或持仓盘口记录（0 个合约）；{write_msg}")
         return 0
 
     ok_n = sum(1 for c in checks if c.status == "ok")
@@ -295,41 +323,175 @@ def _shadow_verify_depth(args: argparse.Namespace) -> int:
     stale_n = sum(1 for c in checks if c.status == "stale_timestamp")
     err_n = sum(1 for c in checks if c.status == "parse_error")
 
-    bbo_ok_n = sum(1 for c in bbo_checks if c.status == "ok")
-    bbo_one_n = sum(1 for c in bbo_checks if c.status == "one_sided_ok")
-    bbo_notrade_n = sum(1 for c in bbo_checks if c.status == "no_trades_in_window")
-    bbo_mis_n = sum(1 for c in bbo_checks if c.status == "bbo_mismatch")
-    bbo_inv_n = sum(1 for c in bbo_checks if c.status == "invalid_bbo")
-    bbo_miss_n = sum(1 for c in bbo_checks if c.status == "missing_agg_archive")
-    bbo_err_n = sum(1 for c in bbo_checks if c.status == "parse_error")
+    bbo_c = _bbo_status_counts(bbo_checks)
+    quote_c = _bbo_status_counts(quote_bbo_checks)
 
     commit_label = outcome.code_commit[:12] if outcome.code_commit else "未设"
-    print(
-        f"Binance Vision bookDepth 核验完成（{day_str}，代码 {commit_label}）："
-        f"共 {len(checks)} 个合约，双边通过 {ok_n}、单侧上界通过 {bound_ok_n}、"
-        f"档位缺失 {insuff_n}、深度偏差超限 {mismatch_n}、缺公开归档 {missing_n}、"
-        f"时间差超限 {stale_n}、解析失败 {err_n}"
+    tol_label = (
+        "外生动态" if args.bbo_tolerance_bps is None else f"固定 {args.bbo_tolerance_bps:g}bps"
     )
-    print(
-        f"Binance Vision aggTrades 买一/卖一核验（{day_str}）："
-        f"共 {len(bbo_checks)} 个合约，双向通过 {bbo_ok_n}、单侧通过 {bbo_one_n}、"
-        f"窗口无成交 {bbo_notrade_n}、BBO偏差超限 {bbo_mis_n}、BBO无效 {bbo_inv_n}、"
-        f"缺成交归档 {bbo_miss_n}、解析失败 {bbo_err_n}"
-    )
+    if checks:
+        print(
+            f"Binance Vision bookDepth 核验完成（{day_str}，代码 {commit_label}）："
+            f"共 {len(checks)} 个合约，双边通过 {ok_n}、单侧上界通过 {bound_ok_n}、"
+            f"档位缺失 {insuff_n}、深度偏差超限 {mismatch_n}、缺公开归档 {missing_n}、"
+            f"时间差超限 {stale_n}、解析失败 {err_n}"
+        )
+        print(
+            f"Binance Vision aggTrades 深度盘口买一/卖一核验（{day_str}，容差 {tol_label}）："
+            f"共 {len(bbo_checks)} 个合约，双向通过 {bbo_c['ok']}、"
+            f"单侧通过 {bbo_c['one_sided_ok']}、"
+            f"窗口无成交 {bbo_c['no_trades_in_window']}、BBO偏差超限 {bbo_c['bbo_mismatch']}、"
+            f"BBO无效 {bbo_c['invalid_bbo']}、缺成交归档 {bbo_c['missing_agg_archive']}、"
+            f"解析失败 {bbo_c['parse_error']}"
+        )
+    if quote_bbo_checks:
+        print(
+            f"Binance Vision aggTrades 每日实时盘口核验（{day_str}，"
+            f"代码 {commit_label}，容差 {tol_label}）："
+            f"共 {len(quote_bbo_checks)} 个合约，双向通过 {quote_c['ok']}、"
+            f"单侧通过 {quote_c['one_sided_ok']}、"
+            f"窗口无成交 {quote_c['no_trades_in_window']}、BBO偏差超限 {quote_c['bbo_mismatch']}、"
+            f"BBO无效 {quote_c['invalid_bbo']}、缺成交归档 {quote_c['missing_agg_archive']}、"
+            f"解析失败 {quote_c['parse_error']}"
+        )
     print(write_msg)
 
-    if (
+    hard_fail = (
         mismatch_n > 0
         or stale_n > 0
         or err_n > 0
         or insuff_n > 0
-        or bbo_mis_n > 0
-        or bbo_inv_n > 0
-        or bbo_err_n > 0
-    ):
+        or bbo_c["bbo_mismatch"] > 0
+        or bbo_c["invalid_bbo"] > 0
+        or bbo_c["parse_error"] > 0
+        or quote_c["bbo_mismatch"] > 0
+        or quote_c["invalid_bbo"] > 0
+        or quote_c["parse_error"] > 0
+    )
+    if hard_fail:
         return 1
-    if missing_n > 0 or bbo_miss_n > 0 or (ok_n + bound_ok_n == 0) or (bbo_ok_n + bbo_one_n == 0):
-        print("今天核验不完整或未完成有效数值比对，不算通过（公开归档通常次日发布，可稍后重跑）")
+
+    incomplete = (
+        missing_n > 0
+        or bbo_c["missing_agg_archive"] > 0
+        or quote_c["missing_agg_archive"] > 0
+        or bbo_c["no_trades_in_window"] > 0
+        or quote_c["no_trades_in_window"] > 0
+        or (bool(checks) and ok_n + bound_ok_n == 0)
+        or (bool(bbo_checks) and bbo_c["ok"] + bbo_c["one_sided_ok"] == 0)
+        or (bool(quote_bbo_checks) and quote_c["ok"] + quote_c["one_sided_ok"] == 0)
+    )
+    if incomplete:
+        print("今天核验不完整或仍有合约窗口无成交，不算通过（公开归档通常次日发布，可稍后重跑）")
+        return 2
+    return 0
+
+
+def _shadow_settle_audit(args: argparse.Namespace) -> int:
+    factory, _ = _store_factory(args)
+    try:
+        code_commit = _resolve_verify_code_commit(args)
+        if not code_commit:
+            raise ValueError(
+                "结算审计必须显式绑定 40 位小写代码提交号（--code-commit 或 GITHUB_SHA）"
+            )
+    except ValueError as exc:
+        print(str(exc))
+        return 2
+    try:
+        outcome = shadow_settle.audit_g5_bbo_settlement(
+            factory(),
+            start_day=args.start_date,
+            end_day=args.end_date,
+            code_commit=code_commit,
+            min_coverage_rate=args.min_coverage,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"G5 结算审计无法执行：{exc}")
+        return 2
+    except Exception as exc:
+        print(f"G5 结算审计失败：{type(exc).__name__}: {exc}"[:300])
+        return 1
+
+    verdict_txt = "通过" if outcome.passed else "未通过"
+    print(
+        f"G5 聚合 BBO 结算审计（{outcome.start_day} 至 {outcome.end_day}，"
+        f"代码 {outcome.code_commit[:12]}）：{verdict_txt}"
+    )
+    print(
+        f"样本概况：审计天数 {outcome.days_audited}，快照总数 {outcome.total_snapshots}，"
+        f"硬错误 {outcome.hard_error_count}，缺归档 {outcome.missing_archive_count}"
+    )
+    for grp in (*outcome.tercile_groups, *outcome.source_groups):
+        g_txt = "通过" if grp.passed else "不通过"
+        print(
+            f"  分组 {grp.group_name}：{g_txt}"
+            f"（覆盖 {grp.verified_ok_count}/{grp.total_snapshots}，"
+            f"窗口无成交 {grp.no_trades_count}，偏差超限 {grp.mismatch_count}，"
+            f"覆盖门禁 {'过' if grp.coverage_passed else '不过'}，"
+            f"偏差门禁 {'过' if grp.bias_passed else '不过'}）"
+        )
+    if outcome.fail_reasons:
+        print(f"未通过原因：{', '.join(outcome.fail_reasons)}")
+    write_msg = (
+        f"详细审计报告已写入私有存储：{outcome.out_key}"
+        if outcome.written
+        else f"与已有审计报告相同，未新写：{outcome.out_key}"
+    )
+    print(write_msg)
+    if outcome.passed:
+        return 0
+    has_bias_fail = any(
+        (not g.bias_passed) and (g.median_d_ask_bps is not None or g.median_d_bid_bps is not None)
+        for g in (*outcome.tercile_groups, *outcome.source_groups)
+    )
+    if outcome.missing_archive_count > 0 and outcome.hard_error_count == 0 and not has_bias_fail:
+        return 2
+    return 1
+
+
+def _shadow_reconcile_vision(args: argparse.Namespace) -> int:
+    factory, _ = _store_factory(args)
+    try:
+        code_commit = _resolve_verify_code_commit(args)
+        if not code_commit:
+            raise ValueError(
+                "N3 Vision 对账必须显式绑定 40 位小写代码提交号（--code-commit 或 GITHUB_SHA）"
+            )
+    except ValueError as exc:
+        print(str(exc))
+        return 2
+    try:
+        outcome = shadow_settle.reconcile_frozen_track_with_vision(
+            factory(),
+            start_day=args.start_date,
+            end_day=args.end_date,
+            code_commit=code_commit,
+            weight_l1_tol=args.l1_tol,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"N3 Vision 对账无法执行：{exc}")
+        return 2
+    except Exception as exc:
+        print(f"N3 Vision 对账失败：{type(exc).__name__}: {exc}"[:300])
+        return 1
+
+    print(
+        f"G5 冻结轨 T+1 Vision 对账（{outcome.start_day} 至 {outcome.end_day}，"
+        f"代码 {outcome.code_commit[:12]}）：调仓日 {outcome.rebalance_days_checked} 天，"
+        f"一致 {outcome.matched_count}，权重不一致 {outcome.mismatch_count}，"
+        f"缺 Vision 月表 {outcome.missing_vision_count}"
+    )
+    write_msg = (
+        f"详细对账结果已写入私有存储：{outcome.out_key}"
+        if outcome.written
+        else f"与已有对账报告相同，未新写：{outcome.out_key}"
+    )
+    print(write_msg)
+    if outcome.mismatch_count > 0:
+        return 1
+    if outcome.missing_vision_count > 0:
         return 2
     return 0
 
@@ -869,7 +1031,10 @@ def main(argv: list[str] | None = None) -> int:
     sr.set_defaults(func=_shadow_run_u1)
     sv = shadow_sub.add_parser(
         "verify-depth",
-        help="用 Binance Vision 公开 bookDepth 与 aggTrades 交叉核验东京盘口深度与买一/卖一",
+        help=(
+            "用 Binance Vision 公开 bookDepth、aggTrades 与 1m klines "
+            "交叉核验东京盘口深度与每日买一/卖一（决策 0050、0051）"
+        ),
     )
     sv.add_argument("--repo", default=".", help="读哪个仓库的存储配置")
     sv.add_argument("--local", help="读取和写入这个本机目录，而不是谷歌云存储桶")
@@ -883,21 +1048,63 @@ def main(argv: list[str] | None = None) -> int:
     sv.add_argument(
         "--agg-window-seconds",
         type=float,
-        default=2.0,
-        help="aggTrades 买一/卖一核验的时间窗口半径（秒，默认 ±2）",
+        default=None,
+        help="可选：固定单一 aggTrades 窗口半径（秒）；默认留空启用渐进扩窗 ±2s→±10s→±60s",
     )
     sv.add_argument(
         "--bbo-tolerance-bps",
         type=float,
-        default=shadow_u1.DEFAULT_BBO_TOLERANCE_BPS,
-        help="东京买一/卖一与公开成交价允许的最大偏差（bps，默认 20）",
+        default=None,
+        help="可选：固定单笔 BBO 容差（bps）；默认留空启用外生动态容差（决策 0051）",
     )
     sv.add_argument(
         "--code-commit",
         default="",
-        help="可选：显式写入核验报告的代码提交号（默认取 SQP_CODE_COMMIT / GITHUB_SHA / HEAD）",
+        help="可选：显式写入报告的 40 位小写提交号（默认取 SQP_CODE_COMMIT / GITHUB_SHA / HEAD）",
     )
     sv.set_defaults(func=_shadow_verify_depth)
+
+    sa = shadow_sub.add_parser(
+        "settle-audit",
+        help="执行 G5 30 天聚合 BBO 偏差与流动性三分位覆盖度结算审计（决策 0051 N9/N10）",
+    )
+    sa.add_argument("--repo", default=".", help="读哪个仓库的存储配置")
+    sa.add_argument("--local", help="读取和写入这个本机目录，而不是谷歌云存储桶")
+    sa.add_argument("--start-date", required=True, help="结算起始 UTC 日期（YYYY-MM-DD）")
+    sa.add_argument("--end-date", required=True, help="结算结束 UTC 日期（YYYY-MM-DD）")
+    sa.add_argument(
+        "--min-coverage",
+        type=float,
+        default=shadow_settle.DEFAULT_MIN_COVERAGE_RATE,
+        help="各流动性分组最低 BBO 核验覆盖率门槛（默认 0.90）",
+    )
+    sa.add_argument(
+        "--code-commit",
+        default="",
+        help="结算冻结的 40 位小写代码提交号（默认取 SQP_CODE_COMMIT / GITHUB_SHA / HEAD）",
+    )
+    sa.set_defaults(func=_shadow_settle_audit)
+
+    rv = shadow_sub.add_parser(
+        "reconcile-vision",
+        help="用 Binance Vision 前向月度表事后对账东京冻结轨持仓权重（决策 0051 N3）",
+    )
+    rv.add_argument("--repo", default=".", help="读哪个仓库的存储配置")
+    rv.add_argument("--local", help="读取和写入这个本机目录，而不是谷歌云存储桶")
+    rv.add_argument("--start-date", required=True, help="对账起始 UTC 日期（YYYY-MM-DD）")
+    rv.add_argument("--end-date", required=True, help="对账结束 UTC 日期（YYYY-MM-DD）")
+    rv.add_argument(
+        "--l1-tol",
+        type=float,
+        default=shadow_settle.DEFAULT_RECONCILE_L1_TOL,
+        help="冻结轨权重 L1 偏差容忍上限（默认 1e-4）",
+    )
+    rv.add_argument(
+        "--code-commit",
+        default="",
+        help="对账绑定的 40 位小写代码提交号（默认取 SQP_CODE_COMMIT / GITHUB_SHA / HEAD）",
+    )
+    rv.set_defaults(func=_shadow_reconcile_vision)
 
     p = sub.add_parser("trial", help="试验（决策 0025）：先在 main 上登记，再跑")
     trial_sub = p.add_subparsers(dest="trial_command", required=True)

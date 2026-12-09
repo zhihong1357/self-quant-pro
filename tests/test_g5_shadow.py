@@ -1467,3 +1467,1037 @@ def test_shadow_cli_prints_zero_market_values(tmp_path: Path, monkeypatch, capsy
     assert "双边通过 1" in verify_out and "双向通过 1" in verify_out
     for canary in ("12345", "12346", "987654", "876543", "0.405"):
         assert canary not in verify_out
+
+
+def test_n9_exogenous_bbo_tolerance_catches_model_b_probe_p1():
+    """Round-30 N9(2) Probe P1: exogenous tol catches 12x squeeze, 6x wide, and 19 bps shift."""
+    e_ms = 1_765_238_700_000
+    fetched_at = "2026-12-09T00:05:00Z"
+
+    # 1. Causal 1m klines over [E - 60m, E] (~0.9 bps/s) + post-E jump that MUST be ignored.
+    k_lines = ["open_time,open,high,low,close,volume,close_time,quote_volume,count,tbv,tbqv,ignore"]
+    price = 100.0
+    for i in range(60):
+        open_t = e_ms - (60 - i) * 60_000
+        close_t = open_t + 59_999
+        step = 0.0007 if i % 2 == 0 else -0.0007
+        price = 100.0 * (1.0 + step)
+        k_lines.append(
+            f"{open_t},{price:.4f},{price:.4f},{price:.4f},{price:.4f},10,{close_t},1000,5,5,500,0"
+        )
+    # Post-snapshot bar with 50% jump (must be strictly excluded by causality!).
+    k_lines.append(f"{e_ms},100,150,100,150,10,{e_ms + 59_999},1500,5,5,500,0")
+    k1m_zip = _make_zip_with_comment("1m.csv", "\n".join(k_lines).encode(), b"")
+    sig_1s = sh.parse_vision_1m_klines_sigma_1s_bps([k1m_zip], anchor_ms=e_ms)
+    assert sig_1s is not None
+    assert 0.5 < sig_1s < 3.0  # post-E 50% jump was strictly ignored!
+
+    # 2. Model B Probe P1: real market bid=99.97, ask=100.03 (6 bps spread, tick=0.01 = 1 bps).
+    agg_p1 = (
+        f"agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+        f"1,100.03,1.0,1,1,{e_ms + 20},false\n"
+        f"2,99.97,1.0,2,2,{e_ms - 20},true\n"
+    ).encode()
+
+    def _mk(sym: str, bid: float, ask: float) -> sh.DepthSnapshot:
+        mid = 0.5 * (bid + ask)
+        half = 10_000.0 * (ask - bid) / (ask + bid)
+        return sh.DepthSnapshot(
+            symbol=sym,
+            fetched_at=fetched_at,
+            best_bid=bid,
+            best_ask=ask,
+            mid_price=mid,
+            top_half_spread_bps=half,
+            bid_depth_usd=100_000.0,
+            ask_depth_usd=100_000.0,
+            levels_bid=20,
+            levels_ask=20,
+            sweep_half_spread_bps={"1000": half},
+            event_time_ms=e_ms,
+            bid_depth_1pct_usd=100_000.0,
+            ask_depth_1pct_usd=100_000.0,
+        )
+
+    # BTC tight-tick check: 15 distinct ticks at 0.1 (~0.011 bps) -> tol ~0.8 bps catches 1.5 bps!
+    btc_rows = [
+        "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker"
+    ]
+    for i in range(15):
+        btc_rows.append(
+            f"{i + 1},{89999.3 + 0.1 * i:.1f},0.5,{i + 1},{i + 1},{e_ms - 5000 + i * 100},true"
+        )
+    btc_rows.append(f"100,90000.1,0.5,100,100,{e_ms + 20},false")
+    btc_rows.append(f"101,89999.9,0.5,101,101,{e_ms - 20},true")
+    agg_btc = "\n".join(btc_rows).encode()
+
+    checks = sh.verify_bbo_against_agg_trades(
+        {
+            "P1_OK": _mk("P1_OK", 99.97, 100.03),
+            "P1_COMPRESSED_12X": _mk("P1_COMPRESSED_12X", 99.9975, 100.0025),
+            "P1_WIDE_6X": _mk("P1_WIDE_6X", 99.82, 100.18),
+            "P1_SHIFT_19BPS": _mk("P1_SHIFT_19BPS", 100.16, 100.22),
+            "BTC_SHIFT_1_5BPS": _mk("BTC_SHIFT_1_5BPS", 90013.4, 90013.6),
+        },
+        {
+            "P1_OK": agg_p1,
+            "P1_COMPRESSED_12X": agg_p1,
+            "P1_WIDE_6X": agg_p1,
+            "P1_SHIFT_19BPS": agg_p1,
+            "BTC_SHIFT_1_5BPS": agg_btc,
+        },
+        day_str="2026-12-09",
+        sigma_1s_by_symbol={
+            "P1_OK": sig_1s,
+            "P1_COMPRESSED_12X": sig_1s,
+            "P1_WIDE_6X": sig_1s,
+            "P1_SHIFT_19BPS": sig_1s,
+            "BTC_SHIFT_1_5BPS": 0.9,
+        },
+    )
+    by_sym = {c.symbol: c for c in checks}
+    assert by_sym["P1_OK"].status == "ok"
+    assert by_sym["P1_OK"].sigma_source == "vision_1m_klines"
+    assert by_sym["P1_OK"].exogenous_tick_bps == 1.0
+    assert by_sym["P1_OK"].buy_tol_bps is not None and by_sym["P1_OK"].buy_tol_bps <= 2.5
+    # All three attacks that slipped past fixed 20 bps are NOW caught!
+    assert by_sym["P1_COMPRESSED_12X"].status == "bbo_mismatch"
+    assert by_sym["P1_WIDE_6X"].status == "bbo_mismatch"
+    assert by_sym["P1_SHIFT_19BPS"].status == "bbo_mismatch"
+    # BTC tight-tick tol (~0.805 bps) catches even a 1.5 bps shift!
+    assert by_sym["BTC_SHIFT_1_5BPS"].status == "bbo_mismatch"
+    assert by_sym["BTC_SHIFT_1_5BPS"].buy_tol_bps is not None
+    assert by_sym["BTC_SHIFT_1_5BPS"].buy_tol_bps < 1.0
+
+
+def test_n10_progressive_windows_daily_live_quotes_and_no_trades_exit_2(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """Round-30 N10 Probe P2: progressive ±2s->±10s->±60s recovers quiet altcoin, verifies daily
+    `live_quotes` on non-rebalance holding days, and exits 2 on remaining `no_trades_in_window`."""
+    from dataclasses import asdict
+
+    from sqp import cli
+
+    e_ms = 1_765_238_700_000
+    fetched_at = "2026-12-10T00:05:00Z"
+
+    # Model B Probe P2: ALT buy at +30s (100.05), sell at -45s (99.95); DEAD trade at -120s.
+    alt_agg = _make_zip_with_comment(
+        "ALTUSDT-aggTrades.csv",
+        (
+            f"agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+            f"1,99.95,10.0,1,1,{e_ms - 45_000},true\n"
+            f"2,100.05,10.0,2,2,{e_ms + 30_000},false\n"
+        ).encode(),
+        b"",
+    )
+    dead_agg = _make_zip_with_comment(
+        "DEADUSDT-aggTrades.csv",
+        (
+            f"agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+            f"1,50.00,1.0,1,1,{e_ms - 120_000},true\n"
+        ).encode(),
+        b"",
+    )
+
+    alt_quote = sh.BookQuote(
+        symbol="ALTUSDT",
+        bid_price=99.97,
+        bid_qty=100.0,
+        ask_price=100.03,
+        ask_qty=100.0,
+        mid_price=100.0,
+        half_spread_bps=3.0,
+        top_bid_notional_usd=9997.0,
+        top_ask_notional_usd=10003.0,
+        quote_time_ms=e_ms,
+        fetched_at=fetched_at,
+        valid=True,
+    )
+    dead_quote = sh.BookQuote(
+        symbol="DEADUSDT",
+        bid_price=49.95,
+        bid_qty=10.0,
+        ask_price=50.05,
+        ask_qty=10.0,
+        mid_price=50.0,
+        half_spread_bps=10.0,
+        top_bid_notional_usd=499.5,
+        top_ask_notional_usd=500.5,
+        quote_time_ms=e_ms,
+        fetched_at=fetched_at,
+        valid=True,
+    )
+
+    def _fetch(url: str, **kw) -> bytes:
+        if "/aggTrades/" in url and "/ALTUSDT/" in url:
+            return alt_agg
+        if "/aggTrades/" in url and "/DEADUSDT/" in url:
+            return dead_agg
+        raise OSError("404")
+
+    monkeypatch.setattr(sh.vision, "http_get", _fetch)
+    store = LocalStore(tmp_path)
+
+    # Non-rebalance day with daily live_quotes only (0 depth snaps): ALT recovers via ±60s -> 0!
+    store.put(
+        "derived/shadow/u1-h0009/days/2026-12-10.json",
+        json.dumps(
+            {
+                "day": "2026-12-10",
+                "hash": "a" * 64,
+                "prev_hash": sh.GENESIS_HASH,
+                "orderbook_depths": {},
+                "live_quotes": {"ALTUSDT": asdict(alt_quote)},
+            }
+        ).encode(),
+    )
+    rc_alt = cli.main(
+        [
+            "shadow",
+            "verify-depth",
+            "--local",
+            str(tmp_path),
+            "--date",
+            "2026-12-10",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    out_alt = capsys.readouterr().out
+    assert rc_alt == 0
+    assert "每日实时盘口核验" in out_alt and "双向通过 1" in out_alt
+    for canary in ("99.97", "100.03", "99.95", "100.05"):
+        assert canary not in out_alt
+    rep_alt = json.loads(store.get(f"{sh.SHADOW_DEPTH_CHECKS_PREFIX}2026-12-10.json"))
+    qchk = rep_alt["quote_bbo_checks"][0]
+    assert qchk["source"] == "live_quote"
+    assert qchk["anchor_source"] == "quote_time_ms"
+    assert qchk["window_ms"] == 60_000
+    assert qchk["status"] == "ok"
+    assert qchk["buy_tol_bps"] > 5.0 and qchk["sell_tol_bps"] > qchk["buy_tol_bps"]
+
+    # Day with ALT (ok) + DEAD (no_trades_in_window even in ±60s) -> N10(3) MUST exit 2!
+    store.put(
+        "derived/shadow/u1-h0009/days/2026-12-11.json",
+        json.dumps(
+            {
+                "day": "2026-12-11",
+                "hash": "b" * 64,
+                "prev_hash": "a" * 64,
+                "orderbook_depths": {},
+                "live_quotes": {"ALTUSDT": asdict(alt_quote), "DEADUSDT": asdict(dead_quote)},
+            }
+        ).encode(),
+    )
+    rc_dead = cli.main(
+        [
+            "shadow",
+            "verify-depth",
+            "--local",
+            str(tmp_path),
+            "--date",
+            "2026-12-11",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    out_dead = capsys.readouterr().out
+    assert rc_dead == 2
+    assert "窗口无成交 1" in out_dead
+
+    # Daily live_quotes mismatch (15 bps fake wide spread on ALT with ±2s exact trade) -> exit 1!
+    bad_quote = sh.BookQuote(
+        symbol="ALTUSDT",
+        bid_price=99.50,
+        bid_qty=100.0,
+        ask_price=100.50,
+        ask_qty=100.0,
+        mid_price=100.0,
+        half_spread_bps=50.0,
+        top_bid_notional_usd=9950.0,
+        top_ask_notional_usd=10050.0,
+        quote_time_ms=e_ms,
+        fetched_at=fetched_at,
+        valid=True,
+    )
+    store.put(
+        "derived/shadow/u1-h0009/days/2026-12-12.json",
+        json.dumps(
+            {
+                "day": "2026-12-12",
+                "hash": "c" * 64,
+                "prev_hash": "b" * 64,
+                "orderbook_depths": {},
+                "live_quotes": {"ALTUSDT": asdict(bad_quote)},
+            }
+        ).encode(),
+    )
+    rc_bad = cli.main(
+        [
+            "shadow",
+            "verify-depth",
+            "--local",
+            str(tmp_path),
+            "--date",
+            "2026-12-12",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    out_bad = capsys.readouterr().out
+    assert rc_bad == 1
+    assert "BBO偏差超限 1" in out_bad
+
+
+def test_n9_n10_settlement_aggregate_bbo_audit_terciles_bias_coverage_and_source_isolation(
+    tmp_path: Path, capsys
+):
+    """Round-30 N9(1) + N10(4): 30-day aggregate BBO settlement audit (terciles, signed d_ask/d_bid,
+    deterministic bootstrap 95% CI, endpoint isolation, >=90% coverage gate, HEX40 enforcement)."""
+    from sqp import cli
+    from sqp.shadow import u1_settlement as settle
+
+    def _mk_chk(
+        *,
+        day: str,
+        sym: str,
+        source: str,
+        half_bps: float,
+        d_ask: float | None,
+        d_bid: float | None,
+        status: str = "ok",
+    ) -> sh.BboCrossCheck:
+        # Remember: buy_vs_ask_bps == d_ask, sell_vs_bid_bps == -d_bid!
+        implied = (
+            half_bps + 0.5 * (d_ask + d_bid) if (d_ask is not None and d_bid is not None) else None
+        )
+        return sh.BboCrossCheck(
+            symbol=sym,
+            day=day,
+            anchor_time_ms=1_765_238_700_000,
+            anchor_source="quote_time_ms" if source == "live_quote" else "event_time_ms",
+            window_ms=2_000,
+            tolerance_bps=2.0,
+            tokyo_best_bid=100.0 * (1.0 - half_bps / 10_000.0),
+            tokyo_best_ask=100.0 * (1.0 + half_bps / 10_000.0),
+            tokyo_top_half_spread_bps=half_bps,
+            nearest_buy_price=100.0 if d_ask is not None else None,
+            nearest_buy_gap_ms=50 if d_ask is not None else None,
+            buy_vs_ask_bps=d_ask,
+            nearest_sell_price=100.0 if d_bid is not None else None,
+            nearest_sell_gap_ms=-50 if d_bid is not None else None,
+            sell_vs_bid_bps=(-d_bid if d_bid is not None else None),
+            agg_implied_half_spread_bps=implied,
+            window_trade_count=2 if status == "ok" else 0,
+            status=status,  # type: ignore[arg-type]
+            detail="test",
+            source=source,  # type: ignore[arg-type]
+        )
+
+    def _build_outcomes(
+        *,
+        bias_wide: float = 0.0,
+        bias_depth_only: float = 0.0,
+        wide_no_trade_frac: float = 0.0,
+        commit: str = SHA40,
+    ) -> list[sh.ShadowVerifyOutcome]:
+        outcomes: list[sh.ShadowVerifyOutcome] = []
+        base_d = date(2026, 12, 9)
+        for d_idx in range(30):
+            day_s = (base_d + timedelta(days=d_idx)).isoformat()
+            q_checks: list[sh.BboCrossCheck] = []
+            d_checks: list[sh.BboCrossCheck] = []
+            noise = 0.12 if d_idx % 2 == 0 else -0.12
+            # 3 liquidity tiers per day: tight (1 bps), medium (4 bps), wide (10 bps)
+            for tier_sym, half_s in (("TIGHT", 1.0), ("MED", 4.0), ("WIDE", 10.0)):
+                is_nt = tier_sym == "WIDE" and (d_idx < int(30 * wide_no_trade_frac))
+                b = bias_wide if tier_sym == "WIDE" else 0.0
+                q_checks.append(
+                    _mk_chk(
+                        day=day_s,
+                        sym=tier_sym,
+                        source="live_quote",
+                        half_bps=half_s,
+                        d_ask=None if is_nt else (b + noise),
+                        d_bid=None if is_nt else (b - noise),
+                        status="no_trades_in_window" if is_nt else "ok",
+                    )
+                )
+            if d_idx % 7 == 0:
+                for tier_sym, half_s in (("TIGHT", 1.0), ("MED", 4.0), ("WIDE", 10.0)):
+                    d_checks.append(
+                        _mk_chk(
+                            day=day_s,
+                            sym=tier_sym,
+                            source="orderbook_depth",
+                            half_bps=half_s,
+                            d_ask=bias_depth_only + noise,
+                            d_bid=bias_depth_only - noise,
+                            status="ok",
+                        )
+                    )
+            outcomes.append(
+                sh.ShadowVerifyOutcome(
+                    day=day_s,
+                    code_commit=commit,
+                    out_key=f"derived/shadow/u1-h0009/depth-checks/{day_s}.json",
+                    written=False,
+                    depth_checks=[],
+                    bbo_checks=d_checks,
+                    quote_bbo_checks=q_checks,
+                )
+            )
+        return outcomes
+
+    store = LocalStore(tmp_path)
+
+    # Case A: Clean 30-day dataset passes all terciles & sources + deterministic idempotence.
+    clean_out = settle.audit_g5_bbo_settlement(
+        store,
+        start_day="2026-12-09",
+        end_day="2027-01-07",
+        code_commit=SHA40,
+        outcomes=_build_outcomes(),
+    )
+    assert clean_out.passed is True
+    assert clean_out.written is True
+    assert len(clean_out.tercile_groups) == 3
+    assert len(clean_out.source_groups) == 2
+    assert all(g.passed and g.coverage_rate == 1.0 for g in clean_out.tercile_groups)
+    assert all(
+        g.ci95_d_ask_bps is not None and g.ci95_d_bid_bps is not None
+        for g in clean_out.tercile_groups
+    )
+    # Deterministic re-run is byte-identical (written=False).
+    clean_again = settle.audit_g5_bbo_settlement(
+        store,
+        start_day="2026-12-09",
+        end_day="2027-01-07",
+        code_commit=SHA40,
+        outcomes=_build_outcomes(),
+    )
+    assert clean_again.written is False and clean_again.out_key == clean_out.out_key
+
+    # Case B: +3.5 bps spread compression on WIDE tercile (> max(0.5, 0.25*10) = 2.5 bps).
+    comp_out = settle.audit_g5_bbo_settlement(
+        store,
+        start_day="2026-12-09",
+        end_day="2027-01-07",
+        code_commit=SHA40,
+        outcomes=_build_outcomes(bias_wide=3.5),
+    )
+    assert comp_out.passed is False
+    wide_g = {g.group_name: g for g in comp_out.tercile_groups}["tercile_wide"]
+    assert wide_g.median_d_ask_bps is not None and abs(wide_g.median_d_ask_bps - 3.5) < 0.2
+    assert wide_g.median_d_bid_bps is not None and abs(wide_g.median_d_bid_bps - 3.5) < 0.2
+    assert wide_g.bias_passed is False
+    assert "bias_exceeds_limit:tercile_wide" in comp_out.fail_reasons
+
+    # Case C: Endpoint isolation — only /depth compressed +3 bps while /bookTicker is clean!
+    depth_bias_out = settle.audit_g5_bbo_settlement(
+        store,
+        start_day="2026-12-09",
+        end_day="2027-01-07",
+        code_commit=SHA40,
+        outcomes=_build_outcomes(bias_depth_only=3.0),
+    )
+    assert depth_bias_out.passed is False
+    assert "bias_exceeds_limit:source_orderbook_depth" in depth_bias_out.fail_reasons
+
+    # Case D (N10 #4): 20% no_trades_in_window on WIDE tercile -> coverage < 90% -> FAIL!
+    low_cov_out = settle.audit_g5_bbo_settlement(
+        store,
+        start_day="2026-12-09",
+        end_day="2027-01-07",
+        code_commit=SHA40,
+        outcomes=_build_outcomes(wide_no_trade_frac=0.20),
+    )
+    assert low_cov_out.passed is False
+    wide_cov = {g.group_name: g for g in low_cov_out.tercile_groups}["tercile_wide"]
+    assert wide_cov.coverage_rate < 0.90 and wide_cov.coverage_passed is False
+    assert "coverage_below_threshold:tercile_wide" in low_cov_out.fail_reasons
+
+    # Case E (N8 / §3.3 nit #3): invalid or mismatched code_commit refused fail-closed!
+    with pytest.raises(ValueError, match="HEX40"):
+        settle.audit_g5_bbo_settlement(
+            store, start_day="2026-12-09", end_day="2027-01-07", code_commit="main", outcomes=[]
+        )
+    with pytest.raises(ValueError, match="不一致"):
+        settle.audit_g5_bbo_settlement(
+            store,
+            start_day="2026-12-09",
+            end_day="2027-01-07",
+            code_commit="b" * 40,
+            outcomes=_build_outcomes(commit=SHA40),
+        )
+    # CLI invalid --code-commit rejected cleanly with exit 2.
+    rc_bad_sha = cli.main(
+        [
+            "shadow",
+            "settle-audit",
+            "--local",
+            str(tmp_path),
+            "--start-date",
+            "2026-12-09",
+            "--end-date",
+            "2027-01-07",
+            "--code-commit",
+            "main",
+        ]
+    )
+    assert rc_bad_sha == 2
+    assert "40 位小写" in capsys.readouterr().out
+
+
+def test_r30_nits_truncated_zlib_isolated_and_hex40_cli_reject(tmp_path: Path, monkeypatch, capsys):
+    """Round-30 §3.3 nits: corrupt/truncated zlib stream yields per-symbol parse_error without
+    aborting sibling symbols; invalid --code-commit rejected; non-hex40 commit normalized."""
+    from dataclasses import asdict
+
+    from sqp import cli
+
+    e_ms = 1_765_238_700_000
+    fetched_at = "2026-12-09T00:05:00Z"
+
+    # Build a genuinely compressed ZIP, then corrupt bytes inside the compressed deflate stream
+    # (keeping the central directory intact so ZipFile opens cleanly and zf.open().read() raises
+    # zlib.error / BadZipFile / EOFError mid-stream!).
+    big_csv = (
+        "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+        + "".join(f"{i},100.01,1.0,{i},{i},{e_ms + i},false\n" for i in range(1, 200))
+    ).encode()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("agg.csv", big_csv)
+    corrupt_zip = bytearray(buf.getvalue())
+    # Corrupt middle of deflate payload (after 30-byte local header + filename).
+    for idx in range(55, min(95, len(corrupt_zip) - 50)):
+        corrupt_zip[idx] ^= 0xFF
+    corrupt_bytes = bytes(corrupt_zip)
+
+    # Confirm scan_agg_trades_exogenous fails closed (valid_rows=0) without raising!
+    scan = sh.scan_agg_trades_exogenous(
+        corrupt_bytes, min_center_ms=e_ms, max_center_ms=e_ms, max_window_ms=2_000
+    )
+    assert scan.valid_rows == 0
+
+    good_depth_zip = _make_zip_with_comment(
+        "depth.csv",
+        (
+            b"timestamp,percentage,depth,notional\n"
+            b"2026-12-09 00:06:00,-1,500,50000\n"
+            b"2026-12-09 00:06:00,1,500,50000\n"
+        ),
+        b"",
+    )
+    good_agg_zip = _make_zip_with_comment(
+        "agg.csv",
+        (
+            f"agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+            f"1,100.01,1.0,1,1,{e_ms + 50},false\n"
+            f"2,99.99,1.0,2,2,{e_ms - 50},true\n"
+        ).encode(),
+        b"",
+    )
+
+    def _mk_snap(sym: str) -> sh.DepthSnapshot:
+        return sh.parse_orderbook_depth(
+            sym,
+            json.dumps(
+                {
+                    "E": e_ms,
+                    "bids": [["99.99", "250"], ["99.50", "250"], ["98.90", "10"]],
+                    "asks": [["100.01", "250"], ["100.50", "250"], ["101.10", "10"]],
+                }
+            ).encode(),
+            fetched_at=fetched_at,
+        )
+
+    store = LocalStore(tmp_path)
+    store.put(
+        "derived/shadow/u1-h0009/days/2026-12-09.json",
+        json.dumps(
+            {
+                "day": "2026-12-09",
+                "hash": "a" * 64,
+                "prev_hash": sh.GENESIS_HASH,
+                "orderbook_depths": {
+                    "BADZLIBUSDT": asdict(_mk_snap("BADZLIBUSDT")),
+                    "GOODUSDT": asdict(_mk_snap("GOODUSDT")),
+                },
+            }
+        ).encode(),
+    )
+
+    def _fetch(url: str, **kw) -> bytes:
+        if "/BADZLIBUSDT/" in url:
+            if "/klines/" in url:
+                return corrupt_bytes
+            return corrupt_bytes
+        if "/aggTrades/" in url:
+            return good_agg_zip
+        if "/bookDepth/" in url:
+            return good_depth_zip
+        raise OSError("404")
+
+    # Non-hex40 commit normalized to "" inside verify_shadow_day_against_vision.
+    outcome = sh.verify_shadow_day_against_vision(
+        store, "2026-12-09", fetch=_fetch, code_commit="main"
+    )
+    assert outcome.code_commit == ""
+    d_by = {c.symbol: c for c in outcome.depth_checks}
+    b_by = {c.symbol: c for c in outcome.bbo_checks}
+    assert d_by["BADZLIBUSDT"].status == "parse_error"
+    assert b_by["BADZLIBUSDT"].status == "parse_error"
+    assert d_by["GOODUSDT"].status == "ok"
+    assert b_by["GOODUSDT"].status == "ok"
+
+    # CLI explicitly refuses --code-commit main (exit 2).
+    monkeypatch.setattr(sh.vision, "http_get", _fetch)
+    rc_bad = cli.main(
+        [
+            "shadow",
+            "verify-depth",
+            "--local",
+            str(tmp_path),
+            "--date",
+            "2026-12-09",
+            "--code-commit",
+            "main",
+        ]
+    )
+    assert rc_bad == 2
+    assert "40 位小写" in capsys.readouterr().out
+
+
+def test_n2_missing_data_vs_low_volume_and_data_quality_counters():
+    """Round-27 N2: separate missing-data vs low-volume triggers & record data-quality counts."""
+    as_of = datetime(2026, 12, 10, 0, 5, tzinfo=UTC)
+
+    # 1. Incomplete 1-bar hour is dropped and counted by combine_30m_to_1h_klines_with_stats.
+    k30 = pl.DataFrame(
+        [
+            # Complete hour 00:00 (2 x 30m bars)
+            (
+                "AAAUSDT",
+                datetime(2026, 12, 9, 0, 0, tzinfo=UTC),
+                datetime(2026, 12, 9, 0, 29, 59, 999000, tzinfo=UTC),
+                100.0,
+                101.0,
+                99.0,
+                100.5,
+                10.0,
+                1000.0,
+            ),
+            (
+                "AAAUSDT",
+                datetime(2026, 12, 9, 0, 30, tzinfo=UTC),
+                datetime(2026, 12, 9, 0, 59, 59, 999000, tzinfo=UTC),
+                100.5,
+                102.0,
+                100.0,
+                101.0,
+                15.0,
+                1500.0,
+            ),
+            # Incomplete hour 01:00 (only 1 x 30m bar -> dropped!)
+            (
+                "AAAUSDT",
+                datetime(2026, 12, 9, 1, 0, tzinfo=UTC),
+                datetime(2026, 12, 9, 1, 29, 59, 999000, tzinfo=UTC),
+                101.0,
+                101.5,
+                100.5,
+                101.2,
+                5.0,
+                500.0,
+            ),
+        ],
+        orient="row",
+        schema={
+            "symbol": pl.String,
+            "open_time": TIME,
+            "close_time": TIME,
+            "open": pl.Float64,
+            "high": pl.Float64,
+            "low": pl.Float64,
+            "close": pl.Float64,
+            "volume": pl.Float64,
+            "quote_volume": pl.Float64,
+        },
+    )
+    k1h, dropped = sh.combine_30m_to_1h_klines_with_stats(k30)
+    assert k1h.height == 1
+    assert dropped == 1
+
+    # 2. Separate missing-data vs true low-volume triggers in evaluate_daily_delisting_risk.
+    syms = ["MISSINGMED", "TRUELOWMED", "MISSING3D", "MIXED3D", "TRUELOW3D"]
+    contracts = {s: sh.ContractStatus(s, "TRADING", delivery_date_ms=4133404800000) for s in syms}
+    vol_rows = [
+        # MISSINGMED & TRUELOWMED have healthy 3-day volume
+        *[
+            (s, datetime(2026, 12, 9 - k, tzinfo=UTC), 2_000_000.0)
+            for s in ("MISSINGMED", "TRUELOWMED")
+            for k in range(3)
+        ],
+        # MIXED3D: 2 low-volume days + 1 missing day (Dec 9 missing)
+        ("MIXED3D", datetime(2026, 12, 7, tzinfo=UTC), 200_000.0),
+        ("MIXED3D", datetime(2026, 12, 8, tzinfo=UTC), 200_000.0),
+        # TRUELOW3D: all 3 days observed & < $500k
+        *[("TRUELOW3D", datetime(2026, 12, 9 - k, tzinfo=UTC), 200_000.0) for k in range(3)],
+    ]
+    daily_vol = pl.DataFrame(
+        vol_rows,
+        orient="row",
+        schema={"symbol": pl.String, "day": TIME, "volume": pl.Float64},
+    )
+    lagged_med = {
+        # MISSINGMED intentionally absent!
+        "TRUELOWMED": 400_000.0,
+        "MISSING3D": 2_000_000.0,
+        "MIXED3D": 2_000_000.0,
+        "TRUELOW3D": 2_000_000.0,
+    }
+    alerts = {
+        a.symbol: a
+        for a in sh.evaluate_daily_delisting_risk(
+            syms,
+            as_of_utc=as_of,
+            contracts=contracts,
+            daily_quote_volume=daily_vol,
+            lagged_median_30d=lagged_med,
+        )
+    }
+    assert alerts["MISSINGMED"].triggers == ("median_30d_volume_missing_data",)
+    assert alerts["TRUELOWMED"].triggers == ("median_30d_volume_below_min",)
+    assert alerts["MISSING3D"].triggers == ("consecutive_3d_volume_missing_data",)
+    assert alerts["MIXED3D"].triggers == ("consecutive_3d_low_or_missing_volume",)
+    assert alerts["TRUELOW3D"].triggers == ("consecutive_3d_low_volume",)
+
+    # 3. Missing mark prices & dropped_incomplete_hours persisted in day_record["data_quality"].
+    r1 = sh.step_dual_track_shadow(
+        None,
+        as_of_utc=datetime(2026, 12, 9, 0, 5, tzinfo=UTC),
+        is_rebalance_day=True,
+        code_commit=SHA40,
+        frozen_signal_weights={"L1": 0.5, "S1": -0.5},
+        contracts={
+            s: sh.ContractStatus(s, "TRADING", delivery_date_ms=4133404800000) for s in ("L1", "S1")
+        },
+        daily_quote_volume=pl.DataFrame(
+            [
+                (s, datetime(2026, 12, 8 - k, tzinfo=UTC), 3e6)
+                for s in ("L1", "S1")
+                for k in range(3)
+            ],
+            orient="row",
+            schema={"symbol": pl.String, "day": TIME, "volume": pl.Float64},
+        ),
+        lagged_median_30d={"L1": 3e6, "S1": 3e6},
+        curr_prices={"L1": 100.0, "S1": 100.0},
+        settled_funding={},
+        book_tickers={},
+        depth_snapshots={},
+        input_manifests={},
+        dropped_incomplete_hours=2,
+    )
+    assert r1["data_quality"]["dropped_incomplete_hours"] == 2  # type: ignore[index]
+    r2 = sh.step_dual_track_shadow(
+        r1,
+        as_of_utc=as_of,
+        is_rebalance_day=False,
+        code_commit=SHA40,
+        frozen_signal_weights={},
+        contracts={
+            s: sh.ContractStatus(s, "TRADING", delivery_date_ms=4133404800000) for s in ("L1", "S1")
+        },
+        daily_quote_volume=pl.DataFrame(
+            [
+                (s, datetime(2026, 12, 9 - k, tzinfo=UTC), 3e6)
+                for s in ("L1", "S1")
+                for k in range(3)
+            ],
+            orient="row",
+            schema={"symbol": pl.String, "day": TIME, "volume": pl.Float64},
+        ),
+        lagged_median_30d={"L1": 3e6, "S1": 3e6},
+        curr_prices={"L1": 101.0},  # S1 mark price missing!
+        settled_funding={},
+        book_tickers={},
+        depth_snapshots={},
+        input_manifests={},
+        dropped_incomplete_hours=3,
+    )
+    dq2 = r2["data_quality"]
+    assert dq2["dropped_incomplete_hours"] == 3  # type: ignore[index]
+    assert dq2["frozen_missing_mark_prices"] == 1  # type: ignore[index]
+    assert dq2["tracked_missing_mark_prices"] == 1  # type: ignore[index]
+
+
+def test_n3_vision_reconcile_frozen_track_and_vault_guard(tmp_path: Path, capsys):
+    """Round-27 N3 + Rule 9: T+1 Vision frozen-track reconciliation reads committed forward-only
+    parquet parts with checksum verification, catches weight mismatches & missing months, and
+    refuses any lookback touching the U1 vault (< 2026-11-01)."""
+    import hashlib
+
+    from sqp import cli
+    from sqp.data import build as data_build
+    from sqp.shadow import u1_settlement as settle
+
+    rebalance = datetime(2026, 12, 9, 0, 1, tzinfo=UTC)
+    syms = [f"C{i:02d}USDT" for i in range(30)]
+    start = datetime(2026, 11, 4, 0, 0, tzinfo=UTC)  # strictly >= 2026-11-01 (forward segment!)
+
+    k_rows: list[tuple] = []
+    f_rows: list[tuple] = []
+    cur = start
+    while cur < datetime(2026, 12, 9, 0, 0, tzinfo=UTC):
+        h_idx = int((cur - start).total_seconds() // 3600)
+        for i, sym in enumerate(syms):
+            base_p = 10.0 + i * 0.5
+            c = base_p * (1.0 + 0.005 * ((h_idx + i) % 3 - 1))
+            qv = (1_500_000.0 + i * 400_000.0) / 24.0
+            k_rows.append(
+                (
+                    sym,
+                    cur,
+                    cur + timedelta(minutes=59, milliseconds=999),
+                    cur + timedelta(hours=1),
+                    c,
+                    c * 1.003,
+                    c * 0.997,
+                    c,
+                    qv / c,
+                    qv,
+                )
+            )
+            if cur.hour in (0, 8, 16):
+                f_rows.append((sym, cur, cur, 8, -0.0005 + i * 0.00004))
+        cur += timedelta(hours=1)
+    for i, sym in enumerate(syms):
+        f_rows.append(
+            (
+                sym,
+                datetime(2026, 12, 9, 0, 0, tzinfo=UTC),
+                datetime(2026, 12, 9, 0, 0, tzinfo=UTC),
+                8,
+                -0.0005 + i * 0.00004,
+            )
+        )
+
+    klines_df = pl.DataFrame(
+        k_rows,
+        orient="row",
+        schema={
+            "symbol": pl.String,
+            "open_time": TIME,
+            "close_time": TIME,
+            "knowable_time": TIME,
+            "open": pl.Float64,
+            "high": pl.Float64,
+            "low": pl.Float64,
+            "close": pl.Float64,
+            "volume": pl.Float64,
+            "quote_volume": pl.Float64,
+        },
+    )
+    funding_df = pl.DataFrame(
+        f_rows,
+        orient="row",
+        schema={
+            "symbol": pl.String,
+            "calc_time": TIME,
+            "knowable_time": TIME,
+            "funding_interval_hours": pl.Int64,
+            "funding_rate": pl.Float64,
+        },
+    )
+    expected_w = sh.compute_h0009_frozen_weights(klines_df, funding_df, rebalance)
+    assert len(expected_w) > 0
+
+    def _write_committed_month(store_obj: LocalStore, dataset: str, month: str, df: pl.DataFrame):
+        buf = io.BytesIO()
+        df.write_parquet(buf)
+        raw = buf.getvalue()
+        pkey = f"{data_build.DATASET_PREFIX}{dataset}/{data_build.VERSION}/{month}.r01.parquet"
+        ckey = data_build.checksum_key(pkey)
+        ikey = pkey.removesuffix(".parquet") + ".inputs.json"
+        store_obj.put(pkey, raw)
+        store_obj.put(
+            ckey,
+            json.dumps(
+                {"key": pkey, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+            ).encode(),
+        )
+        store_obj.put(ikey, json.dumps({"inputs": []}).encode())
+
+    # 1. Exact match via committed Vision monthly parquet tables in LocalStore + CLI exit 0!
+    store = LocalStore(tmp_path / "match")
+    for month, m_start, m_end in (
+        ("2026-11", datetime(2026, 11, 1, tzinfo=UTC), datetime(2026, 12, 1, tzinfo=UTC)),
+        ("2026-12", datetime(2026, 12, 1, tzinfo=UTC), datetime(2027, 1, 1, tzinfo=UTC)),
+    ):
+        _write_committed_month(
+            store,
+            "um-klines-1h",
+            month,
+            klines_df.filter((pl.col("open_time") >= m_start) & (pl.col("open_time") < m_end)),
+        )
+        _write_committed_month(
+            store,
+            "um-funding",
+            month,
+            funding_df.filter((pl.col("calc_time") >= m_start) & (pl.col("calc_time") < m_end)),
+        )
+
+    rec_payload = {
+        "schema_version": 1,
+        "day": "2026-12-09",
+        "is_rebalance_day": True,
+        "prev_hash": sh.GENESIS_HASH,
+        "frozen_t0006": {"weights": expected_w},
+    }
+    rec_payload["hash"] = sh.canonical_record_hash(rec_payload)
+    store.put("derived/shadow/u1-h0009/days/2026-12-09.json", json.dumps(rec_payload).encode())
+
+    rc_ok = cli.main(
+        [
+            "shadow",
+            "reconcile-vision",
+            "--local",
+            str(tmp_path / "match"),
+            "--start-date",
+            "2026-12-09",
+            "--end-date",
+            "2026-12-09",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    out_ok = capsys.readouterr().out
+    assert rc_ok == 0
+    assert "调仓日 1 天" in out_ok and "一致 1" in out_ok
+    for sym in expected_w:
+        assert sym not in out_ok  # Rule 3: zero symbol/weight values in CLI stdout!
+
+    # 2. Tamper one weight in shadow record -> mismatch (exit 1)!
+    tampered_w = dict(expected_w)
+    first_sym = sorted(tampered_w)[0]
+    tampered_w[first_sym] += 0.05
+    bad_rec = {
+        "schema_version": 1,
+        "day": "2026-12-09",
+        "is_rebalance_day": True,
+        "prev_hash": sh.GENESIS_HASH,
+        "frozen_t0006": {"weights": tampered_w},
+    }
+    bad_rec["hash"] = sh.canonical_record_hash(bad_rec)
+    store_bad = LocalStore(tmp_path / "mismatch")
+    store_bad.put("derived/shadow/u1-h0009/days/2026-12-09.json", json.dumps(bad_rec).encode())
+    out_mis = settle.reconcile_frozen_track_with_vision(
+        store_bad,
+        start_day="2026-12-09",
+        end_day="2026-12-09",
+        code_commit=SHA40,
+        vision_klines_1h=klines_df,
+        vision_funding=funding_df,
+    )
+    assert out_mis.passed is False and out_mis.mismatch_count == 1
+    assert out_mis.days[0].status == "weight_mismatch"
+
+    # 3. Missing Vision monthly table -> missing_vision_month (exit 2)!
+    store_empty = LocalStore(tmp_path / "missing_vision")
+    store_empty.put(
+        "derived/shadow/u1-h0009/days/2026-12-09.json", json.dumps(rec_payload).encode()
+    )
+    rc_miss = cli.main(
+        [
+            "shadow",
+            "reconcile-vision",
+            "--local",
+            str(tmp_path / "missing_vision"),
+            "--start-date",
+            "2026-12-09",
+            "--end-date",
+            "2026-12-09",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    assert rc_miss == 2
+    assert "缺 Vision 月表 1" in capsys.readouterr().out
+
+    # 4. Rule 9 Vault Guard: pre-forward lookback (< 2026-11-01) is strictly refused!
+    store_vault = LocalStore(tmp_path / "vault_guard")
+    early_rec = {
+        "schema_version": 1,
+        "day": "2026-11-18",  # 35-day lookback -> 2026-10-14 (inside U1 vault!)
+        "is_rebalance_day": True,
+        "prev_hash": sh.GENESIS_HASH,
+        "frozen_t0006": {"weights": expected_w},
+    }
+    early_rec["hash"] = sh.canonical_record_hash(early_rec)
+    store_vault.put("derived/shadow/u1-h0009/days/2026-11-18.json", json.dumps(early_rec).encode())
+    with pytest.raises(ValueError, match="拒绝读取可能触及金库"):
+        settle.reconcile_frozen_track_with_vision(
+            store_vault, start_day="2026-11-18", end_day="2026-11-18", code_commit=SHA40
+        )
+
+
+def test_n4_n5_supply_chain_pinning_and_gcs_prefix_condition():
+    """Round-27 N4 & N5: pinned Python image digest, uv wheel SHA-256 hashes, and GCS write-prefix
+    IAM Condition restricting objectCreator strictly to shadow prefixes."""
+    boot = _shadow_bootstrap()
+    assert boot.UV == "0.11.32"
+    assert len(boot.UV_HASHES) == 4
+    req_txt = boot.build_uv_requirements()
+    assert f"uv=={boot.UV}" in req_txt
+    for h in boot.UV_HASHES:
+        assert re.fullmatch(r"[0-9a-f]{64}", h)
+        assert f"--hash=sha256:{h}" in req_txt
+
+    boot_src = (ROOT / "scripts/shadow/bootstrap.py").read_text(encoding="utf-8")
+    assert "--only-binary=:all:" in boot_src
+    assert "--require-hashes" in boot_src
+
+    setup_src = (ROOT / "scripts/gcp/setup-shadow-u1.sh").read_text(encoding="utf-8")
+    m_img = re.search(r'^readonly IMAGE="([^"]+)"$', setup_src, re.M)
+    assert m_img is not None
+    assert re.fullmatch(r"docker\.io/library/python:3\.12-slim@sha256:[0-9a-f]{64}", m_img.group(1))
+    # N5: objectCreator restricted to the 3 shadow prefixes via resource.name.startsWith only
+    # (never resource.type in GCS IAM condition, which disables GCS managed folders).
+    m_cond = re.search(r'^readonly CREATOR_COND="([^"]+)"$', setup_src, re.M)
+    assert m_cond is not None
+    creator_cond = m_cond.group(1)
+    assert "resource.type" not in creator_cond
+    assert '--condition="expression=${CREATOR_COND},' in setup_src
+    allowed_prefixes = re.findall(
+        r"resource\.name\.startsWith\('projects/_/buckets/\$\{BUCKET\}/objects/([^']+)'\)",
+        creator_cond,
+    )
+    assert set(allowed_prefixes) == {
+        f"{api.RAW_PREFIX}shadow-",
+        f"{api.MANIFEST_PREFIX}shadow-",
+        sh.SHADOW_PREFIX,
+    }
+    # Verify every real write path produced by run_daily_shadow is allowed and non-shadow denied!
+    for allowed_key in (
+        f"{api.RAW_PREFIX}shadow-exchange-info/20261209T000500Z.jsonl.gz",
+        f"{api.RAW_PREFIX}shadow-book-ticker/20261209T000500Z.jsonl.gz",
+        f"{api.RAW_PREFIX}shadow-klines-30m/20261208T000000Z_20261209T000000Z.jsonl.gz",
+        f"{api.RAW_PREFIX}shadow-funding/20261208T000000Z_20261209T000000Z.jsonl.gz",
+        f"{api.RAW_PREFIX}shadow-orderbook-depth/20261209T000500Z.jsonl.gz",
+        api.manifest_key(f"{api.RAW_PREFIX}shadow-book-ticker/20261209T000500Z.jsonl.gz"),
+        f"{sh.SHADOW_DAYS_PREFIX}2026-12-09.json",
+    ):
+        assert any(allowed_key.startswith(p) for p in allowed_prefixes), allowed_key
+    for denied_key in (
+        f"{api.RAW_PREFIX}klines-30m/20261209.jsonl.gz",
+        f"{api.MANIFEST_PREFIX}klines-30m/20261209.json",
+        "datasets/binance-vision/um-klines-1h/v1/2026-12.r01.parquet",
+        "derived/trials/T-0008/result.json",
+        "ledger/approvals/1.used.json",
+    ):
+        assert not any(denied_key.startswith(p) for p in allowed_prefixes), denied_key
