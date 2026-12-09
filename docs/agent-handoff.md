@@ -2,6 +2,26 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-09（PR #56，G5 N13 最终结算封板 + 第 32 轮 §2.3/§3.2 小修）· Antigravity · 封堵短窗口零达标合约空过、收紧单侧样本下限与 N5 多余条件检查
+
+**进展**
+- **PR #55（决策 0052）已获模型 B 第 32 轮签字并由所有者合并进 `main`（`ba37ceb`）**；东京影子作业继续钉死在 `815d69d` 原样零干预运行 30 天计时。
+- **本 PR #56（分支 `antigravity/g5-n13-settlement-freeze`，零改动任何冻结文件或工作流）一次性闭合模型 B 第 32 轮全部剩余项（N13 + §2.3 + §3.2），令 G5 结算代码 100% 封板**：
+  1. **N13（封堵短窗口零达标合约空过，`src/sqp/shadow/u1_settlement.py`、`src/sqp/cli.py`）**：
+     - `audit_g5_bbo_settlement` 将 `eligible_sym_n == 0` 改为 `symbol_gate_passed = False`（记入 `fail_reasons`：`"symbol_bias_no_eligible_symbols"`），彻底杜绝窗口过短、单合约层面零检验却总判通过的空过漏洞；
+     - CLI `sqp shadow settle-audit` 强制校验含首尾窗口天数 `>= 28` 天（`DEFAULT_MIN_SETTLEMENT_DAYS = 28`），不足 28 天直接拒绝运行并返回退出码 **`2`**。
+  2. **第 32 轮 §3.2（单侧样本下限 `>= 10`）**：
+     - `_evaluate_symbol` 新增 `symbol_min_side_samples = 10`（`DEFAULT_SYMBOL_MIN_SIDE_SAMPLES = 10`），买/卖任一侧匹配样本不足 10 笔时该合约标为证据不足（`eligible = False`、`passed = None`、`cost_conclusion_allowed = False`），避免 1–2 笔极小样本自助法标准误失真导致误报。
+  3. **第 32 轮 §2.3（N5 策略断言杜绝残留较宽条件，`scripts/gcp/setup-shadow-u1.sh`）**：
+     - `N5_VERIFY_CODE` 简化并强化为 `bool(exprs) and all(e == want for e in exprs)`，强制运行身份的全部 `roles/storage.objectCreator` 绑定都必须逐字等于 `${CREATOR_COND}`（同时拦截无条件绑定与早先残留的较宽条件绑定）。
+  4. **回归单测（`tests/test_g5_shadow.py`）**：新增 `test_n13_short_window_zero_eligible_symbols_and_one_sided_min_samples`（复现模型 B 10 天 × 30 合约、6 个压扁合约探针：旧组中位数全过而 N13 判不通过；验证 CLI 10 天/27 天退出 `2`、28 天放行；验证 20 笔成交但单侧仅 2 笔的合约标证据不足）及 N5 残留较宽条件子进程拒绝测试。
+- **同步实测下一阶段免费数据（2026-12-09 UTC）**：已一手核实美联储官方 DDP H.15 每日恒定期限美债收益率 CSV（`www.federalreserve.gov/datadownload/Output.aspx?rel=H15&...`，100% 公共领域、0 美元、零密钥）可一次拉通 **`1962-01-02` 至 `2026-12-07`**（64 年、`1Y/3Y/5Y/10Y/20Y` 自 1962 起完整），随时可开下一个 PR（PR #57）推进 U2 1962–2015 高通胀股债双杀免费压测。
+
+**下一步**
+- 将 **第 33 轮极小复审包（`review_package_b33_pr56_n13_freeze.md`，全部 40 位提交号由 `git rev-parse` 原样复制）** 交模型 B 核验签字；
+- 签字后所有者用 **`Create a merge commit`** 合并 PR #56（仍**不要**重跑 `setup-shadow-u1.sh` 或重部署东京作业），并记下 PR #56 的合并提交号作为 2027 年 1 月第一阶段 G5 结算的**事先登记唯一冻结提交号**（模型 B 第 32 轮 §4）；
+- 周四（2026-12-10）可手动跑一次 `shadow-depth-verify`（日期 `2026-12-09`）检验周三首个真实调仓日盘口；同时立即推进 **PR #57（0 美元 U2 美联储 DDP H.15 1962+ 接入与 1962–2015 高通胀股债双杀压测）**。
+
 ## 2026-12-09（PR #55，决策 0052，G5 第 2C 步，闭合第 31 轮 N11/N12 与 N5 小修）· Antigravity · 落地单合约 BBO 偏差检验与外生流动性分组、两阶段结算时间规则及 N5 零空窗策略断言
 
 **进展**
