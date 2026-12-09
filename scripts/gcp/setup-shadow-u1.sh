@@ -25,7 +25,8 @@ readonly REGION="asia-northeast1"
 readonly JOB="sqp-shadow-u1"
 readonly SCHEDULER_JOB="sqp-shadow-u1-daily"
 readonly SCHEDULE="5 0 * * *" # Daily 00:05 UTC (4 min after 00:01 UTC frozen rebalance)
-readonly IMAGE="docker.io/library/python:3.12-slim"
+# Immutable digest pin for docker.io/library/python:3.12-slim (verified 2026-12-09 UTC, Decision 0051 / N4).
+readonly IMAGE="docker.io/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
 readonly BOOTSTRAP_PREFIX="https://raw.githubusercontent.com/zhihong1357/self-quant-pro/"
 readonly BOOTSTRAP_SUFFIX="/scripts/shadow/bootstrap.py"
 # Fail-closed inline loader: verifies SQP_DEPLOY_COMMIT is a 40-char lowercase hex SHA and
@@ -81,7 +82,7 @@ gcloud storage buckets describe "gs://${BUCKET}" --project="$PROJECT_ID" >/dev/n
   fail "找不到存储桶 gs://${BUCKET}。请确认项目 ID 与 G1 设置一致。"
 echo "在。"
 
-say "创建影子作业身份 ${SA}（仅新建和读取存储桶）"
+say "创建影子作业身份 ${SA}（仅限影子前缀新建 + 只读存储桶）"
 if gcloud iam service-accounts describe "$SA" --project="$PROJECT_ID" >/dev/null 2>&1; then
   echo "已存在，保留。"
 else
@@ -89,11 +90,20 @@ else
     --display-name="G5 U1 shadow runner (Decision 0048)"
   sleep 15
 fi
-for role in roles/storage.objectCreator roles/storage.objectViewer; do
-  gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
-    --member="serviceAccount:${SA}" --role="$role" >/dev/null
-  echo "已授予 ${role}"
-done
+# N5: Restrict objectCreator strictly to shadow prefixes (cannot pollute vision/trial/ledger prefixes).
+# objectViewer stays bucket-level because storage.objects.list (needed for the 4.5 GB cap) is
+# bucket-level in GCS and cannot be filtered by resource.name.startsWith (Decision 0051).
+readonly CREATOR_COND="resource.name.startsWith('projects/_/buckets/${BUCKET}/objects/raw/binance-api/um/shadow-') || resource.name.startsWith('projects/_/buckets/${BUCKET}/objects/manifests/binance-api/um/shadow-') || resource.name.startsWith('projects/_/buckets/${BUCKET}/objects/derived/shadow/u1-h0009/')"
+gcloud storage buckets remove-iam-policy-binding "gs://${BUCKET}" \
+  --member="serviceAccount:${SA}" --role="roles/storage.objectCreator" \
+  --condition=None >/dev/null 2>&1 || true
+gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
+  --member="serviceAccount:${SA}" --role="roles/storage.objectCreator" \
+  --condition="expression=${CREATOR_COND},title=sqp-shadow-u1-write-prefixes,description=Restrict shadow writes to shadow prefixes only" >/dev/null
+echo "已授予 roles/storage.objectCreator（仅限影子前缀）"
+gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
+  --member="serviceAccount:${SA}" --role="roles/storage.objectViewer" >/dev/null
+echo "已授予 roles/storage.objectViewer"
 
 say "创建 production 部署专用身份 ${DEPLOYER_SA}（仅限更新 ${JOB}）"
 if gcloud iam service-accounts describe "$DEPLOYER_SA" --project="$PROJECT_ID" >/dev/null 2>&1; then

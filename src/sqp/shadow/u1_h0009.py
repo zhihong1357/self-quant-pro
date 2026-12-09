@@ -47,7 +47,8 @@ import json
 import math
 import re
 import zipfile
-from dataclasses import asdict, dataclass
+import zlib
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 
@@ -85,6 +86,8 @@ GENESIS_HASH = "0" * 64
 SHADOW_PREFIX = "derived/shadow/u1-h0009/"
 SHADOW_DAYS_PREFIX = f"{SHADOW_PREFIX}days/"
 SHADOW_DEPTH_CHECKS_PREFIX = f"{SHADOW_PREFIX}depth-checks/"
+SHADOW_RECONCILE_PREFIX = f"{SHADOW_PREFIX}vision-reconcile/"
+SHADOW_SETTLEMENT_PREFIX = f"{SHADOW_PREFIX}settlement-audits/"
 VISION_BOOK_DEPTH_URL = (
     "https://data.binance.vision/data/futures/um/daily/bookDepth/"
     "{symbol}/{symbol}-bookDepth-{day}.zip"
@@ -93,8 +96,17 @@ VISION_AGG_TRADES_URL = (
     "https://data.binance.vision/data/futures/um/daily/aggTrades/"
     "{symbol}/{symbol}-aggTrades-{day}.zip"
 )
+VISION_KLINES_1M_URL = (
+    "https://data.binance.vision/data/futures/um/daily/klines/{symbol}/1m/{symbol}-1m-{day}.zip"
+)
 DEFAULT_AGG_WINDOW_MS = 2_000
+AGG_WINDOWS_MS: tuple[int, ...] = (2_000, 10_000, 60_000)
 DEFAULT_BBO_TOLERANCE_BPS = 20.0
+MIN_SIGMA_1S_BPS = 0.2
+DEFAULT_FALLBACK_SIGMA_1S_BPS = 0.5
+MIN_TOL_DT_SECONDS = 0.05
+SIGMA_TOL_MULTIPLIER = 4.0
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _DAY_KEY = re.compile(r"^derived/shadow/u1-h0009/days/(\d{4}-\d{2}-\d{2})\.json$")
 _VALID_FUNDING_INTERVALS = frozenset({1, 2, 4, 8})
 _PERP_DEFAULT_DELIVERY_MS = 4_000_000_000_000  # ~year 2096; Binance perpetuals use year 2100
@@ -247,7 +259,7 @@ class BboCrossCheck:
     symbol: str
     day: str
     anchor_time_ms: int
-    anchor_source: Literal["event_time_ms", "fetched_at"]
+    anchor_source: Literal["event_time_ms", "quote_time_ms", "fetched_at"]
     window_ms: int
     tolerance_bps: float
     tokyo_best_bid: float | None
@@ -263,6 +275,12 @@ class BboCrossCheck:
     window_trade_count: int
     status: BboCheckStatus
     detail: str
+    source: Literal["orderbook_depth", "live_quote"] = "orderbook_depth"
+    exogenous_tick_bps: float | None = None
+    exogenous_sigma_1s_bps: float | None = None
+    sigma_source: Literal["vision_1m_klines", "agg_trades", "fallback", "fixed"] = "fallback"
+    buy_tol_bps: float | None = None
+    sell_tol_bps: float | None = None
 
 
 @dataclass(frozen=True)
@@ -273,6 +291,7 @@ class ShadowVerifyOutcome:
     written: bool
     depth_checks: list[DepthCrossCheck]
     bbo_checks: list[BboCrossCheck]
+    quote_bbo_checks: list[BboCrossCheck] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -294,6 +313,8 @@ class ShadowRunSummary:
     raw_written: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     already_existed: bool = False
+    dropped_incomplete_hours: int = 0
+    missing_mark_prices: int = 0
 
 
 # --- Schedule & canonical hashing helpers ------------------------------------
@@ -529,11 +550,11 @@ def parse_orderbook_depth(
 # --- Decision 0029 30m -> 1h aggregation & frozen T-0006 signal --------------
 
 
-def combine_30m_to_1h_klines(klines_30m: pl.DataFrame) -> pl.DataFrame:
-    """Combine exact pairs of 30m bars (`:00` and `:30`) into 1h bars (Decision 0029).
+def combine_30m_to_1h_klines_with_stats(klines_30m: pl.DataFrame) -> tuple[pl.DataFrame, int]:
+    """Combine exact pairs of 30m bars (`:00` and `:30`) into 1h bars (Decision 0029 & N2).
 
-    Incomplete hours (only 1 of 2 bars present) are dropped so partial hours never leak
-    fake closes or understated volume.
+    Returns `(klines_1h, dropped_incomplete_hours)` where `dropped_incomplete_hours`
+    counts `(symbol, hour)` groups that had only 1 of 2 half-hour bars and were dropped.
     """
     schema = {
         "symbol": pl.String,
@@ -548,7 +569,7 @@ def combine_30m_to_1h_klines(klines_30m: pl.DataFrame) -> pl.DataFrame:
         "quote_volume": pl.Float64,
     }
     if klines_30m.is_empty():
-        return pl.DataFrame(schema=schema)
+        return pl.DataFrame(schema=schema), 0
 
     dedup = (
         klines_30m.select(
@@ -567,27 +588,32 @@ def combine_30m_to_1h_klines(klines_30m: pl.DataFrame) -> pl.DataFrame:
         .with_columns(hour_open=pl.col("open_time").dt.truncate("1h"))
         .sort("symbol", "hour_open", "open_time")
     )
+    all_hours = dedup.group_by("symbol", "hour_open").agg(
+        n=pl.len(),
+        open=pl.col("open").first(),
+        high=pl.col("high").max(),
+        low=pl.col("low").min(),
+        close=pl.col("close").last(),
+        volume=pl.col("volume").sum(),
+        quote_volume=pl.col("quote_volume").sum(),
+        close_time=pl.col("close_time").max(),
+    )
+    complete = all_hours.filter(pl.col("n") == 2)
+    dropped = int(all_hours.height - complete.height)
     grouped = (
-        dedup.group_by("symbol", "hour_open")
-        .agg(
-            n=pl.len(),
-            open=pl.col("open").first(),
-            high=pl.col("high").max(),
-            low=pl.col("low").min(),
-            close=pl.col("close").last(),
-            volume=pl.col("volume").sum(),
-            quote_volume=pl.col("quote_volume").sum(),
-            close_time=pl.col("close_time").max(),
-        )
-        .filter(pl.col("n") == 2)
-        .with_columns(
+        complete.with_columns(
             open_time=pl.col("hour_open"),
             knowable_time=pl.col("close_time") + timedelta(milliseconds=1),
         )
         .select(list(schema))
         .sort("symbol", "open_time")
     )
-    return grouped
+    return grouped, dropped
+
+
+def combine_30m_to_1h_klines(klines_30m: pl.DataFrame) -> pl.DataFrame:
+    """Combine exact pairs of 30m bars (`:00` and `:30`) into 1h bars (Decision 0029)."""
+    return combine_30m_to_1h_klines_with_stats(klines_30m)[0]
 
 
 def _every_day(table: pl.DataFrame) -> pl.DataFrame:
@@ -862,16 +888,30 @@ def evaluate_daily_delisting_risk(
             notice_ref = notice_ref or "external_delisting_notice"
 
         med_vol = lagged_median_30d.get(sym)
-        if med_vol is None or med_vol < min_volume_usd:
+        if med_vol is None:
+            triggers.append("median_30d_volume_missing_data")
+            details.append("滞后 30 日中位成交额数据缺失（录制或历史中断）")
+        elif med_vol < min_volume_usd:
             triggers.append("median_30d_volume_below_min")
-            med_txt = "缺失" if med_vol is None else f"${med_vol:,.0f}"
-            details.append(f"滞后 30 日中位成交额 {med_txt} < ${min_volume_usd:,.0f}")
+            details.append(f"滞后 30 日中位成交额 ${med_vol:,.0f} < ${min_volume_usd:,.0f}")
 
+        missing_recent = [d for d in recent_days if (sym, d) not in vol_map]
         recent_vols = [vol_map.get((sym, d), 0.0) for d in recent_days]
-        if all(v < low_vol_threshold for v in recent_vols):
+        if len(missing_recent) == len(recent_days):
+            triggers.append("consecutive_3d_volume_missing_data")
+            details.append(
+                f"连续 {consecutive_low_days} 个完整交易日成交额记录全部缺失（数据中断或已停盘）"
+            )
+        elif not missing_recent and all(v < low_vol_threshold for v in recent_vols):
             triggers.append("consecutive_3d_low_volume")
             details.append(
-                f"连续 {consecutive_low_days} 个完整交易日成交额低于 ${low_vol_threshold:,.0f}"
+                f"连续 {consecutive_low_days} 个完整交易日实测成交额低于 ${low_vol_threshold:,.0f}"
+            )
+        elif missing_recent and all(v < low_vol_threshold for v in recent_vols):
+            triggers.append("consecutive_3d_low_or_missing_volume")
+            details.append(
+                f"连续 {consecutive_low_days} 个完整交易日存在 {len(missing_recent)} 天数据缺失"
+                f"且其余交易日低于 ${low_vol_threshold:,.0f}"
             )
 
         if triggers:
@@ -921,17 +961,22 @@ def _mark_and_drift(
     curr_prices: dict[str, float],
     settled_funding: dict[str, float],
     prev_equity: float,
-) -> tuple[float, float, dict[str, float], float]:
-    """Compute daily gross return, funding return, drifted weights, and new equity index."""
+) -> tuple[float, float, dict[str, float], float, int]:
+    """Compute gross return, funding return, drifted weights, new equity, and missing mark count."""
     if not prev_weights:
-        return 0.0, 0.0, {}, prev_equity
+        return 0.0, 0.0, {}, prev_equity, 0
     gross = 0.0
     carry = 0.0
+    missing_marks = 0
     rets: dict[str, float] = {}
     for sym, w in sorted(prev_weights.items()):
         p0 = prev_prices.get(sym)
         p1 = curr_prices.get(sym)
-        r = (p1 / p0 - 1.0) if (p0 and p1 and p0 > 0 and p1 > 0) else 0.0
+        if p0 and p1 and p0 > 0 and p1 > 0:
+            r = p1 / p0 - 1.0
+        else:
+            r = 0.0
+            missing_marks += 1
         rets[sym] = r
         gross += w * r
         carry += w * settled_funding.get(sym, 0.0)
@@ -943,7 +988,7 @@ def _mark_and_drift(
         for sym, w in sorted(prev_weights.items())
         if abs(w) > 1e-15
     }
-    return gross, carry, drifted, prev_equity * denom
+    return gross, carry, drifted, prev_equity * denom, missing_marks
 
 
 def _renormalize_long_short(weights: dict[str, float]) -> dict[str, float]:
@@ -1041,6 +1086,7 @@ def step_dual_track_shadow(
     depth_snapshots: dict[str, DepthSnapshot],
     input_manifests: dict[str, str],
     external_delisting_notices: set[str] = frozenset(),
+    dropped_incomplete_hours: int = 0,
 ) -> dict[str, object]:
     """Advance both `frozen_t0006` and `risk_controlled` tracks by one shadow day."""
     prev_hash = str(prev_record["hash"]) if prev_record is not None else GENESIS_HASH
@@ -1078,7 +1124,7 @@ def step_dual_track_shadow(
             prev_day_volume[str(row["symbol"])] = float(row["volume"])
 
     # 1. Track A: Frozen T-0006 adjudication track (NEVER altered by risk control).
-    f_gross, f_carry, f_drifted, f_eq = _mark_and_drift(
+    f_gross, f_carry, f_drifted, f_eq, f_missing_marks = _mark_and_drift(
         prev_frozen_w, prev_prices, curr_prices, settled_funding, prev_frozen_eq
     )
     f_target = dict(frozen_signal_weights) if is_rebalance_day else dict(f_drifted)
@@ -1105,7 +1151,7 @@ def step_dual_track_shadow(
     )
 
     # 2. Track B: Decision 0046 §2 daily delisting/low-liquidity risk-controlled track.
-    rc_gross, rc_carry, rc_drifted, rc_eq = _mark_and_drift(
+    rc_gross, rc_carry, rc_drifted, rc_eq, rc_missing_marks = _mark_and_drift(
         prev_rc_w, prev_prices, curr_prices, settled_funding, prev_rc_eq
     )
     symbols_to_inspect = sorted(
@@ -1174,6 +1220,7 @@ def step_dual_track_shadow(
         for sym in tracked_syms
         if sym in curr_prices and math.isfinite(curr_prices[sym]) and curr_prices[sym] > 0.0
     }
+    missing_tracked_prices = len(tracked_syms) - len(stored_prices)
     stored_depths = {sym: asdict(depth_snapshots[sym]) for sym in sorted(depth_snapshots)}
     stored_quotes = {sym: asdict(book_tickers[sym]) for sym in tracked_syms if sym in book_tickers}
 
@@ -1185,6 +1232,12 @@ def step_dual_track_shadow(
         "code_commit": code_commit,
         "prev_hash": prev_hash,
         "input_manifests": dict(sorted(input_manifests.items())),
+        "data_quality": {
+            "dropped_incomplete_hours": dropped_incomplete_hours,
+            "frozen_missing_mark_prices": f_missing_marks,
+            "risk_controlled_missing_mark_prices": rc_missing_marks,
+            "tracked_missing_mark_prices": missing_tracked_prices,
+        },
         "mark_prices": stored_prices,
         "live_quotes": stored_quotes,
         "orderbook_depths": stored_depths,
@@ -1592,7 +1645,7 @@ def run_daily_shadow(
             if store.exists(api.manifest_key(f_key)):
                 input_manifests[f_key] = json.loads(store.get(api.manifest_key(f_key)))["sha256"]
 
-    klines_1h = combine_30m_to_1h_klines(k30_df)
+    klines_1h, dropped_incomplete_hours = combine_30m_to_1h_klines_with_stats(k30_df)
     funding_df = _infer_funding_intervals(fund_rows)
     daily_vol = daily_quote_volume_table(klines_1h, as_of_utc=rebalance_utc)
     lagged_med = lagged_median_volume_at_day(daily_vol, day_utc)
@@ -1678,7 +1731,10 @@ def run_daily_shadow(
         depth_snapshots=depth_snapshots,
         input_manifests=input_manifests,
         external_delisting_notices=external_delisting_notices,
+        dropped_incomplete_hours=dropped_incomplete_hours,
     )
+    dq = day_record.get("data_quality", {})
+    missing_marks = int(dq.get("tracked_missing_mark_prices", 0)) if isinstance(dq, dict) else 0
     record_bytes = json.dumps(day_record, sort_keys=True, ensure_ascii=False, indent=2).encode(
         "utf-8"
     )
@@ -1701,6 +1757,8 @@ def run_daily_shadow(
             depth_symbols_recorded=len(depth_snapshots),
             depth_refused=depth_refused,
             already_existed=True,
+            dropped_incomplete_hours=dropped_incomplete_hours,
+            missing_mark_prices=missing_marks,
         )
     if raw_report.failed:
         warnings.extend(raw_report.failed)
@@ -1720,6 +1778,8 @@ def run_daily_shadow(
         depth_refused=depth_refused,
         raw_written=tuple(raw_report.written),
         warnings=tuple(warnings),
+        dropped_incomplete_hours=dropped_incomplete_hours,
+        missing_mark_prices=missing_marks,
     )
 
 
@@ -1944,7 +2004,7 @@ def verify_depth_against_vision(
     return results
 
 
-# --- Post-hoc Binance Vision `aggTrades` BBO cross-verification (Decision 0050 / N6(c))
+# --- Post-hoc Binance Vision `aggTrades` & `1m klines` BBO verification (N6c, N9, N10)
 
 
 @dataclass(frozen=True)
@@ -1956,29 +2016,180 @@ class AggTradeRow:
     is_buyer_maker: bool
 
 
-def extract_agg_trades_in_window(
+@dataclass(frozen=True)
+class AggScanResult:
+    valid_rows: int
+    window_rows: list[AggTradeRow]
+    tick_size: float | None
+    ref_price: float | None
+    agg_sigma_1s_bps: float | None
+
+
+def _median_float(values: list[float]) -> float | None:
+    if not values:
+        return None
+    s = sorted(values)
+    n = len(s)
+    mid = n // 2
+    return s[mid] if n % 2 == 1 else 0.5 * (s[mid - 1] + s[mid])
+
+
+def _sig_decimal_places(raw_price: str) -> int:
+    s = raw_price.strip()
+    if "." not in s:
+        return 0
+    frac = s.split(".", 1)[1].rstrip("0")
+    return len(frac)
+
+
+def _infer_exogenous_tick_size(
+    distinct_prices: set[float],
+    max_sig_decimals: int,
+    ref_price: float | None,
+) -> float | None:
+    """Infer contract tick size strictly from public `aggTrades` prices (zero Tokyo input)."""
+    if ref_price is None or not math.isfinite(ref_price) or ref_price <= 0.0:
+        return None
+    decimal_unit = 10.0 ** (-max_sig_decimals) if max_sig_decimals > 0 else None
+    if len(distinct_prices) >= 10:
+        ps = sorted(distinct_prices)
+        eps = 1e-12 * max(1.0, ref_price)
+        diffs = [ps[i + 1] - ps[i] for i in range(len(ps) - 1) if ps[i + 1] - ps[i] > eps]
+        if diffs:
+            step = min(diffs)
+            if decimal_unit is not None:
+                step = max(step, decimal_unit)
+            if step <= 0.01 * ref_price:
+                return step
+    return decimal_unit
+
+
+def _sigma_1s_from_sec_prices(sec_last_price: dict[int, float]) -> float | None:
+    """Estimate exogenous 1-second volatility (bps) from public pre-snapshot trade prices."""
+    if len(sec_last_price) < 11:
+        return None
+    ordered = sorted(sec_last_price.items())
+    norm_rets: list[float] = []
+    for i in range(1, len(ordered)):
+        t0, p0 = ordered[i - 1]
+        t1, p1 = ordered[i]
+        dt_s = t1 - t0
+        if 1 <= dt_s <= 60 and p0 > 0.0 and p1 > 0.0:
+            norm_rets.append(math.log(p1 / p0) / math.sqrt(float(dt_s)))
+    if len(norm_rets) < 10:
+        return None
+    mean_r = sum(norm_rets) / len(norm_rets)
+    var = sum((r - mean_r) ** 2 for r in norm_rets) / (len(norm_rets) - 1)
+    sigma_bps = math.sqrt(max(0.0, var)) * 10_000.0
+    return max(MIN_SIGMA_1S_BPS, sigma_bps)
+
+
+def parse_vision_1m_klines_sigma_1s_bps(
+    raw_bytes_list: list[bytes],
+    *,
+    anchor_ms: int,
+    lookback_ms: int = 3_600_000,
+) -> float | None:
+    """Estimate exogenous 1-second volatility (bps) from pre-snapshot public Vision 1m klines.
+
+    Strictly causal: only uses closed 1m bars with `open_time >= anchor_ms - lookback_ms`
+    and `close_time <= anchor_ms`. Returns `None` if fewer than 5 consecutive 1m returns exist.
+    """
+    start_ms = anchor_ms - lookback_ms
+    bars: dict[int, float] = {}
+
+    def _scan_klines(text_stream: io.TextIOBase) -> None:
+        reader = csv.reader(text_stream)
+        for row in reader:
+            if len(row) < 7:
+                continue
+            open_raw = row[0].strip()
+            close_time_raw = row[6].strip()
+            if not (open_raw.isdigit() and close_time_raw.isdigit()):
+                continue
+            try:
+                open_t = int(open_raw)
+                close_p = float(row[4])
+                close_t = int(close_time_raw)
+            except ValueError:
+                continue
+            if open_t > 10**14:
+                open_t //= 1000
+            if close_t > 10**14:
+                close_t //= 1000
+            if not (math.isfinite(close_p) and close_p > 0.0):
+                continue
+            if open_t >= start_ms and close_t <= anchor_ms:
+                bars[open_t] = close_p
+
+    for raw_bytes in raw_bytes_list:
+        if not raw_bytes:
+            continue
+        try:
+            if raw_bytes[:2] == b"PK":
+                with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                    names = zf.namelist()
+                    if len(names) != 1:
+                        continue
+                    with (
+                        zf.open(names[0]) as raw_fp,
+                        io.TextIOWrapper(raw_fp, encoding="utf-8", errors="replace") as txt_fp,
+                    ):
+                        _scan_klines(txt_fp)
+            else:
+                with io.TextIOWrapper(
+                    io.BytesIO(raw_bytes), encoding="utf-8", errors="replace"
+                ) as txt_fp:
+                    _scan_klines(txt_fp)
+        except (zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError):
+            continue
+
+    if len(bars) < 6:
+        return None
+    ordered = sorted(bars.items())
+    rets: list[float] = []
+    for i in range(1, len(ordered)):
+        t0, c0 = ordered[i - 1]
+        t1, c1 = ordered[i]
+        if t1 - t0 == 60_000 and c0 > 0.0 and c1 > 0.0:
+            rets.append(math.log(c1 / c0))
+    if len(rets) < 5:
+        return None
+    mean_r = sum(rets) / len(rets)
+    var = sum((r - mean_r) ** 2 for r in rets) / (len(rets) - 1)
+    sigma_1m = math.sqrt(max(0.0, var))
+    return max(MIN_SIGMA_1S_BPS, (sigma_1m / math.sqrt(60.0)) * 10_000.0)
+
+
+def scan_agg_trades_exogenous(
     raw_bytes: bytes,
     *,
-    center_ms: int,
-    window_ms: int = DEFAULT_AGG_WINDOW_MS,
-) -> tuple[int, list[AggTradeRow]]:
-    """Stream a Binance Vision daily UM `aggTrades` ZIP or CSV and collect rows in `[E-w, E+w]`.
+    min_center_ms: int,
+    max_center_ms: int,
+    max_window_ms: int = AGG_WINDOWS_MS[-1],
+) -> AggScanResult:
+    """Single-pass O(1)-memory scan of Binance Vision `aggTrades` ZIP/CSV (N6c, N9, N10).
 
-    Uses O(1) streaming decompression and stops early once `transact_time_ms` passes
-    `center_ms + window_ms + 60_000`, so `00:05 UTC` shadow runs avoid decompressing the
-    remaining ~99.6% of multi-million-row daily BTC/ETH archives.
-    Returns `(valid_rows_seen, rows_in_window)`.
+    - Collects all trades in `[min_center_ms - max_window_ms, max_center_ms + max_window_ms]`.
+    - Stops early past `max_center_ms + max_window_ms + 60_000`.
+    - Extracts strictly exogenous `tick_size`, `ref_price`, and fallback `agg_sigma_1s_bps`.
+    - Catches corrupt/truncated ZIP/zlib streams (`BadZipFile`, `zlib.error`, `EOFError`)
+      fail-closed as `valid_rows == 0` so a corrupt file never aborts sibling symbols.
     """
     if not raw_bytes:
-        return 0, []
-    start_ms = center_ms - window_ms
-    end_ms = center_ms + window_ms
+        return AggScanResult(0, [], None, None, None)
+    start_ms = min_center_ms - max_window_ms
+    end_ms = max_center_ms + max_window_ms
     early_stop_ms = end_ms + 60_000
+    sigma_start_ms = min_center_ms - 3_600_000
     valid_rows = 0
     in_window: list[AggTradeRow] = []
+    distinct_prices: set[float] = set()
+    max_sig_decimals = 0
+    sec_last_price: dict[int, float] = {}
 
     def _scan(text_stream: io.TextIOBase) -> None:
-        nonlocal valid_rows
+        nonlocal valid_rows, max_sig_decimals
         reader = csv.reader(text_stream)
         for row in reader:
             if len(row) < 7:
@@ -1989,9 +2200,10 @@ def extract_agg_trades_in_window(
             ibm_raw = row[6].strip().lower()
             if ibm_raw not in ("true", "false"):
                 continue
+            price_str = row[1].strip()
             try:
                 agg_id = int(first)
-                price = float(row[1])
+                price = float(price_str)
                 qty = float(row[2])
                 ts_raw = int(row[5])
             except ValueError:
@@ -2002,6 +2214,13 @@ def extract_agg_trades_in_window(
             if ts_ms <= 0:
                 continue
             valid_rows += 1
+            dec = _sig_decimal_places(price_str)
+            if dec > max_sig_decimals:
+                max_sig_decimals = dec
+            if len(distinct_prices) < 5_000:
+                distinct_prices.add(price)
+            if sigma_start_ms <= ts_ms <= max_center_ms:
+                sec_last_price[ts_ms // 1000] = price
             if start_ms <= ts_ms <= end_ms:
                 in_window.append(
                     AggTradeRow(
@@ -2015,23 +2234,107 @@ def extract_agg_trades_in_window(
             elif ts_ms > early_stop_ms and ts_ms < 4_000_000_000_000:
                 break
 
-    if raw_bytes[:2] == b"PK":
-        try:
+    try:
+        if raw_bytes[:2] == b"PK":
             with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
                 names = zf.namelist()
                 if len(names) != 1:
-                    return 0, []
+                    return AggScanResult(0, [], None, None, None)
                 with (
                     zf.open(names[0]) as raw_fp,
                     io.TextIOWrapper(raw_fp, encoding="utf-8", errors="replace") as txt_fp,
                 ):
                     _scan(txt_fp)
-        except (zipfile.BadZipFile, OSError, ValueError):
-            return 0, []
-    else:
-        with io.TextIOWrapper(io.BytesIO(raw_bytes), encoding="utf-8", errors="replace") as txt_fp:
-            _scan(txt_fp)
-    return valid_rows, in_window
+        else:
+            with io.TextIOWrapper(
+                io.BytesIO(raw_bytes), encoding="utf-8", errors="replace"
+            ) as txt_fp:
+                _scan(txt_fp)
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError):
+        return AggScanResult(0, [], None, None, None)
+
+    ref_price = (
+        _median_float([t.price for t in in_window])
+        if in_window
+        else _median_float(list(distinct_prices))
+    )
+    tick_size = _infer_exogenous_tick_size(distinct_prices, max_sig_decimals, ref_price)
+    agg_sigma = _sigma_1s_from_sec_prices(sec_last_price)
+    return AggScanResult(
+        valid_rows=valid_rows,
+        window_rows=in_window,
+        tick_size=tick_size,
+        ref_price=ref_price,
+        agg_sigma_1s_bps=agg_sigma,
+    )
+
+
+def extract_agg_trades_in_window(
+    raw_bytes: bytes,
+    *,
+    center_ms: int,
+    window_ms: int = DEFAULT_AGG_WINDOW_MS,
+) -> tuple[int, list[AggTradeRow]]:
+    """Stream a Binance Vision daily UM `aggTrades` ZIP or CSV and collect rows in `[E-w, E+w]`.
+
+    Delegates to `scan_agg_trades_exogenous` with O(1) streaming decompression and fail-closed
+    handling of truncated/corrupted archives. Returns `(valid_rows_seen, rows_in_window)`.
+    """
+    res = scan_agg_trades_exogenous(
+        raw_bytes,
+        min_center_ms=center_ms,
+        max_center_ms=center_ms,
+        max_window_ms=window_ms,
+    )
+    return res.valid_rows, res.window_rows
+
+
+def compute_exogenous_bbo_tol_bps(
+    *,
+    dt_ms: int,
+    tick_bps: float,
+    sigma_1s_bps: float,
+) -> float:
+    """N9(2) exogenous single-trade BBO tolerance (bps):
+    `max(2 * tick_bps, 4 * max(sigma_1s_bps, 0.2) * sqrt(max(|Δt|, 0.05)))`.
+    """
+    dt_sec = max(abs(dt_ms) / 1000.0, MIN_TOL_DT_SECONDS)
+    eff_sigma = max(sigma_1s_bps, MIN_SIGMA_1S_BPS)
+    return max(2.0 * max(0.0, tick_bps), SIGMA_TOL_MULTIPLIER * eff_sigma * math.sqrt(dt_sec))
+
+
+def book_quote_to_bbo_snapshot(quote: BookQuote) -> DepthSnapshot:
+    """Adapt a daily tracked `BookQuote` (`live_quotes`) for `aggTrades` BBO verification (N10)."""
+    return DepthSnapshot(
+        symbol=quote.symbol,
+        fetched_at=quote.fetched_at,
+        best_bid=quote.bid_price,
+        best_ask=quote.ask_price,
+        mid_price=quote.mid_price,
+        top_half_spread_bps=quote.half_spread_bps,
+        bid_depth_usd=quote.top_bid_notional_usd or 0.0,
+        ask_depth_usd=quote.top_ask_notional_usd or 0.0,
+        levels_bid=1 if quote.bid_price is not None else 0,
+        levels_ask=1 if quote.ask_price is not None else 0,
+        sweep_half_spread_bps={},
+        event_time_ms=quote.quote_time_ms,
+    )
+
+
+def _resolve_agg_windows(
+    window_ms: int | None,
+    windows_ms: tuple[int, ...] | None,
+) -> tuple[int, ...]:
+    if windows_ms is not None:
+        cleaned = tuple(sorted({int(w) for w in windows_ms if int(w) > 0}))
+        if not cleaned:
+            raise ValueError("windows_ms 至少包含一个正毫秒窗口")
+        return cleaned
+    if window_ms is not None:
+        if window_ms <= 0:
+            raise ValueError("window_ms 必须大于 0")
+        return (int(window_ms),)
+    return AGG_WINDOWS_MS
 
 
 def verify_bbo_against_agg_trades(
@@ -2039,30 +2342,55 @@ def verify_bbo_against_agg_trades(
     agg_bytes_by_symbol: dict[str, bytes | None],
     *,
     day_str: str,
-    window_ms: int = DEFAULT_AGG_WINDOW_MS,
-    tolerance_bps: float = DEFAULT_BBO_TOLERANCE_BPS,
+    window_ms: int | None = None,
+    windows_ms: tuple[int, ...] | None = None,
+    tolerance_bps: float | None = None,
+    sigma_1s_by_symbol: dict[str, float | None] | None = None,
+    source: Literal["orderbook_depth", "live_quote"] = "orderbook_depth",
+    pre_scanned_by_symbol: dict[str, AggScanResult] | None = None,
 ) -> list[BboCrossCheck]:
-    """Cross-verify Tokyo `(best_bid, best_ask)` against Binance Vision daily `aggTrades` (N6(c)).
+    """Cross-verify Tokyo `(best_bid, best_ask)` against Binance Vision daily `aggTrades`.
 
-    In `[E - window_ms, E + window_ms]` around the snapshot exchange timestamp `E`:
-    - Nearest aggressive buy (`is_buyer_maker == False`) must match `best_ask` within
-      `±tolerance_bps` of mid (catches both inflated/wide spreads and collapsed/shifted asks).
-    - Nearest aggressive sell (`is_buyer_maker == True`) must match `best_bid` within
-      `±tolerance_bps` of mid (catches both inflated/wide spreads and collapsed/shifted bids).
-    - Invalid/crossed Tokyo BBO is checked FIRST so a broken recording never hides behind a
+    Upgraded under Decision 0051 (N9 + N10):
+    - **Progressive window expansion (N10)**: defaults to `±2s -> ±10s -> ±60s`, expanding only
+      when one or both sides lack trades in the narrower window. Passing an explicit `window_ms`
+      restricts the check to that single radius.
+    - **Exogenous single-trade tolerance (N9 #2)**: when `tolerance_bps is None` (default),
+      uses `max(2 * tick_bps, 4 * sigma_1s_bps * sqrt(max(|Δt|, 0.05)))`, where `tick_bps` and
+      `sigma_1s_bps` come strictly from public Vision data (`1m klines` -> `aggTrades` -> 0.5 bps
+      fallback) and NEVER from the Tokyo snapshot under test.
+    - **Invalid/crossed Tokyo BBO** is checked FIRST so a broken recording never hides behind a
       missing Vision archive.
     """
+    win_seq = _resolve_agg_windows(window_ms, windows_ms)
+    max_win = win_seq[-1]
+    sigma_map = sigma_1s_by_symbol or {}
+    prescanned = pre_scanned_by_symbol or {}
     results: list[BboCrossCheck] = []
+
     for sym in sorted(tokyo_depths):
         snap = tokyo_depths[sym]
         if snap.event_time_ms is not None and snap.event_time_ms > 0:
             anchor_ms = snap.event_time_ms
-            anchor_src: Literal["event_time_ms", "fetched_at"] = "event_time_ms"
+            anchor_src: Literal["event_time_ms", "quote_time_ms", "fetched_at"] = (
+                "quote_time_ms" if source == "live_quote" else "event_time_ms"
+            )
         else:
             anchor_ms = int(
                 datetime.fromisoformat(snap.fetched_at.replace("Z", "+00:00")).timestamp() * 1000
             )
             anchor_src = "fetched_at"
+
+        base_tol_report = (
+            float(tolerance_bps)
+            if tolerance_bps is not None
+            else compute_exogenous_bbo_tol_bps(
+                dt_ms=0, tick_bps=0.0, sigma_1s_bps=DEFAULT_FALLBACK_SIGMA_1S_BPS
+            )
+        )
+        base_sigma_src: Literal["vision_1m_klines", "agg_trades", "fallback", "fixed"] = (
+            "fixed" if tolerance_bps is not None else "fallback"
+        )
 
         if (
             snap.best_bid is None
@@ -2078,8 +2406,8 @@ def verify_bbo_against_agg_trades(
                     day=day_str,
                     anchor_time_ms=anchor_ms,
                     anchor_source=anchor_src,
-                    window_ms=window_ms,
-                    tolerance_bps=tolerance_bps,
+                    window_ms=win_seq[0],
+                    tolerance_bps=rounded(base_tol_report) or base_tol_report,
                     tokyo_best_bid=snap.best_bid,
                     tokyo_best_ask=snap.best_ask,
                     tokyo_top_half_spread_bps=snap.top_half_spread_bps,
@@ -2093,20 +2421,22 @@ def verify_bbo_against_agg_trades(
                     window_trade_count=0,
                     status="invalid_bbo",
                     detail="东京快照买一/卖一缺失、非正或倒挂（录制异常）",
+                    source=source,
+                    sigma_source=base_sigma_src,
                 )
             )
             continue
 
         raw_agg = agg_bytes_by_symbol.get(sym)
-        if raw_agg is None:
+        if raw_agg is None and sym not in prescanned:
             results.append(
                 BboCrossCheck(
                     symbol=sym,
                     day=day_str,
                     anchor_time_ms=anchor_ms,
                     anchor_source=anchor_src,
-                    window_ms=window_ms,
-                    tolerance_bps=tolerance_bps,
+                    window_ms=max_win,
+                    tolerance_bps=rounded(base_tol_report) or base_tol_report,
                     tokyo_best_bid=snap.best_bid,
                     tokyo_best_ask=snap.best_ask,
                     tokyo_top_half_spread_bps=snap.top_half_spread_bps,
@@ -2120,22 +2450,31 @@ def verify_bbo_against_agg_trades(
                     window_trade_count=0,
                     status="missing_agg_archive",
                     detail="Binance Vision 公开归档中缺少该合约当日 aggTrades 文件",
+                    source=source,
+                    sigma_source=base_sigma_src,
                 )
             )
             continue
 
-        valid_rows, window_rows = extract_agg_trades_in_window(
-            raw_agg, center_ms=anchor_ms, window_ms=window_ms
+        scan = (
+            prescanned[sym]
+            if sym in prescanned
+            else scan_agg_trades_exogenous(
+                raw_agg or b"",
+                min_center_ms=anchor_ms,
+                max_center_ms=anchor_ms,
+                max_window_ms=max_win,
+            )
         )
-        if valid_rows == 0:
+        if scan.valid_rows == 0:
             results.append(
                 BboCrossCheck(
                     symbol=sym,
                     day=day_str,
                     anchor_time_ms=anchor_ms,
                     anchor_source=anchor_src,
-                    window_ms=window_ms,
-                    tolerance_bps=tolerance_bps,
+                    window_ms=max_win,
+                    tolerance_bps=rounded(base_tol_report) or base_tol_report,
                     tokyo_best_bid=snap.best_bid,
                     tokyo_best_ask=snap.best_ask,
                     tokyo_top_half_spread_bps=snap.top_half_spread_bps,
@@ -2149,24 +2488,95 @@ def verify_bbo_against_agg_trades(
                     window_trade_count=0,
                     status="parse_error",
                     detail="aggTrades 归档损坏或未解析到任何有效成交行",
+                    source=source,
+                    sigma_source=base_sigma_src,
                 )
             )
             continue
 
-        mid = 0.5 * (snap.best_bid + snap.best_ask)
-        buys = [t for t in window_rows if not t.is_buyer_maker]
-        sells = [t for t in window_rows if t.is_buyer_maker]
-        nearest_buy = (
-            min(buys, key=lambda t: (abs(t.transact_time_ms - anchor_ms), t.agg_trade_id))
-            if buys
-            else None
-        )
-        nearest_sell = (
-            min(sells, key=lambda t: (abs(t.transact_time_ms - anchor_ms), t.agg_trade_id))
-            if sells
-            else None
-        )
+        # Progressive window search: stop at the narrowest window containing BOTH sides.
+        used_window_ms = win_seq[-1]
+        used_rows: list[AggTradeRow] = []
+        nearest_buy: AggTradeRow | None = None
+        nearest_sell: AggTradeRow | None = None
+        for w in win_seq:
+            w_rows = [t for t in scan.window_rows if abs(t.transact_time_ms - anchor_ms) <= w]
+            buys = [t for t in w_rows if not t.is_buyer_maker]
+            sells = [t for t in w_rows if t.is_buyer_maker]
+            cand_buy = (
+                min(buys, key=lambda t: (abs(t.transact_time_ms - anchor_ms), t.agg_trade_id))
+                if buys
+                else None
+            )
+            cand_sell = (
+                min(sells, key=lambda t: (abs(t.transact_time_ms - anchor_ms), t.agg_trade_id))
+                if sells
+                else None
+            )
+            used_window_ms = w
+            used_rows = w_rows
+            nearest_buy = cand_buy
+            nearest_sell = cand_sell
+            if nearest_buy is not None and nearest_sell is not None:
+                break
 
+        # Exogenous tick_bps and sigma_1s_bps (strictly from public Vision data).
+        exog_tick_bps = (
+            10_000.0 * scan.tick_size / scan.ref_price
+            if (scan.tick_size is not None and scan.ref_price is not None and scan.ref_price > 0.0)
+            else 0.0
+        )
+        exog_sigma: float | None
+        sigma_src: Literal["vision_1m_klines", "agg_trades", "fallback", "fixed"]
+        if tolerance_bps is not None:
+            exog_sigma = None
+            sigma_src = "fixed"
+            buy_tol = float(tolerance_bps) if nearest_buy is not None else None
+            sell_tol = float(tolerance_bps) if nearest_sell is not None else None
+            summary_tol = float(tolerance_bps)
+        else:
+            k1m_sig = sigma_map.get(sym)
+            if k1m_sig is not None and math.isfinite(k1m_sig) and k1m_sig > 0.0:
+                exog_sigma = max(k1m_sig, MIN_SIGMA_1S_BPS)
+                sigma_src = "vision_1m_klines"
+            elif (
+                scan.agg_sigma_1s_bps is not None
+                and math.isfinite(scan.agg_sigma_1s_bps)
+                and scan.agg_sigma_1s_bps > 0.0
+            ):
+                exog_sigma = max(scan.agg_sigma_1s_bps, MIN_SIGMA_1S_BPS)
+                sigma_src = "agg_trades"
+            else:
+                exog_sigma = DEFAULT_FALLBACK_SIGMA_1S_BPS
+                sigma_src = "fallback"
+            buy_tol = (
+                compute_exogenous_bbo_tol_bps(
+                    dt_ms=nearest_buy.transact_time_ms - anchor_ms,
+                    tick_bps=exog_tick_bps,
+                    sigma_1s_bps=exog_sigma,
+                )
+                if nearest_buy is not None
+                else None
+            )
+            sell_tol = (
+                compute_exogenous_bbo_tol_bps(
+                    dt_ms=nearest_sell.transact_time_ms - anchor_ms,
+                    tick_bps=exog_tick_bps,
+                    sigma_1s_bps=exog_sigma,
+                )
+                if nearest_sell is not None
+                else None
+            )
+            active_tols = [t for t in (buy_tol, sell_tol) if t is not None]
+            summary_tol = (
+                max(active_tols)
+                if active_tols
+                else compute_exogenous_bbo_tol_bps(
+                    dt_ms=0, tick_bps=exog_tick_bps, sigma_1s_bps=exog_sigma
+                )
+            )
+
+        mid = 0.5 * (snap.best_bid + snap.best_ask)
         buy_diff_bps = (
             10_000.0 * (nearest_buy.price - snap.best_ask) / mid
             if nearest_buy is not None
@@ -2186,21 +2596,34 @@ def verify_bbo_against_agg_trades(
         status: BboCheckStatus
         if nearest_buy is None and nearest_sell is None:
             status = "no_trades_in_window"
-            detail = f"快照时间 ±{window_ms / 1000:g} 秒窗口内无公开成交，无法比对买一/卖一"
+            detail = (
+                f"快照时间 ±{used_window_ms / 1000:g} 秒最大窗口内仍无公开成交，无法比对买一/卖一"
+            )
         else:
-            buy_bad = buy_diff_bps is not None and abs(buy_diff_bps) > tolerance_bps
-            sell_bad = sell_diff_bps is not None and abs(sell_diff_bps) > tolerance_bps
+            buy_bad = (
+                buy_diff_bps is not None and buy_tol is not None and abs(buy_diff_bps) > buy_tol
+            )
+            sell_bad = (
+                sell_diff_bps is not None and sell_tol is not None and abs(sell_diff_bps) > sell_tol
+            )
             if buy_bad or sell_bad:
                 status = "bbo_mismatch"
                 detail = (
-                    f"东京买一/卖一与公开 aggTrades 成交价偏差超限（允许 ±{tolerance_bps:g} bps）"
+                    f"东京买一/卖一与公开 aggTrades 成交价偏差超限"
+                    f"（外生单笔容差 ≤ ±{summary_tol:.2f} bps）"
                 )
             elif nearest_buy is not None and nearest_sell is not None:
                 status = "ok"
-                detail = "东京买一与卖一均通过公开 aggTrades 双向成交核验"
+                detail = (
+                    f"东京买一与卖一均通过公开 aggTrades 双向成交核验"
+                    f"（窗口 ±{used_window_ms / 1000:g}s）"
+                )
             else:
                 status = "one_sided_ok"
-                detail = "窗口内仅单侧有公开成交，该侧买一/卖一核验通过"
+                detail = (
+                    f"最大窗口 ±{used_window_ms / 1000:g}s 内仅单侧有公开成交，"
+                    "该侧买一/卖一核验通过"
+                )
 
         results.append(
             BboCrossCheck(
@@ -2208,8 +2631,8 @@ def verify_bbo_against_agg_trades(
                 day=day_str,
                 anchor_time_ms=anchor_ms,
                 anchor_source=anchor_src,
-                window_ms=window_ms,
-                tolerance_bps=tolerance_bps,
+                window_ms=used_window_ms,
+                tolerance_bps=rounded(summary_tol) or summary_tol,
                 tokyo_best_bid=snap.best_bid,
                 tokyo_best_ask=snap.best_ask,
                 tokyo_top_half_spread_bps=snap.top_half_spread_bps,
@@ -2226,12 +2649,38 @@ def verify_bbo_against_agg_trades(
                 agg_implied_half_spread_bps=(
                     rounded(implied_half_bps) if implied_half_bps is not None else None
                 ),
-                window_trade_count=len(window_rows),
+                window_trade_count=len(used_rows),
                 status=status,
                 detail=detail,
+                source=source,
+                exogenous_tick_bps=rounded(exog_tick_bps),
+                exogenous_sigma_1s_bps=(rounded(exog_sigma) if exog_sigma is not None else None),
+                sigma_source=sigma_src,
+                buy_tol_bps=rounded(buy_tol) if buy_tol is not None else None,
+                sell_tol_bps=rounded(sell_tol) if sell_tol is not None else None,
             )
         )
     return results
+
+
+def _snap_anchor_ms(snap: DepthSnapshot) -> int:
+    if snap.event_time_ms is not None and snap.event_time_ms > 0:
+        return snap.event_time_ms
+    return int(datetime.fromisoformat(snap.fetched_at.replace("Z", "+00:00")).timestamp() * 1000)
+
+
+def _count_bbo_statuses(checks: list[BboCrossCheck], prefix: str) -> dict[str, int]:
+    return {
+        f"{prefix}_ok_count": sum(1 for c in checks if c.status == "ok"),
+        f"{prefix}_one_sided_ok_count": sum(1 for c in checks if c.status == "one_sided_ok"),
+        f"{prefix}_no_trades_count": sum(1 for c in checks if c.status == "no_trades_in_window"),
+        f"{prefix}_mismatch_count": sum(1 for c in checks if c.status == "bbo_mismatch"),
+        f"{prefix}_invalid_count": sum(1 for c in checks if c.status == "invalid_bbo"),
+        f"{prefix}_missing_archive_count": sum(
+            1 for c in checks if c.status == "missing_agg_archive"
+        ),
+        f"{prefix}_parse_error_count": sum(1 for c in checks if c.status == "parse_error"),
+    }
 
 
 def verify_shadow_day_against_vision(
@@ -2242,63 +2691,143 @@ def verify_shadow_day_against_vision(
     max_time_gap_minutes: float = 15.0,
     min_depth_ratio: float = DEPTH_RATIO_MIN,
     max_depth_ratio: float = DEPTH_RATIO_MAX,
-    agg_window_ms: int = DEFAULT_AGG_WINDOW_MS,
-    bbo_tolerance_bps: float = DEFAULT_BBO_TOLERANCE_BPS,
+    agg_window_ms: int | None = None,
+    agg_windows_ms: tuple[int, ...] | None = None,
+    bbo_tolerance_bps: float | None = None,
     code_commit: str = "",
 ) -> ShadowVerifyOutcome:
-    """Download Vision `bookDepth` & `aggTrades` zips for `day_str` and verify Tokyo snapshots."""
+    """Download Vision `bookDepth`, `aggTrades`, and `1m klines` symbol-by-symbol (O(1) RAM)
+    and verify both rebalance `orderbook_depths` and daily `live_quotes` BBO (N6c, N9, N10)."""
     fetcher = vision.http_get if fetch is None else fetch
+    raw_commit = code_commit.strip()
+    norm_commit = raw_commit if HEX40_RE.match(raw_commit) else ""
+    win_seq = _resolve_agg_windows(agg_window_ms, agg_windows_ms)
+    max_win = win_seq[-1]
+
     record_key = f"{SHADOW_DAYS_PREFIX}{day_str}.json"
     if not store.exists(record_key):
         raise FileNotFoundError(f"找不到 {day_str} 的影子记录：{record_key}")
     record = json.loads(store.get(record_key))
-    raw_depths = record.get("orderbook_depths", {})
+    raw_depths = record.get("orderbook_depths", {}) or {}
     tokyo_depths = {sym: DepthSnapshot(**vals) for sym, vals in raw_depths.items()}
+    raw_quotes = record.get("live_quotes", {}) or {}
+    tokyo_quotes = {
+        sym: book_quote_to_bbo_snapshot(BookQuote(**vals)) for sym, vals in raw_quotes.items()
+    }
 
-    vision_depth_csvs: dict[str, bytes | None] = {}
-    vision_agg_raw: dict[str, bytes | None] = {}
-    for sym in sorted(tokyo_depths):
-        depth_url = VISION_BOOK_DEPTH_URL.format(symbol=sym, day=day_str)
-        try:
-            depth_zip = fetcher(depth_url)
-        except Exception:
-            vision_depth_csvs[sym] = None
-        else:
+    prev_day_str = (date.fromisoformat(day_str) - DAY).isoformat()
+    depth_checks: list[DepthCrossCheck] = []
+    bbo_checks: list[BboCrossCheck] = []
+    quote_bbo_checks: list[BboCrossCheck] = []
+
+    # Symbol-by-symbol fetch -> verify -> free loop keeps peak memory O(1) (Round-30 §3.3).
+    all_symbols = sorted(set(tokyo_depths) | set(tokyo_quotes))
+    for sym in all_symbols:
+        depth_snap = tokyo_depths.get(sym)
+        quote_snap = tokyo_quotes.get(sym)
+
+        if depth_snap is not None:
+            depth_url = VISION_BOOK_DEPTH_URL.format(symbol=sym, day=day_str)
+            depth_csv: bytes | None
             try:
-                vision_depth_csvs[sym] = _extract_single_csv_from_zip(depth_zip)
+                depth_zip = fetcher(depth_url)
             except Exception:
-                vision_depth_csvs[sym] = b""  # archive fetched but corrupt -> parse_error
+                depth_csv = None
+            else:
+                try:
+                    depth_csv = _extract_single_csv_from_zip(depth_zip)
+                except (zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError):
+                    depth_csv = b""  # archive fetched but corrupt -> parse_error
+                finally:
+                    del depth_zip
+            depth_checks.extend(
+                verify_depth_against_vision(
+                    {sym: depth_snap},
+                    {sym: depth_csv},
+                    day_str=day_str,
+                    max_time_gap_minutes=max_time_gap_minutes,
+                    min_depth_ratio=min_depth_ratio,
+                    max_depth_ratio=max_depth_ratio,
+                )
+            )
+            del depth_csv
+
+        anchors = [_snap_anchor_ms(s) for s in (depth_snap, quote_snap) if s is not None]
+        min_anchor = min(anchors)
+        max_anchor = max(anchors)
+
+        sigma_1s: float | None = None
+        if bbo_tolerance_bps is None:
+            k1m_blobs: list[bytes] = []
+            for k_day in (prev_day_str, day_str):
+                k_url = VISION_KLINES_1M_URL.format(symbol=sym, day=k_day)
+                try:
+                    k1m_blobs.append(fetcher(k_url))
+                except Exception:
+                    continue
+            if k1m_blobs:
+                sigma_1s = parse_vision_1m_klines_sigma_1s_bps(k1m_blobs, anchor_ms=min_anchor)
+            del k1m_blobs
 
         agg_url = VISION_AGG_TRADES_URL.format(symbol=sym, day=day_str)
+        scan: AggScanResult | None = None
         try:
-            vision_agg_raw[sym] = fetcher(agg_url)
+            agg_raw = fetcher(agg_url)
         except Exception:
-            vision_agg_raw[sym] = None
+            agg_raw = None
+        if agg_raw is not None:
+            scan = scan_agg_trades_exogenous(
+                agg_raw,
+                min_center_ms=min_anchor,
+                max_center_ms=max_anchor,
+                max_window_ms=max_win,
+            )
+            del agg_raw
 
-    depth_checks = verify_depth_against_vision(
-        tokyo_depths,
-        vision_depth_csvs,
-        day_str=day_str,
-        max_time_gap_minutes=max_time_gap_minutes,
-        min_depth_ratio=min_depth_ratio,
-        max_depth_ratio=max_depth_ratio,
-    )
-    bbo_checks = verify_bbo_against_agg_trades(
-        tokyo_depths,
-        vision_agg_raw,
-        day_str=day_str,
-        window_ms=agg_window_ms,
-        tolerance_bps=bbo_tolerance_bps,
-    )
-    report_obj = {
+        agg_marker: dict[str, bytes | None] = {sym: b"" if scan is not None else None}
+        pre_map = {sym: scan} if scan is not None else None
+        sig_map = {sym: sigma_1s}
+
+        if depth_snap is not None:
+            bbo_checks.extend(
+                verify_bbo_against_agg_trades(
+                    {sym: depth_snap},
+                    agg_marker,
+                    day_str=day_str,
+                    windows_ms=win_seq,
+                    tolerance_bps=bbo_tolerance_bps,
+                    sigma_1s_by_symbol=sig_map,
+                    source="orderbook_depth",
+                    pre_scanned_by_symbol=pre_map,
+                )
+            )
+        if quote_snap is not None:
+            quote_bbo_checks.extend(
+                verify_bbo_against_agg_trades(
+                    {sym: quote_snap},
+                    agg_marker,
+                    day_str=day_str,
+                    windows_ms=win_seq,
+                    tolerance_bps=bbo_tolerance_bps,
+                    sigma_1s_by_symbol=sig_map,
+                    source="live_quote",
+                    pre_scanned_by_symbol=pre_map,
+                )
+            )
+        del scan
+
+    report_obj: dict[str, object] = {
         "day": day_str,
-        "code_commit": code_commit,
+        "code_commit": norm_commit,
         "shadow_record_hash": record["hash"],
         "max_time_gap_minutes": max_time_gap_minutes,
         "depth_ratio_band": [min_depth_ratio, max_depth_ratio],
-        "agg_window_ms": agg_window_ms,
+        "agg_window_ms": win_seq[0],
+        "agg_windows_ms": list(win_seq),
+        "bbo_tolerance_mode": "exogenous" if bbo_tolerance_bps is None else "fixed",
         "bbo_tolerance_bps": bbo_tolerance_bps,
         "checked_symbols": len(depth_checks),
+        "quote_checked_symbols": len(quote_bbo_checks),
         "ok_count": sum(1 for c in depth_checks if c.status == "ok"),
         "bound_ok_count": sum(1 for c in depth_checks if c.status == "bound_ok"),
         "levels_insufficient_count": sum(
@@ -2310,17 +2839,11 @@ def verify_shadow_day_against_vision(
         ),
         "stale_timestamp_count": sum(1 for c in depth_checks if c.status == "stale_timestamp"),
         "parse_error_count": sum(1 for c in depth_checks if c.status == "parse_error"),
-        "bbo_ok_count": sum(1 for c in bbo_checks if c.status == "ok"),
-        "bbo_one_sided_ok_count": sum(1 for c in bbo_checks if c.status == "one_sided_ok"),
-        "bbo_no_trades_count": sum(1 for c in bbo_checks if c.status == "no_trades_in_window"),
-        "bbo_mismatch_count": sum(1 for c in bbo_checks if c.status == "bbo_mismatch"),
-        "bbo_invalid_count": sum(1 for c in bbo_checks if c.status == "invalid_bbo"),
-        "bbo_missing_archive_count": sum(
-            1 for c in bbo_checks if c.status == "missing_agg_archive"
-        ),
-        "bbo_parse_error_count": sum(1 for c in bbo_checks if c.status == "parse_error"),
+        **_count_bbo_statuses(bbo_checks, "bbo"),
+        **_count_bbo_statuses(quote_bbo_checks, "quote_bbo"),
         "checks": [asdict(c) for c in depth_checks],
         "bbo_checks": [asdict(c) for c in bbo_checks],
+        "quote_bbo_checks": [asdict(c) for c in quote_bbo_checks],
     }
     payload = json.dumps(report_obj, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
     base_key = f"{SHADOW_DEPTH_CHECKS_PREFIX}{day_str}"
@@ -2340,9 +2863,10 @@ def verify_shadow_day_against_vision(
             out_key = f"{base_key}.r{rev:02d}.json"
     return ShadowVerifyOutcome(
         day=day_str,
-        code_commit=code_commit,
+        code_commit=norm_commit,
         out_key=out_key,
         written=written,
         depth_checks=depth_checks,
         bbo_checks=bbo_checks,
+        quote_bbo_checks=quote_bbo_checks,
     )

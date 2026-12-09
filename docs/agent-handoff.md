@@ -2,6 +2,31 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-09（PR #54，决策 0051，G5 第 2B 步，全部 G5 结算前置一次性闭合）· Antigravity · 落地 N9 外生容差与 30 天聚合偏差审计、N10 每日 `live_quotes` 与渐进扩窗、§3.3 三项小修及 N2–N5
+
+**进展**
+- **PR #53（决策 0050）已获模型 B 第 30 轮签字并由所有者合并进 `main`（`063d625`）**；东京影子作业仍稳稳钉死在 `815d69d` 持续推进 30 天计时（零中断）。
+- **本 PR #54（分支 `antigravity/g5-step2b-n2-n5-n9-n10`，零改动任何冻结文件或工作流，新增 [决策 0051](decisions/0051-g5-step2b-bbo-strength-coverage-n2-n5-settlement.md)）一次性闭合全部 G5 结算前置（N9、N10、§3.3 三项小修、N2–N5）**：
+  1. **N9（更正决策 0050 第 2 条 + 外生单笔动态容差 + 30 天聚合偏差审计）**：
+     - 决策 0051 公开更正决策 0050 第 2 条表述（遵守规则 5，不改已冻结决策 0050 原文），明确固定 `±20 bps` 不能单独防范中小幅度价差压扁/虚高；
+     - `src/sqp/shadow/u1_h0009.py` 默认启用严格外生单笔容差 `max(2 * tick_bps, 4 * max(sigma_1s, 0.2) * sqrt(max(|Δt|, 0.05)))`，`tick_bps` 来自公开 `aggTrades`，`sigma_1s` 严格因果取前 60 分钟公开 `klines/1m`（回退 `aggTrades` / `0.5 bps`），绝不读取东京待检快照数值——完整拦截模型 B 第 30 轮探针 P1（12 倍压扁、6 倍虚高、19 bps 平移），BTC 容差收紧至约 `0.8 bps`；
+     - 新增 `src/sqp/shadow/u1_settlement.py` 与 `sqp shadow settle-audit`，计算有符号残差 `d_ask = buy_vs_ask_bps`、`d_bid = -sell_vs_bid_bps`，按流动性三分位（`tight`/`medium`/`wide`）**并独立按接口来源（`orderbook_depth` / `live_quote`）**双重校验 `|median| <= max(0.5 bps, 0.25 * 实测半价差中位数)`、确定性 bootstrap 95% 置信区间及实测 vs `agg_implied` 半价差对照。
+  2. **N10（每日 `live_quotes` 覆盖 + 渐进扩窗 + 无成交退出码 `2` + `< 90%` 覆盖门禁）**：
+     - `verify_shadow_day_against_vision` 与 `sqp shadow verify-depth` 同时核验调仓深度 `orderbook_depths` 与每日持仓 `live_quotes`（`quote_time_ms` 为锚，回退 `fetched_at`），默认按 `±2s → ±10s → ±60s` 渐进扩窗（每侧按自身 `sqrt(|Δt|)` 调整外生容差，完整覆盖模型 B 探针 P2）；
+     - 扩至 `±60s` 后仍有 `no_trades_in_window > 0` 一律返回退出码 **`2`**（不再放行 `0`）；结算审计任一流动性组有效覆盖率 `< 90%` 直接判定不通过。
+  3. **第 30 轮 §3.3 三项小修**：① 捕获 `zlib.error` / `EOFError` 使损坏/截断归档仅记单合约 `parse_error`、不中断同批其余合约；② `verify_shadow_day_against_vision` 改为逐合约拉取→核验→立即释放（峰值内存 O(1)）；③ `code_commit` 强制 40 位小写十六进制校验（CLI 拒收 `--code-commit main`，结算与对账强制非空 `HEX40`）。
+  4. **N2–N5 全部闭合**：
+     - **N2**：`evaluate_daily_delisting_risk` 区分成交额“缺数据”与“真实低量”触发原因；`combine_30m_to_1h_klines_with_stats` 与 `_mark_and_drift` 统计不完整小时与缺估价计数写入 `day_record["data_quality"]`；
+     - **N3**：`reconcile_frozen_track_with_vision` 与 `sqp shadow reconcile-vision` 读取通过 SHA-256 校验的 Vision 前向月度表（**硬拒任何 `< 2026-11-01` 触及金库的历史回看，规则 9**）逐调仓日对账冻结轨权重；
+     - **N4**：`scripts/gcp/setup-shadow-u1.sh` 将 `python:3.12-slim` 钉死到不可变 SHA-256 摘要，`scripts/shadow/bootstrap.py` 为 `uv==0.11.32` 四个官方 Linux 轮子内置 SHA-256 并强制 `--only-binary=:all: --require-hashes`；
+     - **N5**：`setup-shadow-u1.sh` 为 `sqp-shadow-u1` 的 `roles/storage.objectCreator` 增加仅含 `resource.name.startsWith(...)` 的 GCS IAM Condition，限定只写 3 个影子前缀（并记录 `objectViewer` 因 `storage.objects.list` 保留桶级的原因）。
+  5. **测试（`tests/test_g5_shadow.py`）**：新增 7 组端到端与对抗回归单测（探针 P1/P2、30 天三分位偏差/覆盖/接口隔离审计、截断 `zlib` 容错与 `main` 拒收、N2 缺数据分离、N3 前向 Vision 对账与金库门禁、N4/N5 供应链与前缀条件）。
+
+**下一步**
+- 将 **第 31 轮复审包（`review_package_b31_pr54_g5_step2b.md`）** 交模型 B 核验签字；
+- 签字后所有者用 **`Create a merge commit`** 合并 PR #54（**不需中断**当前东京 `815d69d` 30 天影子运行；周四 `2026-12-10` 首次 `shadow-depth-verify` 会自动用上 N9 外生容差与 N10 每日 `live_quotes` 核验；N4/N5 加固择机在 Cloud Shell 重跑一次 `setup-shadow-u1.sh` 即可）；
+- 至此 G5 全部结算前置工程清零，30 天静默期唯一并行可做的研究为 **0 美元 U2 美联储 DDP H.15（1962 年高通胀股债双杀）免费压测**。
+
 ## 2026-12-08（PR #53，决策 0050，G5 第 2A 步，闭合第 29 轮全部四项必做）· Antigravity · 落地 `aggTrades` 买一/卖一核验（N6(c)）、N7 严格退出码、N8 `code_commit` 与上界检出门槛量化
 
 **进展**
