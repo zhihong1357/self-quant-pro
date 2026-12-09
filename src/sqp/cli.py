@@ -389,6 +389,8 @@ def _shadow_verify_depth(args: argparse.Namespace) -> int:
 
 
 def _shadow_settle_audit(args: argparse.Namespace) -> int:
+    from datetime import date
+
     factory, _ = _store_factory(args)
     try:
         code_commit = _resolve_verify_code_commit(args)
@@ -396,8 +398,17 @@ def _shadow_settle_audit(args: argparse.Namespace) -> int:
             raise ValueError(
                 "结算审计必须显式绑定 40 位小写代码提交号（--code-commit 或 GITHUB_SHA）"
             )
+        start_d = date.fromisoformat(args.start_date)
+        end_d = date.fromisoformat(args.end_date)
     except ValueError as exc:
         print(str(exc))
+        return 2
+    span_days = (end_d - start_d).days + 1
+    if span_days < shadow_settle.DEFAULT_MIN_SETTLEMENT_DAYS:
+        print(
+            f"G5 结算审计窗口过短（共 {span_days} 天，少于最低要求 "
+            f"{shadow_settle.DEFAULT_MIN_SETTLEMENT_DAYS} 天），拒绝运行"
+        )
         return 2
     try:
         outcome = shadow_settle.audit_g5_bbo_settlement(

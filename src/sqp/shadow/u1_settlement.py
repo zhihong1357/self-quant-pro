@@ -60,8 +60,10 @@ DEFAULT_BIAS_SPREAD_FRACTION = 0.25
 DEFAULT_BOOTSTRAP_DRAWS = 1_000
 DEFAULT_BOOTSTRAP_SEED = 42
 DEFAULT_SYMBOL_MIN_SAMPLES = 15
+DEFAULT_SYMBOL_MIN_SIDE_SAMPLES = 10
 DEFAULT_SYMBOL_SE_MULTIPLIER = 3.0
 DEFAULT_MAX_FAILED_SYMBOL_RATIO = 0.10
+DEFAULT_MIN_SETTLEMENT_DAYS = 28
 DEFAULT_RECONCILE_L1_TOL = 1e-4
 
 # U1 `segments.forward.start` from frozen `registry/universes/U1.toml` (Rule 9: NEVER read vault).
@@ -341,16 +343,16 @@ def _evaluate_symbol(
     checks: list[sh.BboCrossCheck],
     *,
     symbol_min_samples: int,
+    symbol_min_side_samples: int = DEFAULT_SYMBOL_MIN_SIDE_SAMPLES,
     bias_floor_bps: float,
     bias_spread_fraction: float,
     symbol_se_multiplier: float,
     bootstrap_draws: int,
     seed: int,
 ) -> SettlementSymbolBboCheck:
-    """N11 per-symbol bias check (Decision 0052 / Model B Round-31 §3.3)."""
+    """N11/N13 per-symbol bias check (Decision 0052 & Round-32 §3.2)."""
     total = len(checks)
     trade_matched = sum(1 for c in checks if c.status in ("ok", "one_sided_ok", "bbo_mismatch"))
-    eligible = trade_matched >= symbol_min_samples
 
     rec_spreads = [
         c.tokyo_top_half_spread_bps
@@ -370,6 +372,11 @@ def _evaluate_symbol(
         for c in checks
         if c.sell_vs_bid_bps is not None and math.isfinite(c.sell_vs_bid_bps)
     ]
+    eligible = (
+        trade_matched >= symbol_min_samples
+        and len(d_ask_vals) >= symbol_min_side_samples
+        and len(d_bid_vals) >= symbol_min_side_samples
+    )
     med_ask = _median(d_ask_vals)
     med_bid = _median(d_bid_vals)
 
@@ -515,10 +522,11 @@ def audit_g5_bbo_settlement(
     bootstrap_draws: int = DEFAULT_BOOTSTRAP_DRAWS,
     seed: int = DEFAULT_BOOTSTRAP_SEED,
     symbol_min_samples: int = DEFAULT_SYMBOL_MIN_SAMPLES,
+    symbol_min_side_samples: int = DEFAULT_SYMBOL_MIN_SIDE_SAMPLES,
     symbol_se_multiplier: float = DEFAULT_SYMBOL_SE_MULTIPLIER,
     max_failed_symbol_ratio: float = DEFAULT_MAX_FAILED_SYMBOL_RATIO,
 ) -> SettlementAuditOutcome:
-    """Run the G5 30-day aggregate & per-symbol BBO settlement audit (N9, N10, N11).
+    """Run the G5 30-day aggregate & per-symbol BBO settlement audit (N9, N10, N11, N13).
 
     If `outcomes` is omitted, deterministically re-verifies every shadow day in
     `[start_day, end_day]` under the single frozen `code_commit` (N8 settlement discipline).
@@ -643,7 +651,8 @@ def audit_g5_bbo_settlement(
                 )
             )
 
-    # N11: Per-symbol bias check across all symbols with >= symbol_min_samples matched trades.
+    # N11/N13: Per-symbol bias check across symbols with >= symbol_min_samples matched trades
+    # and >= symbol_min_side_samples on BOTH ask and bid sides. Zero eligible symbols MUST fail!
     by_sym: dict[str, list[sh.BboCrossCheck]] = {}
     for c in all_checks:
         by_sym.setdefault(c.symbol, []).append(c)
@@ -652,6 +661,7 @@ def audit_g5_bbo_settlement(
             sym,
             by_sym[sym],
             symbol_min_samples=symbol_min_samples,
+            symbol_min_side_samples=symbol_min_side_samples,
             bias_floor_bps=bias_floor_bps,
             bias_spread_fraction=bias_spread_fraction,
             symbol_se_multiplier=symbol_se_multiplier,
@@ -665,7 +675,7 @@ def audit_g5_bbo_settlement(
     eligible_sym_n = len(eligible_syms)
     failed_sym_n = len(failed_syms)
     failed_sym_ratio = (failed_sym_n / eligible_sym_n) if eligible_sym_n > 0 else 0.0
-    symbol_gate_passed = failed_sym_ratio <= max_failed_symbol_ratio if eligible_sym_n > 0 else True
+    symbol_gate_passed = eligible_sym_n > 0 and (failed_sym_ratio <= max_failed_symbol_ratio)
 
     fail_reasons: list[str] = []
     if not all_checks:
@@ -680,9 +690,12 @@ def audit_g5_bbo_settlement(
         if not grp.bias_passed:
             fail_reasons.append(f"bias_exceeds_limit:{grp.group_name}")
     if not symbol_gate_passed:
-        fail_reasons.append(
-            f"symbol_bias_failure_rate_exceeds_limit:{failed_sym_n}/{eligible_sym_n}"
-        )
+        if eligible_sym_n == 0:
+            fail_reasons.append("symbol_bias_no_eligible_symbols")
+        else:
+            fail_reasons.append(
+                f"symbol_bias_failure_rate_exceeds_limit:{failed_sym_n}/{eligible_sym_n}"
+            )
 
     passed = len(fail_reasons) == 0
 
@@ -702,6 +715,7 @@ def audit_g5_bbo_settlement(
         "bootstrap_seed": seed,
         "tercile_grouping_basis": grouping_basis,
         "symbol_min_samples": symbol_min_samples,
+        "symbol_min_side_samples": symbol_min_side_samples,
         "symbol_se_multiplier": symbol_se_multiplier,
         "max_failed_symbol_ratio": max_failed_symbol_ratio,
         "eligible_symbol_count": eligible_sym_n,

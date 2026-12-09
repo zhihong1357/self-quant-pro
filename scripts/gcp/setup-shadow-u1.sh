@@ -103,11 +103,11 @@ echo "已授予 roles/storage.objectCreator（仅限影子前缀）"
 gcloud storage buckets remove-iam-policy-binding "gs://${BUCKET}" \
   --member="serviceAccount:${SA}" --role="roles/storage.objectCreator" \
   --condition=None >/dev/null 2>&1 || true
-readonly N5_VERIFY_CODE="import json,sys;sa,want=sys.argv[1],sys.argv[2];bs=json.load(sys.stdin).get('bindings',[]);c=[b for b in bs if b.get('role')=='roles/storage.objectCreator' and sa in b.get('members',[])];uncond=[b for b in c if not (b.get('condition') or {}).get('expression')];cond=[b for b in c if (b.get('condition') or {}).get('expression')==want];(not uncond and bool(cond)) or sys.exit('N5 IAM 核验失败：仍存在无条件 objectCreator 绑定或缺少精确前缀条件')"
+readonly N5_VERIFY_CODE="import json,sys;sa,want=sys.argv[1],sys.argv[2];bs=json.load(sys.stdin).get('bindings',[]);c=[b for b in bs if b.get('role')=='roles/storage.objectCreator' and sa in b.get('members',[])];exprs=[(b.get('condition') or {}).get('expression') for b in c];(bool(exprs) and all(e==want for e in exprs)) or sys.exit('N5 IAM 核验失败：存在无条件或非精确前缀的 objectCreator 绑定，或缺少目标条件绑定')"
 gcloud storage buckets get-iam-policy "gs://${BUCKET}" --format=json \
   | python3 -c "$N5_VERIFY_CODE" "serviceAccount:${SA}" "$CREATOR_COND" \
   || fail "N5 写前缀 IAM 核验失败：请检查 gs://${BUCKET} 的 objectCreator 绑定"
-echo "已核验无遗留无条件 roles/storage.objectCreator 绑定（仅剩影子前缀条件）"
+echo "已核验全部 roles/storage.objectCreator 绑定均为精确影子前缀条件（无无条件或较宽残留）"
 gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
   --member="serviceAccount:${SA}" --role="roles/storage.objectViewer" >/dev/null
 echo "已授予 roles/storage.objectViewer"

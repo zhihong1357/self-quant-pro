@@ -2553,7 +2553,33 @@ def test_n4_n5_supply_chain_pinning_and_gcs_prefix_condition():
         }
     )
     assert leaked_res.returncode != 0
-    assert "无条件 objectCreator" in leaked_res.stderr
+    assert "N5 IAM 核验失败" in leaked_res.stderr
+
+    # Leftover broader conditional binding alongside exact CREATOR_COND -> MUST FAIL (§2.3)!
+    broader_res = _run_verify(
+        {
+            "bindings": [
+                {
+                    "role": "roles/storage.objectCreator",
+                    "members": [sa_member],
+                    "condition": {"expression": want_expr, "title": "exact"},
+                },
+                {
+                    "role": "roles/storage.objectCreator",
+                    "members": [sa_member],
+                    "condition": {
+                        "expression": (
+                            "resource.name.startsWith("
+                            "'projects/_/buckets/demo-sqp-data/objects/raw/')"
+                        ),
+                        "title": "legacy-too-broad",
+                    },
+                },
+            ]
+        }
+    )
+    assert broader_res.returncode != 0
+    assert "N5 IAM 核验失败" in broader_res.stderr
 
     # Missing or wrong conditional expression -> MUST FAIL!
     wrong_res = _run_verify(
@@ -2811,3 +2837,190 @@ def test_n11_per_symbol_bias_probe_and_exogenous_liquidity_terciles(
         assert sym not in cli_out
     for canary in ("1.02", "0.94", "1.07", "2.0", "3.0"):
         assert canary not in cli_out
+
+
+def test_n13_short_window_zero_eligible_symbols_and_one_sided_min_samples(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """Round-32 N13 & §3.2: 10-day probe with 0 eligible symbols fails closed (never empty pass);
+    CLI rejects <28-day windows with exit 2; <10 one-sided samples marked insufficient."""
+    import random
+
+    from sqp import cli
+    from sqp.shadow import u1_settlement as settle
+
+    syms = [f"S{i:02d}USDT" for i in range(30)]
+    compressed_6 = {syms[i] for i in (2, 7, 12, 17, 22, 27)}
+    rng = random.Random(32001)
+    base_d = date(2026, 12, 9)
+
+    # 1. Exact Model B Round-32 §3.1 10-day probe: 6/30 symbols compressed 1 bps across terciles.
+    #    Old tercile/source medians pass, eligible_symbol_count == 0 -> N13 MUST FAIL!
+    outcomes_10d: list[sh.ShadowVerifyOutcome] = []
+    for d_idx in range(10):
+        day_s = (base_d + timedelta(days=d_idx)).isoformat()
+        q_checks: list[sh.BboCrossCheck] = []
+        for idx, sym in enumerate(syms):
+            bias = 1.0 if sym in compressed_6 else 0.0
+            rec_half = round((1.2 + 0.1 * idx) - bias, 4)
+            d_ask = max(-1.85, min(1.85, bias + rng.gauss(0.0, 0.3)))
+            d_bid = max(-1.85, min(1.85, bias + rng.gauss(0.0, 0.3)))
+            q_checks.append(
+                sh.BboCrossCheck(
+                    symbol=sym,
+                    day=day_s,
+                    anchor_time_ms=1_765_238_700_000,
+                    anchor_source="quote_time_ms",
+                    window_ms=2_000,
+                    tolerance_bps=2.0,
+                    tokyo_best_bid=100.0 * (1.0 - rec_half / 10_000.0),
+                    tokyo_best_ask=100.0 * (1.0 + rec_half / 10_000.0),
+                    tokyo_top_half_spread_bps=rec_half,
+                    nearest_buy_price=100.0,
+                    nearest_buy_gap_ms=40,
+                    buy_vs_ask_bps=d_ask,
+                    nearest_sell_price=100.0,
+                    nearest_sell_gap_ms=-40,
+                    sell_vs_bid_bps=-d_bid,
+                    agg_implied_half_spread_bps=rec_half + 0.5 * (d_ask + d_bid),
+                    window_trade_count=2,
+                    status="ok",
+                    detail="probe-10d",
+                    source="live_quote",
+                )
+            )
+        outcomes_10d.append(
+            sh.ShadowVerifyOutcome(
+                day=day_s,
+                code_commit=SHA40,
+                out_key=f"derived/shadow/u1-h0009/depth-checks/{day_s}.json",
+                written=False,
+                depth_checks=[],
+                bbo_checks=[],
+                quote_bbo_checks=q_checks,
+            )
+        )
+
+    out_10d = settle.audit_g5_bbo_settlement(
+        LocalStore(tmp_path / "p10"),
+        start_day="2026-12-09",
+        end_day="2026-12-18",
+        code_commit=SHA40,
+        outcomes=outcomes_10d,
+    )
+    assert all(g.passed for g in out_10d.tercile_groups)
+    assert all(g.passed for g in out_10d.source_groups)
+    assert out_10d.eligible_symbol_count == 0
+    assert out_10d.symbol_gate_passed is False
+    assert out_10d.passed is False
+    assert "symbol_bias_no_eligible_symbols" in out_10d.fail_reasons
+
+    # 2. CLI rejects < 28-day windows (10 days and 27 days) with exit code 2!
+    for end_short in ("2026-12-18", "2027-01-04"):
+        rc_short = cli.main(
+            [
+                "shadow",
+                "settle-audit",
+                "--local",
+                str(tmp_path / "cli_short"),
+                "--start-date",
+                "2026-12-09",
+                "--end-date",
+                end_short,
+                "--code-commit",
+                SHA40,
+            ]
+        )
+        out_short = capsys.readouterr().out
+        assert rc_short == 2
+        assert "窗口过短" in out_short
+
+    # 28-day boundary (2026-12-09..2027-01-05) passes the CLI length check!
+    called_28d: list[tuple[str, str]] = []
+
+    def _fake_audit(store, *, start_day, end_day, code_commit, min_coverage_rate):
+        called_28d.append((start_day, end_day))
+        return settle.SettlementAuditOutcome(
+            start_day=start_day,
+            end_day=end_day,
+            code_commit=code_commit,
+            out_key="derived/shadow/u1-h0009/settlement-audits/28d.json",
+            written=True,
+            days_audited=28,
+            total_snapshots=840,
+            hard_error_count=0,
+            missing_archive_count=0,
+            tercile_groups=[],
+            source_groups=[],
+            passed=True,
+            fail_reasons=(),
+            eligible_symbol_count=30,
+            failed_symbol_count=0,
+            symbol_gate_passed=True,
+        )
+
+    monkeypatch.setattr(settle, "audit_g5_bbo_settlement", _fake_audit)
+    rc_28d = cli.main(
+        [
+            "shadow",
+            "settle-audit",
+            "--local",
+            str(tmp_path / "cli_28d"),
+            "--start-date",
+            "2026-12-09",
+            "--end-date",
+            "2027-01-05",
+            "--code-commit",
+            SHA40,
+        ]
+    )
+    capsys.readouterr()
+    assert rc_28d == 0
+    assert called_28d == [("2026-12-09", "2027-01-05")]
+
+    # 3. Round-32 §3.2: symbol with 20 matched trades but only 2 bid samples (< 10 per side)
+    #    is marked insufficient (eligible=False, passed=None, cost_conclusion_allowed=False).
+    sparse_side_checks: list[sh.BboCrossCheck] = []
+    for d_idx in range(20):
+        day_s = (base_d + timedelta(days=d_idx)).isoformat()
+        has_bid = d_idx < 2
+        sparse_side_checks.append(
+            sh.BboCrossCheck(
+                symbol="SPARSEBIDUSDT",
+                day=day_s,
+                anchor_time_ms=1_765_238_700_000,
+                anchor_source="quote_time_ms",
+                window_ms=2_000,
+                tolerance_bps=2.0,
+                tokyo_best_bid=99.97,
+                tokyo_best_ask=100.03,
+                tokyo_top_half_spread_bps=3.0,
+                nearest_buy_price=100.03,
+                nearest_buy_gap_ms=40,
+                buy_vs_ask_bps=0.05,
+                nearest_sell_price=99.97 if has_bid else None,
+                nearest_sell_gap_ms=-40 if has_bid else None,
+                sell_vs_bid_bps=-1.2 if has_bid else None,  # 2 noisy bid samples!
+                agg_implied_half_spread_bps=3.0 if has_bid else None,
+                window_trade_count=2 if has_bid else 1,
+                status="ok" if has_bid else "one_sided_ok",
+                detail="sparse-bid",
+                source="live_quote",
+            )
+        )
+    sym_res = settle._evaluate_symbol(
+        "SPARSEBIDUSDT",
+        sparse_side_checks,
+        symbol_min_samples=15,
+        symbol_min_side_samples=10,
+        bias_floor_bps=0.5,
+        bias_spread_fraction=0.25,
+        symbol_se_multiplier=3.0,
+        bootstrap_draws=200,
+        seed=42,
+    )
+    assert sym_res.trade_matched_count == 20
+    assert sym_res.n_ask_samples == 20 and sym_res.n_bid_samples == 2
+    assert sym_res.eligible is False
+    assert sym_res.passed is None
+    assert sym_res.cost_conclusion_allowed is False
