@@ -415,13 +415,20 @@ def _shadow_settle_audit(args: argparse.Namespace) -> int:
         return 1
 
     verdict_txt = "通过" if outcome.passed else "未通过"
+    basis_labels = {
+        "exogenous_vision_30d_volume": "外生 Vision 30 日成交额",
+        "exogenous_supplied_liquidity": "外生指定流动性",
+        "fallback_recorded_half_spread": "回退实测半价差",
+    }
+    basis_txt = basis_labels.get(outcome.tercile_grouping_basis, outcome.tercile_grouping_basis)
     print(
         f"G5 聚合 BBO 结算审计（{outcome.start_day} 至 {outcome.end_day}，"
         f"代码 {outcome.code_commit[:12]}）：{verdict_txt}"
     )
     print(
         f"样本概况：审计天数 {outcome.days_audited}，快照总数 {outcome.total_snapshots}，"
-        f"硬错误 {outcome.hard_error_count}，缺归档 {outcome.missing_archive_count}"
+        f"硬错误 {outcome.hard_error_count}，缺归档 {outcome.missing_archive_count}，"
+        f"分组依据 {basis_txt}"
     )
     for grp in (*outcome.tercile_groups, *outcome.source_groups):
         g_txt = "通过" if grp.passed else "不通过"
@@ -432,6 +439,11 @@ def _shadow_settle_audit(args: argparse.Namespace) -> int:
             f"覆盖门禁 {'过' if grp.coverage_passed else '不过'}，"
             f"偏差门禁 {'过' if grp.bias_passed else '不过'}）"
         )
+    print(
+        f"单合约偏差检验：达标样本合约 {outcome.eligible_symbol_count} 个，"
+        f"不通过 {outcome.failed_symbol_count} 个"
+        f"（单合约门禁 {'过' if outcome.symbol_gate_passed else '不过'}）"
+    )
     if outcome.fail_reasons:
         print(f"未通过原因：{', '.join(outcome.fail_reasons)}")
     write_msg = (
@@ -442,7 +454,7 @@ def _shadow_settle_audit(args: argparse.Namespace) -> int:
     print(write_msg)
     if outcome.passed:
         return 0
-    has_bias_fail = any(
+    has_bias_fail = (not outcome.symbol_gate_passed) or any(
         (not g.bias_passed) and (g.median_d_ask_bps is not None or g.median_d_bid_bps is not None)
         for g in (*outcome.tercile_groups, *outcome.source_groups)
     )

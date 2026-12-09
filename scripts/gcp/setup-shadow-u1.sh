@@ -91,16 +91,23 @@ else
   sleep 15
 fi
 # N5: Restrict objectCreator strictly to shadow prefixes (cannot pollute vision/trial/ledger prefixes).
+# Add the conditional binding FIRST, then remove any legacy unconditional binding (zero permission gap),
+# and verify via get-iam-policy that NO unconditional objectCreator binding remains (Decision 0052).
 # objectViewer stays bucket-level because storage.objects.list (needed for the 4.5 GB cap) is
 # bucket-level in GCS and cannot be filtered by resource.name.startsWith (Decision 0051).
 readonly CREATOR_COND="resource.name.startsWith('projects/_/buckets/${BUCKET}/objects/raw/binance-api/um/shadow-') || resource.name.startsWith('projects/_/buckets/${BUCKET}/objects/manifests/binance-api/um/shadow-') || resource.name.startsWith('projects/_/buckets/${BUCKET}/objects/derived/shadow/u1-h0009/')"
-gcloud storage buckets remove-iam-policy-binding "gs://${BUCKET}" \
-  --member="serviceAccount:${SA}" --role="roles/storage.objectCreator" \
-  --condition=None >/dev/null 2>&1 || true
 gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
   --member="serviceAccount:${SA}" --role="roles/storage.objectCreator" \
   --condition="expression=${CREATOR_COND},title=sqp-shadow-u1-write-prefixes,description=Restrict shadow writes to shadow prefixes only" >/dev/null
 echo "已授予 roles/storage.objectCreator（仅限影子前缀）"
+gcloud storage buckets remove-iam-policy-binding "gs://${BUCKET}" \
+  --member="serviceAccount:${SA}" --role="roles/storage.objectCreator" \
+  --condition=None >/dev/null 2>&1 || true
+readonly N5_VERIFY_CODE="import json,sys;sa,want=sys.argv[1],sys.argv[2];bs=json.load(sys.stdin).get('bindings',[]);c=[b for b in bs if b.get('role')=='roles/storage.objectCreator' and sa in b.get('members',[])];uncond=[b for b in c if not (b.get('condition') or {}).get('expression')];cond=[b for b in c if (b.get('condition') or {}).get('expression')==want];(not uncond and bool(cond)) or sys.exit('N5 IAM 核验失败：仍存在无条件 objectCreator 绑定或缺少精确前缀条件')"
+gcloud storage buckets get-iam-policy "gs://${BUCKET}" --format=json \
+  | python3 -c "$N5_VERIFY_CODE" "serviceAccount:${SA}" "$CREATOR_COND" \
+  || fail "N5 写前缀 IAM 核验失败：请检查 gs://${BUCKET} 的 objectCreator 绑定"
+echo "已核验无遗留无条件 roles/storage.objectCreator 绑定（仅剩影子前缀条件）"
 gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
   --member="serviceAccount:${SA}" --role="roles/storage.objectViewer" >/dev/null
 echo "已授予 roles/storage.objectViewer"
