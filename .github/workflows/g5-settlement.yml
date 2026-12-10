@@ -1,16 +1,19 @@
 name: g5-settlement
 
-# G5 30 天结算与演练工作流（决策 0053 / 模型 B 第 33 轮 N14）：
-# 仅允许从 main 分支手动触发，开头强制校验预期提交号 == GITHUB_SHA，
-# 依次运行 BBO 聚合/单合约结算审计（settle-audit）与冻结轨 T+1 Vision 对账（reconcile-vision）。
+# G5 30 天结算与演练工作流（决策 0053、决策 0054 / 模型 B 第 33–36 轮 N14、N15、N16）：
+# 仅允许从 main 分支手动触发，按用户填入的 expected_commit 检出历史冻结代码，
+# 强制断言 expected_commit 为 origin/main 的祖先提交（禁止运行未合入主分支的代码）；
+# 双模式均核验 origin/main 的只增账本 registry/ledger/approvals.jsonl 哈希链并取出唯一 g5_deployed_commit，
+# 在 settle-audit 之前强制机检窗口内每个日历日恰好 1 条影子记录且全部 code_commit 与之逐字一致（N16）；
+# formal 正式模式下还强制要求账本中有且仅有一条 g5_settlement_commit 且与 expected_commit 逐字一致（先演练、后登记，两阶段共用同一版本）。
 # 演练模式（rehearsal）写入独立 rehearsal/ 前缀，CLI 绝不返回 0（无失败返回 3，失败返回 1）。
-# 日志与运行摘要仅记录计数、模式与提交号，绝不打印任何行情或价差数值（规则 3）。
+# 日志与运行摘要仅记录计数、模式、提交号与运行编号，绝不打印任何行情或价差数值（规则 3）。
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "运行模式：rehearsal（演练，写入 rehearsal/，不作正式结算）或 formal（正式结算，要求 ≥28 天）"
+        description: "运行模式：rehearsal（演练，写入 rehearsal/，不作正式结算）或 formal（正式结算，须匹配账本登记版本且 ≥28 天）"
         type: choice
         required: true
         default: rehearsal
@@ -26,7 +29,7 @@ on:
         type: string
         required: true
       expected_commit:
-        description: "事先登记的 40 位小写结算提交号（必须逐字等于 GITHUB_SHA）"
+        description: "要运行的历史冻结 40 位小写提交号（须为 origin/main 祖先；formal 模式须与 approvals.jsonl 唯一登记一致）"
         type: string
         required: true
       reconcile_start_date:
@@ -53,7 +56,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
-      - name: 校验主分支、预期提交号与输入参数
+      - name: 校验主分支与输入参数
         env:
           MODE: ${{ inputs.mode }}
           EXPECTED_COMMIT: ${{ inputs.expected_commit }}
@@ -69,10 +72,6 @@ jobs:
           fi
           if ! [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
             echo "拒绝：expected_commit 必须是 40 位小写十六进制提交号，实际收到：${EXPECTED_COMMIT}"
-            exit 1
-          fi
-          if [ "$EXPECTED_COMMIT" != "${GITHUB_SHA:-}" ]; then
-            echo "拒绝：预期提交号（${EXPECTED_COMMIT}）与当前运行提交号 GITHUB_SHA（${GITHUB_SHA:-<空>}）不一致"
             exit 1
           fi
           if [ "$MODE" != "rehearsal" ] && [ "$MODE" != "formal" ]; then
@@ -103,12 +102,16 @@ jobs:
               exit 1
             fi
           fi
-          echo "前置校验通过：mode=${MODE}，主分支提交号已锁死为 ${EXPECTED_COMMIT}"
+          echo "输入校验通过：mode=${MODE}，准备检出目标提交 ${EXPECTED_COMMIT}"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.expected_commit }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: 核对检出提交号与预期提交号一致
+      - name: 核对提交号为 main 祖先并校对账本登记
+        id: ledger
         env:
+          MODE: ${{ inputs.mode }}
           EXPECTED_COMMIT: ${{ inputs.expected_commit }}
         run: |
           set -euo pipefail
@@ -117,6 +120,96 @@ jobs:
             echo "拒绝：工作区 HEAD（${HEAD_SHA}）与预期提交号（${EXPECTED_COMMIT}）不一致"
             exit 1
           fi
+          if ! git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null || (
+            [ -n "${GITHUB_SHA:-}" ] && ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main 2>/dev/null
+          ); then
+            git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          fi
+          if ! git merge-base --is-ancestor "$EXPECTED_COMMIT" origin/main; then
+            echo "拒绝：提交号（${EXPECTED_COMMIT}）不是 origin/main 的祖先提交，禁止运行未合入主分支的代码"
+            exit 1
+          fi
+          if [ -n "${GITHUB_SHA:-}" ] && ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "拒绝：工作流触发提交 GITHUB_SHA（${GITHUB_SHA}）不是 origin/main 的祖先提交"
+            exit 1
+          fi
+          python3 - "$MODE" "$EXPECTED_COMMIT" <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          mode, expected = sys.argv[1], sys.argv[2]
+          text = subprocess.check_output(
+              ["git", "show", "origin/main:registry/ledger/approvals.jsonl"],
+              text=True,
+              encoding="utf-8",
+          )
+          if not text or not text.endswith("\n"):
+              sys.exit("拒绝：origin/main 的 approvals.jsonl 缺失或未以换行结尾")
+          prev = "0" * 64
+          settlement_recs = []
+          deployed_recs = []
+          for num, line in enumerate(text[:-1].split("\n"), start=1):
+              rec = json.loads(line)
+              if not isinstance(rec, dict):
+                  sys.exit(f"拒绝：approvals.jsonl 第 {num} 行不是 JSON 对象")
+              canon = json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+              if line != canon:
+                  sys.exit(f"拒绝：approvals.jsonl 第 {num} 行不是规范格式")
+              if rec.get("seq") != num or rec.get("prev") != prev or not isinstance(rec.get("at"), str):
+                  sys.exit(f"拒绝：approvals.jsonl 第 {num} 行序号/前序/时间校验失败")
+              body = {k: v for k, v in rec.items() if k != "hash"}
+              want_h = hashlib.sha256(
+                  json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+              ).hexdigest()
+              if rec.get("hash") != want_h:
+                  sys.exit(f"拒绝：approvals.jsonl 第 {num} 行哈希链校验失败")
+              prev = want_h
+              if rec.get("type") == "g5_settlement_commit" and rec.get("universe") == "U1":
+                  settlement_recs.append(rec)
+              elif rec.get("type") == "g5_deployed_commit" and rec.get("universe") == "U1":
+                  deployed_recs.append(rec)
+
+          if len(deployed_recs) != 1:
+              sys.exit(
+                  f"拒绝：approvals.jsonl 必须有且仅有一条 U1 g5_deployed_commit 记录，实际 {len(deployed_recs)} 条"
+              )
+          dep = deployed_recs[0]
+          dep_commit = dep.get("commit")
+          if not isinstance(dep_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", dep_commit):
+              sys.exit("拒绝：approvals.jsonl 的 g5_deployed_commit 记录 commit 字段不合法")
+
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as fh:
+                  fh.write(f"deployed_commit={dep_commit}\n")
+
+          if mode == "formal":
+              if len(settlement_recs) != 1:
+                  sys.exit(
+                      f"拒绝：approvals.jsonl 必须有且仅有一条 U1 g5_settlement_commit 记录（须先完成演练再登记），实际 {len(settlement_recs)} 条"
+                  )
+              reg = settlement_recs[0]
+              reg_commit = reg.get("commit")
+              if not isinstance(reg_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", reg_commit):
+                  sys.exit("拒绝：approvals.jsonl 的 g5_settlement_commit 记录字段不合法")
+              if reg_commit != expected:
+                  sys.exit(
+                      f"拒绝：formal 模式输入提交号（{expected}）与账本登记的唯一结算提交号（{reg_commit}）不一致"
+                  )
+              print(
+                  f"账本核验通过：formal 模式锁定结算提交 {expected[:12]}（seq={reg['seq']}）、"
+                  f"东京部署提交 {dep_commit[:12]}（seq={dep['seq']}）"
+              )
+          else:
+              print(
+                  f"祖先与部署账本核验通过：rehearsal 模式运行提交 {expected[:12]}，"
+                  f"预期东京部署提交 {dep_commit[:12]}（seq={dep['seq']}）"
+              )
+          PY
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
@@ -137,6 +230,96 @@ jobs:
         with:
           workload_identity_provider: ${{ steps.cfg.outputs.provider }}
           project_id: ${{ steps.cfg.outputs.project }}
+      - name: 校验窗口连续无缺日与部署提交号一致（N16）
+        env:
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+          EXPECTED_DEPLOYED_COMMIT: ${{ steps.ledger.outputs.deployed_commit }}
+        run: |
+          set -euo pipefail
+          uv run python - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from datetime import date, timedelta
+          from pathlib import Path
+
+          from sqp.shadow import u1_h0009 as sh
+          from sqp.storage import GcsStore, load_config
+
+          start_s = os.environ["START_DATE"]
+          end_s = os.environ["END_DATE"]
+          expected_deployed = os.environ["EXPECTED_DEPLOYED_COMMIT"].strip()
+          if not re.fullmatch(r"[0-9a-f]{40}", expected_deployed):
+              sys.exit(f"拒绝：N16 预期部署提交号不合法：{expected_deployed[:12]}")
+
+          start_d = date.fromisoformat(start_s)
+          end_d = date.fromisoformat(end_s)
+          expected_days = []
+          cur = start_d
+          while cur <= end_d:
+              expected_days.append(cur.isoformat())
+              cur += timedelta(days=1)
+          expected_set = set(expected_days)
+
+          gcp = load_config(Path.cwd())
+          store = GcsStore(gcp["bucket"], gcp["project_id"])
+          prefix = sh.SHADOW_DAYS_PREFIX
+          all_keys = store.keys(prefix)
+          canonical_re = re.compile(rf"^{re.escape(prefix)}(\d{{4}}-\d{{2}}-\d{{2}})\.json$")
+          any_day_re = re.compile(rf"^{re.escape(prefix)}(\d{{4}}-\d{{2}}-\d{{2}})(?:\..+)?$")
+
+          counts = {d: 0 for d in expected_days}
+          canonical_in_window = set()
+          stray_keys = []
+          for key in all_keys:
+              m_can = canonical_re.match(key)
+              if m_can:
+                  d_str = m_can.group(1)
+                  if d_str in expected_set:
+                      counts[d_str] += 1
+                      canonical_in_window.add(d_str)
+              else:
+                  stray_keys.append(key)
+                  m_any = any_day_re.match(key)
+                  if m_any and m_any.group(1) in expected_set:
+                      counts[m_any.group(1)] += 1
+
+          missing_days = [d for d in expected_days if counts[d] == 0]
+          extra_days = [
+              d for d in expected_days if counts[d] > 1 or (counts[d] == 1 and d not in canonical_in_window)
+          ]
+
+          # Verify full SHA-256 hash chain over all canonical daily shadow records.
+          sh.load_shadow_history(store)
+
+          bad_commit_days = []
+          bad_day_field_days = []
+          seen_bad_commits = set()
+          for d_str in sorted(canonical_in_window):
+              rec = json.loads(store.get(f"{prefix}{d_str}.json"))
+              if str(rec.get("day", "")) != d_str:
+                  bad_day_field_days.append(d_str)
+              rec_commit = str(rec.get("code_commit", "")).strip()
+              if rec_commit != expected_deployed:
+                  bad_commit_days.append(d_str)
+                  seen_bad_commits.add(rec_commit[:12] if rec_commit else "<空>")
+
+          if missing_days or extra_days or stray_keys or bad_commit_days or bad_day_field_days:
+              extra_commits = ",".join(sorted(seen_bad_commits)) if seen_bad_commits else "无"
+              sys.exit(
+                  f"N16 校验失败：窗口 {len(expected_days)} 天，缺日 {len(missing_days)} 天，"
+                  f"多日/多余文件 {len(extra_days) + len(stray_keys)} 项，"
+                  f"日期字段不符 {len(bad_day_field_days)} 天，"
+                  f"异常提交号 {len(bad_commit_days)} 天（预期 {expected_deployed[:12]}，异常值 {extra_commits}）"
+              )
+
+          print(
+              f"N16 校验通过：窗口 {len(expected_days)} 天，缺日 0 天，多余文件 0 项，"
+              f"全部记录部署提交号一致（{expected_deployed[:12]}）"
+          )
+          PY
       - name: 运行 G5 聚合与单合约 BBO 结算审计（settle-audit）
         env:
           MODE: ${{ inputs.mode }}
@@ -221,6 +404,7 @@ jobs:
           RECONCILE_START_DATE: ${{ inputs.reconcile_start_date }}
           RECONCILE_END_DATE: ${{ inputs.reconcile_end_date }}
           EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          EXPECTED_DEPLOYED_COMMIT: ${{ steps.ledger.outputs.deployed_commit }}
         run: |
           set -euo pipefail
           {
@@ -233,7 +417,10 @@ jobs:
               echo "- 报告前缀：\`derived/shadow/u1-h0009/settlement-audits/\` 与 \`vision-reconcile/\`"
               echo "- CLI 退出码：\`0\`"
             fi
-            echo "- 锁定提交号：\`${EXPECTED_COMMIT}\`"
+            echo "- GitHub Actions 运行编号：\`${GITHUB_RUN_ID:-未知}\`"
+            echo "- 工作流触发提交号（main）：\`${GITHUB_SHA:-未知}\`"
+            echo "- 实际运行冻结提交号：\`${EXPECTED_COMMIT}\`"
+            echo "- 账本锁定东京部署提交号（N16）：\`${EXPECTED_DEPLOYED_COMMIT}\`"
             echo "- BBO 审计区间：\`${START_DATE}\` 至 \`${END_DATE}\`"
             if [ "$MODE" = "formal" ] || [ -n "$RECONCILE_START_DATE" ] || [ -n "$RECONCILE_END_DATE" ]; then
               echo "- Vision 对账区间：\`${RECONCILE_START_DATE:-$START_DATE}\` 至 \`${RECONCILE_END_DATE:-$END_DATE}\`"

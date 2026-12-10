@@ -3487,7 +3487,7 @@ def _parse_workflow_yaml(text: str) -> dict[str, object]:
         if s.startswith("timeout-minutes:"):
             timeout_min = int(s.split(":", 1)[1].strip())
         if re.match(r"^ {6}- ", line):
-            step: dict[str, object] = {"env": {}, "run": ""}
+            step: dict[str, object] = {"env": {}, "with": {}, "run": ""}
             first = line[8:]
             if ":" in first:
                 fk, _, fv = first.partition(":")
@@ -3508,16 +3508,17 @@ def _parse_workflow_yaml(text: str) -> dict[str, object]:
                         i += 1
                     step["run"] = "\n".join(run_lines)
                     continue
-                if sub_ind == 8 and sub_s == "env:":
+                if sub_ind == 8 and sub_s in ("env:", "with:"):
+                    block_key = sub_s[:-1]
                     i += 1
-                    env_map: dict[str, str] = {}
+                    kv_map: dict[str, str] = {}
                     while i < len(job_lines) and (
                         len(job_lines[i]) - len(job_lines[i].lstrip()) >= 10
                     ):
                         ek, _, ev = job_lines[i].strip().partition(":")
-                        env_map[ek.strip()] = ev.strip()
+                        kv_map[ek.strip()] = ev.strip()
                         i += 1
-                    step["env"] = env_map
+                    step[block_key] = kv_map
                     continue
                 if sub_ind == 8 and ":" in sub_s:
                     sk, _, sv = sub_s.partition(":")
@@ -3536,10 +3537,16 @@ def _parse_workflow_yaml(text: str) -> dict[str, object]:
     }
 
 
-def test_n14_settlement_workflow_yaml_and_commit_mismatch_enforcement(tmp_path: Path):
-    """Round-33 N14: parse `.github/workflows/g5-settlement.yml`, verify timeout >=180,
-    concurrency, pinned SHAs, and run the workflow's actual bash scripts in subprocesses to
-    confirm commit mismatch / non-main / rehearsal-exit-0 all fail closed."""
+def test_n14_n15_n16_settlement_workflow_yaml_ancestor_ledger_and_continuity(tmp_path: Path):
+    """N14–N16 & Round-36 §4: parse `.github/workflows/g5-settlement.yml`, verify checkout uses
+    `expected_commit` (`fetch-depth: 0`), `git merge-base --is-ancestor`, register-after-rehearsal
+    (`g5_deployed_commit` required in both modes; `g5_settlement_commit` only in formal mode),
+    and run the real extracted N16 continuity & deployed-commit step."""
+    from datetime import date, timedelta
+
+    from sqp import ledger
+    from sqp.research import trials as trials_mod
+
     wf_path = ROOT / ".github/workflows/g5-settlement.yml"
     wf_text = wf_path.read_text(encoding="utf-8")
     parsed = _parse_workflow_yaml(wf_text)
@@ -3565,67 +3572,87 @@ def test_n14_settlement_workflow_yaml_and_commit_mismatch_enforcement(tmp_path: 
     assert "contents: read" in perm_text and "id-token: write" in perm_text
 
     steps = parsed["steps"]
-    assert isinstance(steps, list) and len(steps) >= 8
+    assert isinstance(steps, list) and len(steps) >= 10
     uses_list = [str(st["uses"]) for st in steps if "uses" in st]
     assert len(uses_list) == 3
     for u in uses_list:
         ref = u.split("#", 1)[0].strip()
         assert re.fullmatch(r"[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+@[0-9a-f]{40}", ref), ref
 
+    # N15 §2.2 #1 & #4: actions/checkout MUST check out `${{ inputs.expected_commit }}` directly!
+    checkout_steps = [st for st in steps if str(st.get("uses", "")).startswith("actions/checkout@")]
+    assert len(checkout_steps) == 1
+    checkout_with = checkout_steps[0]["with"]
+    assert isinstance(checkout_with, dict)
+    assert checkout_with.get("ref") == "${{ inputs.expected_commit }}"
+    assert checkout_with.get("fetch-depth") == "0"
+    assert checkout_with.get("persist-credentials") == "false"
+
     # No direct `${{ inputs.* }}` interpolation inside any shell `run:` script!
     for st in steps:
         assert "${{ inputs." not in str(st.get("run", ""))
 
-    by_name = {str(st.get("name", "")): st for st in steps}
-    guard_script = str(by_name["校验主分支、预期提交号与输入参数"]["run"])
-    audit_script = str(by_name["运行 G5 聚合与单合约 BBO 结算审计（settle-audit）"]["run"])
-    reconcile_script = str(by_name["运行 G5 冻结轨 T+1 Vision 月度对账（reconcile-vision）"]["run"])
+    names_in_order = [str(st.get("name", "")) for st in steps]
+    n16_name = "校验窗口连续无缺日与部署提交号一致（N16）"
+    audit_name = "运行 G5 聚合与单合约 BBO 结算审计（settle-audit）"
+    assert names_in_order.index(n16_name) < names_in_order.index(audit_name)
 
-    def _run_bash(script: str, env_vars: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    by_name = {str(st.get("name", "")): st for st in steps}
+    guard_script = str(by_name["校验主分支与输入参数"]["run"])
+    ancestor_script = str(by_name["核对提交号为 main 祖先并校对账本登记"]["run"])
+    n16_script = str(by_name[n16_name]["run"])
+    audit_script = str(by_name[audit_name]["run"])
+    reconcile_script = str(by_name["运行 G5 冻结轨 T+1 Vision 月度对账（reconcile-vision）"]["run"])
+    summary_script = str(by_name["写入非数值运行摘要"]["run"])
+
+    assert 'git merge-base --is-ancestor "$EXPECTED_COMMIT" origin/main' in ancestor_script
+    assert "g5_settlement_commit" in ancestor_script
+    assert "g5_deployed_commit" in ancestor_script
+    assert "GITHUB_RUN_ID" in summary_script
+    assert "EXPECTED_DEPLOYED_COMMIT" in summary_script
+    # N16 step MUST run unconditionally (no `if:` restricting to formal only).
+    assert "if" not in by_name[n16_name]
+
+    def _run_bash(
+        script: str, env_vars: dict[str, str], *, cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
         base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **env_vars}
         return subprocess.run(
             ["bash", "-c", script],
             env=base_env,
+            cwd=cwd,
             capture_output=True,
             text=True,
             check=False,
         )
 
-    # 2. Execute extracted Step 1 commit/branch/date guard in real bash subprocess!
+    # 2. Execute extracted Step 1 input/branch guard in real bash subprocess!
     valid_env = {
         "GITHUB_REF": "refs/heads/main",
-        "GITHUB_SHA": SHA40,
-        "EXPECTED_COMMIT": SHA40,
-        "MODE": "rehearsal",
+        "GITHUB_SHA": "b" * 40,
+        "EXPECTED_COMMIT": SHA40,  # N15: historical commit != GITHUB_SHA is allowed here!
+        "MODE": "formal",
         "START_DATE": "2026-12-08",
-        "END_DATE": "2026-12-23",
-        "RECONCILE_START_DATE": "",
-        "RECONCILE_END_DATE": "",
+        "END_DATE": "2027-01-06",
+        "RECONCILE_START_DATE": "2026-12-08",
+        "RECONCILE_END_DATE": "2026-12-31",
     }
     assert _run_bash(guard_script, valid_env).returncode == 0
 
-    # Commit mismatch -> MUST FAIL!
-    bad_mismatch = _run_bash(guard_script, {**valid_env, "EXPECTED_COMMIT": "b" * 40})
-    assert bad_mismatch.returncode != 0 and "不一致" in bad_mismatch.stdout
-
-    # Non-HEX40 ("main", uppercase, empty) -> MUST FAIL!
     for bad_sha in ("main", SHA40.upper(), "", "deadbeef"):
         r = _run_bash(guard_script, {**valid_env, "EXPECTED_COMMIT": bad_sha})
         assert r.returncode != 0, bad_sha
 
-    # Non-main branch even with matching SHA -> MUST FAIL!
     r_branch = _run_bash(guard_script, {**valid_env, "GITHUB_REF": "refs/heads/feature"})
     assert r_branch.returncode != 0 and "main 分支" in r_branch.stdout
 
-    # Invalid mode or inverted dates (audit or reconcile) -> MUST FAIL!
     assert _run_bash(guard_script, {**valid_env, "MODE": "bypass"}).returncode != 0
-    assert _run_bash(guard_script, {**valid_env, "START_DATE": "2026-12-24"}).returncode != 0
+    assert _run_bash(guard_script, {**valid_env, "START_DATE": "2027-01-07"}).returncode != 0
     assert (
         _run_bash(
             guard_script,
             {
                 **valid_env,
-                "MODE": "formal",
                 "RECONCILE_START_DATE": "2026-12-20",
                 "RECONCILE_END_DATE": "2026-12-10",
             },
@@ -3633,7 +3660,338 @@ def test_n14_settlement_workflow_yaml_and_commit_mismatch_enforcement(tmp_path: 
         != 0
     )
 
-    # 3. Execute extracted Step 7 & Step 8 wrappers with stub `uv` returning 0 / 1 / 2 / 3!
+    # 3. N15 + Round-36 §4: Execute extracted Step 3 in a REAL temporary git repo!
+    def _git(repo_dir: Path, *args: str) -> str:
+        res = subprocess.run(
+            ["git", "-C", str(repo_dir), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return res.stdout.strip()
+
+    deployed_sha = "815d69da1dc2b44c4c46f7cd02e6dfdf9fc81c40"
+    origin_bare = tmp_path / "origin.git"
+    work = tmp_path / "work"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin_bare)], check=True)
+    subprocess.run(["git", "clone", str(origin_bare), str(work)], check=True)
+    _git(work, "config", "user.email", "test@example.com")
+    _git(work, "config", "user.name", "Test")
+
+    # Commit A: candidate frozen settlement commit (on main)
+    (work / "registry/ledger").mkdir(parents=True)
+    (work / "README.md").write_text("commit A\n", encoding="utf-8")
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "commit A (candidate settlement)")
+    sha_a = _git(work, "rev-parse", "HEAD")
+
+    # Commit B0: main registers ONLY g5_deployed_commit (pre-rehearsal state per Round-36 §4!)
+    ap_path = work / "registry/ledger/approvals.jsonl"
+    ledger.append(
+        ap_path,
+        {
+            "type": "g5_deployed_commit",
+            "universe": "U1",
+            "hypothesis": "H-0009",
+            "commit": deployed_sha,
+            "decision": "0054",
+            "note": "tokyo deployed",
+        },
+    )
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "commit B0 (register deployed commit only)")
+    sha_b0 = _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "origin", "main")
+
+    # (a0) Pre-rehearsal: rehearsal PASSES and emits deployed_commit, while formal is REFUSED!
+    gh_out_file = tmp_path / "gh_out.txt"
+    _git(work, "update-ref", "-d", "refs/remotes/origin/main")  # test real git fetch fallback
+    _git(work, "checkout", "--detach", sha_a)
+    res_reh_pre = _run_bash(
+        ancestor_script,
+        {
+            "MODE": "rehearsal",
+            "EXPECTED_COMMIT": sha_a,
+            "GITHUB_SHA": sha_b0,
+            "GITHUB_OUTPUT": str(gh_out_file),
+        },
+        cwd=work,
+    )
+    assert res_reh_pre.returncode == 0, res_reh_pre.stdout + res_reh_pre.stderr
+    assert f"deployed_commit={deployed_sha}" in gh_out_file.read_text(encoding="utf-8")
+
+    res_formal_pre = _run_bash(
+        ancestor_script,
+        {"MODE": "formal", "EXPECTED_COMMIT": sha_a, "GITHUB_SHA": sha_b0},
+        cwd=work,
+    )
+    assert res_formal_pre.returncode != 0
+    assert "有且仅有一条 U1 g5_settlement_commit" in (res_formal_pre.stdout + res_formal_pre.stderr)
+
+    # Commit B: post-rehearsal ledger PR appends g5_settlement_commit = sha_a
+    _git(work, "checkout", "main")
+    ledger.append(
+        ap_path,
+        {
+            "type": "g5_settlement_commit",
+            "universe": "U1",
+            "hypothesis": "H-0009",
+            "commit": sha_a,
+            "decision": "0054",
+            "note": "test pin",
+        },
+    )
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "commit B (register frozen settlement commit)")
+    sha_b = _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "origin", "main")
+
+    # Commit C: unmerged side-branch commit (NOT an ancestor of origin/main!)
+    _git(work, "checkout", "-b", "unmerged-side", sha_a)
+    (work / "side.txt").write_text("not merged\n", encoding="utf-8")
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "commit C (unmerged)")
+    sha_c = _git(work, "rev-parse", "HEAD")
+
+    # (a) formal mode checking out Commit A (ancestor + matches ledger on origin/main) -> PASS!
+    _git(work, "checkout", "--detach", sha_a)
+    res_ok = _run_bash(
+        ancestor_script,
+        {"MODE": "formal", "EXPECTED_COMMIT": sha_a, "GITHUB_SHA": sha_b},
+        cwd=work,
+    )
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert "账本核验通过" in res_ok.stdout
+
+    # (b) formal mode checking out Commit B (ancestor of main, but NOT the ledger commit!) -> FAIL!
+    _git(work, "checkout", "--detach", sha_b)
+    res_wrong_formal = _run_bash(
+        ancestor_script,
+        {"MODE": "formal", "EXPECTED_COMMIT": sha_b, "GITHUB_SHA": sha_b},
+        cwd=work,
+    )
+    assert res_wrong_formal.returncode != 0
+    assert "不一致" in (res_wrong_formal.stdout + res_wrong_formal.stderr)
+
+    # (c) rehearsal mode on Commit B (main ancestor, unrestricted by settlement pin) -> PASS!
+    res_reh_b = _run_bash(
+        ancestor_script,
+        {"MODE": "rehearsal", "EXPECTED_COMMIT": sha_b, "GITHUB_SHA": sha_b},
+        cwd=work,
+    )
+    assert res_reh_b.returncode == 0, res_reh_b.stdout + res_reh_b.stderr
+
+    # (d) unmerged Commit C (NOT ancestor of origin/main) -> FAIL in BOTH rehearsal & formal!
+    _git(work, "checkout", "--detach", sha_c)
+    for m_mode in ("rehearsal", "formal"):
+        res_unmerged = _run_bash(
+            ancestor_script,
+            {"MODE": m_mode, "EXPECTED_COMMIT": sha_c, "GITHUB_SHA": sha_b},
+            cwd=work,
+        )
+        assert res_unmerged.returncode != 0
+        assert "不是 origin/main 的祖先提交" in res_unmerged.stdout
+
+    # (e) duplicate g5_settlement_commit ledger -> formal MUST FAIL!
+    _git(work, "checkout", "main")
+    ledger.append(
+        ap_path,
+        {
+            "type": "g5_settlement_commit",
+            "universe": "U1",
+            "hypothesis": "H-0009",
+            "commit": sha_b,
+            "decision": "0055",
+            "note": "duplicate",
+        },
+    )
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "duplicate settlement commit")
+    sha_dup = _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "origin", "main")
+    _git(work, "checkout", "--detach", sha_a)
+    res_dup = _run_bash(
+        ancestor_script,
+        {"MODE": "formal", "EXPECTED_COMMIT": sha_a, "GITHUB_SHA": sha_dup},
+        cwd=work,
+    )
+    assert res_dup.returncode != 0
+    assert "有且仅有一条" in (res_dup.stdout + res_dup.stderr)
+
+    # (f) tampered ledger hash chain -> BOTH rehearsal & formal MUST FAIL!
+    _git(work, "checkout", "main")
+    ap_path.write_text(ap_path.read_text(encoding="utf-8").replace("test pin", "tampered"), "utf-8")
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "tampered ledger")
+    sha_tamp = _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "origin", "main")
+    _git(work, "checkout", "--detach", sha_a)
+    for m_mode in ("rehearsal", "formal"):
+        res_tamp = _run_bash(
+            ancestor_script,
+            {"MODE": m_mode, "EXPECTED_COMMIT": sha_a, "GITHUB_SHA": sha_tamp},
+            cwd=work,
+        )
+        assert res_tamp.returncode != 0
+        assert "哈希链校验失败" in (res_tamp.stdout + res_tamp.stderr)
+
+    # 4. Verify real repo's approvals.jsonl & trials.approval_problems (N15 + N16 + Round-36 §4).
+    real_ap = (ROOT / "registry/ledger/approvals.jsonl").read_text(encoding="utf-8")
+    assert ledger.verify(real_ap) == []
+    assert trials_mod.approval_problems(real_ap) == []
+    parsed_ap = [json.loads(line) for line in real_ap.splitlines() if line.strip()]
+    dep_recs = [r for r in parsed_ap if r.get("type") == "g5_deployed_commit"]
+    assert len(dep_recs) == 1
+    assert dep_recs[0]["commit"] == deployed_sha
+    assert dep_recs[0]["universe"] == "U1"
+    # Pre-rehearsal: g5_settlement_commit is intentionally NOT registered yet (Round-36 §4).
+    sett_recs = [r for r in parsed_ap if r.get("type") == "g5_settlement_commit"]
+    assert len(sett_recs) == 0
+
+    for rec_type in ("g5_settlement_commit", "g5_deployed_commit"):
+        bad_txt = (
+            ledger.canonical(
+                ledger.build("", {"type": rec_type, "universe": "U1", "commit": "main"})
+            ).decode()
+            + "\n"
+        )
+        assert any("40 位小写" in msg for msg in trials_mod.approval_problems(bad_txt))
+        dup1 = (
+            ledger.canonical(
+                ledger.build("", {"type": rec_type, "universe": "U1", "commit": SHA40})
+            ).decode()
+            + "\n"
+        )
+        dup2 = (
+            dup1
+            + ledger.canonical(
+                ledger.build(dup1, {"type": rec_type, "universe": "U1", "commit": "b" * 40})
+            ).decode()
+            + "\n"
+        )
+        assert any("不能重复登记" in msg for msg in trials_mod.approval_problems(dup2))
+
+    # 5. Round-35 N16: Execute the ACTUAL extracted N16 step script against real LocalStore!
+    n16_bin = tmp_path / "n16_bin"
+    n16_bin.mkdir()
+    n16_uv = n16_bin / "uv"
+    n16_shim = (
+        "import os, pathlib, sys; import sqp.storage as st; "
+        'st.GcsStore = lambda _b, _p: st.LocalStore(pathlib.Path(os.environ["TEST_LOCAL_STORE"])); '
+        'exec(compile(sys.stdin.read(), "<n16-workflow>", "exec"), {"__name__": "__main__"})'
+    )
+    n16_uv.write_text(
+        f"#!/usr/bin/env bash\nset -euo pipefail\nexec '{sys.executable}' -c '{n16_shim}'\n",
+        encoding="utf-8",
+    )
+    n16_uv.chmod(0o755)
+    n16_path = f"{n16_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+
+    def _populate_shadow_days(
+        store_dir: Path,
+        start_s: str,
+        end_s: str,
+        *,
+        skip_days: set[str] = frozenset(),
+        commit_overrides: dict[str, str] | None = None,
+        extra_day_after: str | None = None,
+    ) -> LocalStore:
+        store = LocalStore(store_dir)
+        cur = date.fromisoformat(start_s)
+        end_d = date.fromisoformat(end_s)
+        days: list[str] = []
+        while cur <= end_d:
+            d_s = cur.isoformat()
+            if d_s not in skip_days:
+                days.append(d_s)
+            cur += timedelta(days=1)
+        if extra_day_after:
+            days.append(extra_day_after)
+        prev_h = sh.GENESIS_HASH
+        for d_s in days:
+            cc = (commit_overrides or {}).get(d_s, deployed_sha)
+            rec: dict[str, object] = {
+                "schema_version": 1,
+                "day": d_s,
+                "as_of_utc": f"{d_s}T00:05:00Z",
+                "is_rebalance_day": False,
+                "code_commit": cc,
+                "prev_hash": prev_h,
+                "mark_prices": {"SECRETCOINUSDT": 123.45},
+            }
+            rec["hash"] = sh.canonical_record_hash(rec)
+            prev_h = str(rec["hash"])
+            store.put(
+                f"{sh.SHADOW_DAYS_PREFIX}{d_s}.json",
+                json.dumps(rec, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+            )
+        return store
+
+    def _run_n16(store_dir: Path, start_s: str, end_s: str) -> subprocess.CompletedProcess[str]:
+        return _run_bash(
+            n16_script,
+            {
+                "PATH": n16_path,
+                "TEST_LOCAL_STORE": str(store_dir),
+                "START_DATE": start_s,
+                "END_DATE": end_s,
+                "EXPECTED_DEPLOYED_COMMIT": deployed_sha,
+            },
+            cwd=ROOT,
+        )
+
+    # (5a) Full 30-day formal window (2026-12-08..2027-01-06) + 1 day after window -> PASS!
+    st_30_ok = tmp_path / "n16_30_ok"
+    _populate_shadow_days(st_30_ok, "2026-12-08", "2027-01-06", extra_day_after="2027-01-07")
+    r_30_ok = _run_n16(st_30_ok, "2026-12-08", "2027-01-06")
+    assert r_30_ok.returncode == 0, r_30_ok.stdout + r_30_ok.stderr
+    assert "N16 校验通过：窗口 30 天，缺日 0 天" in r_30_ok.stdout
+    assert "SECRETCOINUSDT" not in (r_30_ok.stdout + r_30_ok.stderr)
+    assert "123.45" not in (r_30_ok.stdout + r_30_ok.stderr)
+
+    # (5b) Missing 1 calendar day in 30-day window (chain still intact!) -> MUST FAIL ("缺日 1 天")!
+    st_miss = tmp_path / "n16_miss1"
+    _populate_shadow_days(st_miss, "2026-12-08", "2027-01-06", skip_days={"2026-12-19"})
+    r_miss = _run_n16(st_miss, "2026-12-08", "2027-01-06")
+    assert r_miss.returncode == 1
+    assert "缺日 1 天" in (r_miss.stdout + r_miss.stderr)
+
+    # (5c) Duplicate / extra file in days/ for a day in window -> MUST FAIL!
+    st_extra = tmp_path / "n16_extra"
+    extra_store = _populate_shadow_days(st_extra, "2026-12-08", "2027-01-06")
+    extra_store.put(f"{sh.SHADOW_DAYS_PREFIX}2026-12-09.r01.json", b"{}")
+    r_extra = _run_n16(st_extra, "2026-12-08", "2027-01-06")
+    assert r_extra.returncode == 1
+    assert "多日/多余文件" in (r_extra.stdout + r_extra.stderr)
+
+    # (5d) 1 day with a different code_commit (redeployed mid-clock!) -> MUST FAIL!
+    st_bad_cc = tmp_path / "n16_bad_commit"
+    _populate_shadow_days(
+        st_bad_cc,
+        "2026-12-08",
+        "2027-01-06",
+        commit_overrides={"2026-12-20": "f" * 40},
+    )
+    r_bad_cc = _run_n16(st_bad_cc, "2026-12-08", "2027-01-06")
+    assert r_bad_cc.returncode == 1
+    assert "异常提交号 1 天" in (r_bad_cc.stdout + r_bad_cc.stderr)
+    assert "ffffffffffff" in (r_bad_cc.stdout + r_bad_cc.stderr)
+
+    # (5e) Rehearsal 16-day window (2026-12-08..2026-12-23, with 12-24 already written!) -> PASS,
+    # and missing 1 day in rehearsal window -> FAIL!
+    st_reh_ok = tmp_path / "n16_reh_ok"
+    _populate_shadow_days(st_reh_ok, "2026-12-08", "2026-12-23", extra_day_after="2026-12-24")
+    r_reh_ok = _run_n16(st_reh_ok, "2026-12-08", "2026-12-23")
+    assert r_reh_ok.returncode == 0, r_reh_ok.stdout + r_reh_ok.stderr
+    assert "窗口 16 天，缺日 0 天" in r_reh_ok.stdout
+
+    st_reh_miss = tmp_path / "n16_reh_miss"
+    _populate_shadow_days(st_reh_miss, "2026-12-08", "2026-12-23", skip_days={"2026-12-12"})
+    r_reh_miss = _run_n16(st_reh_miss, "2026-12-08", "2026-12-23")
+    assert r_reh_miss.returncode == 1
+    assert "缺日 1 天" in (r_reh_miss.stdout + r_reh_miss.stderr)
+
+    # 6. Execute extracted settle-audit & reconcile-vision wrappers with stub `uv` (exit 0/1/2/3).
     stub_bin = tmp_path / "stub_bin"
     stub_bin.mkdir()
     uv_stub = stub_bin / "uv"
@@ -3663,7 +4021,6 @@ def test_n14_settlement_workflow_yaml_and_commit_mismatch_enforcement(tmp_path: 
         invoked = args_file.read_text(encoding="utf-8").strip() if args_file.exists() else ""
         return res, invoked
 
-    # Step 7 rehearsal: ONLY CLI exit 3 succeeds; exit 0 (bug!) and 1/2 MUST FAIL!
     res3, cmd3 = _run_step(audit_script, mode="rehearsal", stub_rc=3)
     assert res3.returncode == 0 and "--rehearsal" in cmd3 and "仅演练" in res3.stdout
     res0, _ = _run_step(audit_script, mode="rehearsal", stub_rc=0)
@@ -3671,13 +4028,11 @@ def test_n14_settlement_workflow_yaml_and_commit_mismatch_enforcement(tmp_path: 
     assert _run_step(audit_script, mode="rehearsal", stub_rc=1)[0].returncode != 0
     assert _run_step(audit_script, mode="rehearsal", stub_rc=2)[0].returncode != 0
 
-    # Step 7 formal: ONLY CLI exit 0 succeeds (and NEVER passes --rehearsal); 1/2/3 FAIL!
     res_f0, cmd_f0 = _run_step(audit_script, mode="formal", stub_rc=0)
     assert res_f0.returncode == 0 and "--rehearsal" not in cmd_f0
     for bad_rc in (1, 2, 3):
         assert _run_step(audit_script, mode="formal", stub_rc=bad_rc)[0].returncode != 0
 
-    # Step 8 rehearsal: empty reconcile dates skip cleanly; explicit date runs --rehearsal!
     res_skip, cmd_skip = _run_step(reconcile_script, mode="rehearsal", stub_rc=1)
     assert res_skip.returncode == 0 and cmd_skip == ""
     res_rec3, cmd_rec3 = _run_step(
@@ -3697,7 +4052,6 @@ def test_n14_settlement_workflow_yaml_and_commit_mismatch_enforcement(tmp_path: 
         != 0
     )
 
-    # Step 8 formal: mandatory even if reconcile dates blank; uses Phase-1 end date when supplied!
     res_rf0, cmd_rf0 = _run_step(
         reconcile_script,
         mode="formal",

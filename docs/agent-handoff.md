@@ -2,6 +2,31 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-10（PR #58 更新至 `main@a55be1d`，决策 0054，整合 N15 + N16 + 先演练后登记）· Antigravity · 工作流按历史版本检出、机检 30 天连续性与唯一部署版本 `815d69d`，彻底清零 G5 结算前全部工程项
+
+**进展**
+- **PR #59（非 ASCII 永续合约 UTF-8 编码与月度同步补齐）已获模型 B 第 36 轮签字并由所有者合并进 `main`（`a55be1dbd1eaf1565bb4534a60d40a864f7ce6e9`）**，随后实盘实测全部通过：
+  - `shadow-depth-verify` 运行 `48594369923`（`a55be1d`）核验 `2026-12-09` 全部 117 个合约：**缺公开归档 `0`、缺成交归档 `0`**、0 无效盘口、0 档位缺失、0 解析错、0 零成交窗口（耗时 3 分 20 秒）；
+  - `data-sync` 运行 `48596333479`（`a55be1d`）全绿成功：下载校验 `106/106` 个月度归档（0 失败）并完成全部 4 套月度表增量构建。
+- **本 PR #58（分支 `antigravity/g5-n15-pinned-settlement-commit`，基于新 `main@a55be1d`，新增 [决策 0054](decisions/0054-g5-n15-pinned-settlement-commit-and-ledger-registration.md) 并按规则 5 写明 `.github/workflows/g5-settlement.yml`，零改动任何已合并决策、`config/`、`STAGE`、`src/sqp/shadow/` 代码或运行依赖）一次性落地 N15 + 模型 B 第 35 轮 N16 + 模型 B 第 36 轮 §4“先演练、后登记”**：
+  1. **只增账本先记已发生事实（`registry/ledger/approvals.jsonl`、`src/sqp/research/trials.py`）**：
+     - 经 `sqp ledger append` 追加 `seq = 2`：`type = "g5_deployed_commit"`、`universe = "U1"`、`hypothesis = "H-0009"`、`commit = "815d69da1dc2b44c4c46f7cd02e6dfdf9fc81c40"`（PR #51 东京部署提交，2026-12-08 Actions 运行 `48093311599`）；
+     - 遵模型 B 第 36 轮 §4 **本 PR 暂不写入 `g5_settlement_commit`**（待 12-24 真实数据演练用 `a55be1d` 跑通后再于 12-31 前单行登记，未登记前工作流自动拒绝 `mode=formal`）；
+     - `trials.approval_problems` 同步静态校验 `g5_settlement_commit` 与 `g5_deployed_commit` 的 40 位小写十六进制与同宇宙唯一性。
+  2. **N15（历史提交号检出 + `origin/main` 祖先断言 + 首次正式运行约束力）**：
+     - `.github/workflows/g5-settlement.yml` 移除 `expected_commit == GITHUB_SHA`，改为 `actions/checkout` 检出 `ref: ${{ inputs.expected_commit }}` 与 `fetch-depth: 0`；
+     - Step 3（`id: ledger`，在 `uv sync` 与云认证之前）核对 `HEAD == expected_commit` 与 `git merge-base --is-ancestor "$EXPECTED_COMMIT" origin/main`，校验 `origin/main:registry/ledger/approvals.jsonl` 完整 SHA-256 哈希链：双模式均要求唯一 `g5_deployed_commit` 并输出 `deployed_commit`；`formal` 模式额外要求唯一 `g5_settlement_commit == expected_commit`；Step 11 摘要留存 `GITHUB_RUN_ID`、`GITHUB_SHA`、`EXPECTED_COMMIT` 与 `EXPECTED_DEPLOYED_COMMIT`（规则 3 零行情数值）。
+  3. **N16（30 天连续无缺日 + 唯一部署提交号 `815d69d` 机检，双模式运行，位于 `settle-audit` 之前）**：
+     - 工作流新增步骤列出 `derived/shadow/u1-h0009/days/`，校验窗口 `[start_date, end_date]` 内每个日历日恰好有 1 条规范记录（缺日、多日、多余非规范文件、`day` 字段不符、哈希链断裂或任一日 `code_commit != 815d69d...` 均以退出码 `1` 拦截并打印“缺日 k 天”，窗口外合法日记录如演练当天的 `12-24.json` 不误报）；日志严格零行情数值。
+  4. **操作指南与回归单测（`docs/gcp-shadow-u1.md`、`tests/test_g5_shadow.py`）**：
+     - 补全 12-24 演练参数（`a55be1dbd1eaf1565bb4534a60d40a864f7ce6e9`、`end_date=2026-12-23`）、演练后单行登记步骤与第一阶段两份截图留证清单（模型 B 第 35 轮 §2.3）；
+     - 在真实临时 git 仓库与真实 `LocalStore` 子进程中完整回归 Step 3（N15 + 未登记 `formal` 拒跑 + `g5_deployed_commit` 校验）与 Step 8（N16 30 天全齐通过、缺 1 天失败打印“缺日 1 天”、多余文件失败、混入异版本 `code_commit` 失败、16 天演练窗口含窗外次日记录通过与缺日失败，且零行情输出）。
+
+**下一步**
+- 将 **第 37 轮极小复审包（`review_package_b37_pr58_n15_n16.md`，覆盖更新后的 PR #58 头提交，全部 40 位提交号由 `git rev-parse` 原样复制）** 交模型 B 核验签字；
+- 签字后所有者以 **`Create a merge commit`** 合并 PR #58（仍**不要**重跑 `setup-shadow-u1.sh` 或重部署东京作业）；至此 G5 结算前全部工程项（N1–N16 + UTF-8 修复）100% 清零；
+- 立即启动 **PR #60（0 美元 U2 美联储 DDP H.15 1962+ 接入与 1962–2015 高通胀股债双杀压测）**；运营节点仅剩：① 12-24 演练（`a55be1d`、`end_date=2026-12-23`）→ ② 12-31 前单行 PR 登记 `g5_settlement_commit` → ③ 2027-01-05 确认 `data-sync` 绿勾 → ④ 2027-01-07/08 第一阶段结算并留存两份截图。
+
 ## 2026-12-10（PR #59，实测体检抓出并修复 Binance Vision 非 ASCII 永续合约 URL 编码与月度同步漏录）· Antigravity · 修复中文名等非 ASCII USDT 永续合约的日频核验与月度同步，避免第 30 天结算与 N3 对账假失败
 
 **进展**
