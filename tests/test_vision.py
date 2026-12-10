@@ -210,3 +210,119 @@ def test_cli_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> No
     assert LocalStore(Path(lake)).keys() == []
     assert cli.main(["data", "sync", "--local", lake, "--workers", "2"]) == 0
     assert f"已下载并校验：{WANTED} 个" in capsys.readouterr().out
+
+
+def test_non_ascii_usdt_perpetual_sync_and_build(tmp_path: Path) -> None:
+    """Real binance-vision.toml regex + percent-encoded fetch/checksum + parquet build for CJK."""
+    import io
+    import re
+    import zipfile
+
+    import polars as pl
+
+    from sqp.data import build, parse
+
+    repo_root = Path(__file__).resolve().parents[1]
+    real_source = vision.load_source(repo_root)
+    perp_re = re.compile(real_source.symbol_sets["um-usdt-perp"]["pattern"])
+    spot_re = re.compile(real_source.symbol_sets["spot-of-perp"]["pattern"])
+
+    for ok_sym in ("BTCUSDT", "1000PEPEUSDT", "OLDUSDTSETTLED", "测试币USDT"):
+        assert perp_re.match(ok_sym), f"expected um-usdt-perp match: {ok_sym}"
+    for bad_sym in (
+        "BTCUSDT_240329",
+        "ICPUSDT_SETTLED",
+        "ETHUSDC",
+        "btcusdt",
+        "测试币 USDT",
+        "测试/币USDT",
+        "USDT",
+    ):
+        assert not perp_re.match(bad_sym), f"unexpected um-usdt-perp match: {bad_sym}"
+    assert spot_re.match("测试币USDT") and not spot_re.match("测试币USDTSETTLED")
+
+    def _zip_csv(name: str, text: str) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(name, text)
+        return buf.getvalue()
+
+    cjk_sym = "测试币USDT"
+    t0 = 1_793_491_200_000  # 2026-11-01T00:00:00Z
+    h_ms = 3_600_000
+    kline_csv = (
+        ",".join(parse.KLINE_FIELDS)
+        + f"\n{t0},10.0,10.5,9.5,10.2,100,{t0 + h_ms - 1},1020,10,50,510,0\n"
+    )
+    funding_csv = ",".join(parse.FUNDING_FIELDS) + f"\n{t0},8,0.0001\n"
+
+    kline_key = f"data/futures/um/monthly/klines/{cjk_sym}/1h/{cjk_sym}-1h-2026-11.zip"
+    fund_key = f"data/futures/um/monthly/fundingRate/{cjk_sym}/{cjk_sym}-fundingRate-2026-11.zip"
+    spot_key = f"data/spot/monthly/klines/{cjk_sym}/1h/{cjk_sym}-1h-2026-11.zip"
+    files = {
+        kline_key: _zip_csv(f"{cjk_sym}-1h-2026-11.csv", kline_csv),
+        fund_key: _zip_csv(f"{cjk_sym}-fundingRate-2026-11.csv", funding_csv),
+        spot_key: _zip_csv(f"{cjk_sym}-1h-2026-11.csv", kline_csv),
+        "data/futures/um/monthly/klines/BTCUSDT_240329/1h/BTCUSDT_240329-1h-2026-11.zip": b"x",
+    }
+
+    class AsciiStrictFakeSite(FakeSite):
+        """Enforces pure-ASCII URLs just like real urllib.request.urlopen."""
+
+        def __call__(self, url: str) -> bytes:
+            url.encode("ascii")  # raises UnicodeEncodeError on raw non-ASCII paths
+            self.calls.append(url)
+            if url.startswith(LISTING):
+                return self._listing(urllib.parse.parse_qs(urllib.parse.urlparse(url).query))
+            key = urllib.parse.unquote(url.removeprefix(SITE))
+            if key.endswith(".CHECKSUM"):
+                name = key.removesuffix(".CHECKSUM")
+                return f"{hashlib.sha256(self.files[name]).hexdigest()}  {name}\n".encode()
+            return self.files[key]
+
+    src = vision.Source(
+        site=SITE,
+        listing=LISTING,
+        symbol_sets=real_source.symbol_sets,
+        datasets=[
+            ds
+            for ds in real_source.datasets
+            if ds["id"] in {"um-klines-1h", "um-funding", "spot-klines-1h"}
+        ],
+    )
+    # Mark kline_key multipart so both MD5 ETag and percent-encoded .CHECKSUM fallback are tested.
+    site = AsciiStrictFakeSite(files, multipart=frozenset({kline_key}))
+    store = LocalStore(tmp_path)
+
+    symbols = vision.resolve_symbols(site, src, None)
+    assert symbols["um-usdt-perp"] == [cjk_sym]
+    assert symbols["spot-of-perp"] == [cjk_sym]
+
+    remotes = vision.list_upstream(site, src, symbols, workers=2)
+    plan = vision.make_plan(remotes, {}, {}, room=10**9)
+    outcome = vision.mirror(
+        plan,
+        fetch=site,
+        site=SITE,
+        store_factory=lambda: store,
+        run_id="cjk-run",
+        workers=2,
+    )
+    assert outcome.stored == 3 and not outcome.failed
+    encoded_sym = urllib.parse.quote(cjk_sym, safe="")
+    assert any(encoded_sym in call and call.endswith(".CHECKSUM") for call in site.calls)
+    assert store.exists(vision.RAW_PREFIX + kline_key)
+    assert store.exists(vision.RAW_PREFIX + fund_key)
+
+    built = build.build(src, lambda: store, room=10**9)
+    assert built["um-klines-1h"].parts == 1 and built["um-klines-1h"].rows == 1
+    assert built["um-funding"].parts == 1 and built["um-funding"].rows == 1
+    assert built["spot-klines-1h"].parts == 1 and built["spot-klines-1h"].rows == 1
+    k_tbl = pl.read_parquet(
+        io.BytesIO(store.get("datasets/binance-vision/um-klines-1h/v1/2026-11.r01.parquet"))
+    )
+    f_tbl = pl.read_parquet(
+        io.BytesIO(store.get("datasets/binance-vision/um-funding/v1/2026-11.r01.parquet"))
+    )
+    assert k_tbl["symbol"].to_list() == [cjk_sym]
+    assert f_tbl["symbol"].to_list() == [cjk_sym]

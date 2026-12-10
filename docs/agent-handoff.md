@@ -2,6 +2,23 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-10（PR #59，实测体检抓出并修复 Binance Vision 非 ASCII 永续合约 URL 编码与月度同步漏录）· Antigravity · 修复中文名等非 ASCII USDT 永续合约的日频核验与月度同步，避免第 30 天结算与 N3 对账假失败
+
+**进展**
+- **实测体检立功（2026-12-10 `shadow-depth-verify` 运行 `48575420826` 核验首个真实周度调仓日 `2026-12-09`）**：
+  - 东京区 `815d69d` 首次真实周度调仓运行健康（全部 117 个合约无无效盘口、无档位缺失、无时间差超限、无解析报错、无零成交窗口；全量核验耗时仅 3 分 47 秒）；
+  - 但在锁死 `approvals.jsonl`（PR #58 暂缓合并）前，体检抓出两处由 Binance 线上非 ASCII（中文名）USDT 永续合约触发的耦合缺陷：① `src/sqp/shadow/u1_h0009.py` 拼接日频 `bookDepth` / `aggTrades` / `1m klines` 网址时未做 UTF-8 百分号转义，导致 `urllib` 抛出 `UnicodeEncodeError` 并被过宽 `except Exception` 误报为缺档（若锁死 `c216ead` 到第 30 天必定因 `missing_agg_archives > 0` 失败）；② `registry/sources/binance-vision.toml` 的 ASCII 正则与 `src/sqp/data/vision.py` 未转义下载/校验网址导致月度 `data-sync` 漏录全部 5 个中文名 USDT 永续合约（第 30 天 N3 `reconcile-vision` 对账必失配）。
+- **本 PR #59（分支 `antigravity/g5-vision-utf8-symbols`，基于 `main@c216ead`，零改动任何冻结文件、工作流、账本或 `STAGE`，零新增依赖）一次性修补上述两处缺陷**：
+  1. **日频核验 URL 百分号转义 + 收窄异常捕获（`src/sqp/shadow/u1_h0009.py`）**：新增 `_vision_url` 对 `symbol` 做 `urllib.parse.quote(..., safe="")` 覆盖 `bookDepth`、`1m klines`、`aggTrades` 全部三处构造；将三处 `except Exception:` 收窄为 `(OSError, http.client.HTTPException)`（并在 `vision.http_get` 同步重试 `http.client.HTTPException`），确保编码/代码异常绝不再静默伪装为“缺公开归档”。
+  2. **月度同步与校验 URL 转义 + 非 ASCII 永续正则（`src/sqp/data/vision.py`、`registry/sources/binance-vision.toml`）**：新增 `_object_url` 在下载与 `.CHECKSUM` 校验时对 `remote.key` 做 `urllib.parse.quote(key, safe="/")`；将 `um-usdt-perp` 与 `spot-of-perp` 正则放宽至 `^(?:[0-9A-Z]|[^\W_a-z])+USDT(SETTLED)*$`（实测在 Binance Vision 全部 1,094 个目录中精准新增 5 个中文名永续合约、零误删、继续排除下划线交割合约与历史下划线归档；全部 5 个合约最早上市月份均在探索段之后，不触碰探索段且月表仍严格只增修订）。
+  3. **回归单测（`tests/test_vision.py`、`tests/test_g5_shadow.py`）**：新增强制纯 ASCII URL 校验（复现真实 `urllib` 的 `UnicodeEncodeError`）的合成非 ASCII 合约端到端测试，覆盖日频 `bookDepth` / `aggTrades` / `1m klines` 核验、非 `OSError` 编码异常不被吞掉，以及月度正则匹配、单分片/多分片 `.CHECKSUM` 镜像与 `build.build` Parquet 落盘。
+
+**下一步**
+- 保持 **PR #58 暂缓合并**（尚未将 `c216ead` 锁入 `main` 账本）；
+- 将 **第 36 轮极小复审包（`review_package_b36_pr59_vision_utf8.md`）** 交模型 B 快速复核签字；
+- 模型 B 签字后所有者以 **`Create a merge commit`** 合并 PR #59（**仍不要**重跑 `setup-shadow-u1.sh` 或重部署东京作业——东京 `815d69d` 本身已完整采集所有非 ASCII 永续合约）；
+- PR #59 合入后，所有者可顺手再跑一次 `shadow-depth-verify`（日期 `2026-12-09`）实证缺档归零，并触发一次 `data-sync` 补齐月度归档；我同步将 **PR #58** 更新到 PR #59 的新合并提交号，并一并合入模型 B 第 35 轮提出的 **N16**（工作流 30 天日历齐全 + 唯一东京部署版本 `815d69d` 机检），合完即刻推进 U2 1962 美联储 H.15 滞胀压测。
+
 ## 2026-12-09（PR #57，决策 0053，G5 N14 结算工作流与演练模式）· Antigravity · 新增主分支手动结算/演练通道与隔离演练模式，彻底清零 G5 结算前全部工程项
 
 **进展**

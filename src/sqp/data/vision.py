@@ -13,6 +13,7 @@ whose upstream ETag later changes is reported, never overwritten.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import threading
@@ -52,7 +53,7 @@ def http_get(url: str, *, attempts: int = 4, timeout: float = 60) -> bytes:
             retry = exc.code == 429 or exc.code >= 500
             if not retry or attempt == attempts - 1:
                 raise
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError):
             if attempt == attempts - 1:
                 raise
         time.sleep(2**attempt)
@@ -197,6 +198,11 @@ class IntegrityError(Exception):
     pass
 
 
+def _object_url(site: str, key: str) -> str:
+    """Percent-encode non-ASCII S3 keys (e.g., CJK perpetual symbols) while keeping slashes."""
+    return site + urllib.parse.quote(key, safe="/")
+
+
 def verify(fetch: Fetch, site: str, remote: Remote, data: bytes) -> str:
     """Check size and content against the listing; return the SHA-256."""
     if len(data) != remote.size:
@@ -206,7 +212,7 @@ def verify(fetch: Fetch, site: str, remote: Remote, data: bytes) -> str:
         if hashlib.md5(data).hexdigest() != remote.etag:  # the S3 ETag of a single-part upload
             raise IntegrityError(f"MD5 与 ETag 不符：{remote.key}")
     else:
-        published = fetch(site + remote.key + ".CHECKSUM").decode().split()[0]
+        published = fetch(_object_url(site, remote.key) + ".CHECKSUM").decode().split()[0]
         if published != sha256:
             raise IntegrityError(f"SHA-256 与 CHECKSUM 不符：{remote.key}")
     return sha256
@@ -239,12 +245,13 @@ def mirror(
         return local.store
 
     def work(remote: Remote) -> dict:
-        data = fetch(site + remote.key)
+        url = _object_url(site, remote.key)
+        data = fetch(url)
         sha256 = verify(fetch, site, remote, data)
         store().put(RAW_PREFIX + remote.key, data)
         return {
             "key": RAW_PREFIX + remote.key,
-            "source_url": site + remote.key,
+            "source_url": url,
             "bytes": remote.size,
             "sha256": sha256,
             "upstream_etag": remote.etag,

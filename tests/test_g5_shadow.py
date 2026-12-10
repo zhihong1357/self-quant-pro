@@ -3709,3 +3709,121 @@ def test_n14_settlement_workflow_yaml_and_commit_mismatch_enforcement(tmp_path: 
         and "--rehearsal" not in cmd_rf0
         and "--start-date 2026-12-08 --end-date 2026-12-31" in cmd_rf0
     )
+
+
+def test_vision_verify_percent_encodes_non_ascii_symbols_and_rejects_coding_errors(
+    tmp_path: Path,
+) -> None:
+    """Non-ASCII (e.g. CJK) USDT perpetuals must be UTF-8 percent-encoded in all three daily
+    Vision URLs (`bookDepth`, `aggTrades`, `1m klines`), and non-OSError coding errors such as
+    `UnicodeEncodeError` must propagate rather than silently becoming `missing_*_archive`.
+    """
+    import urllib.parse
+    from dataclasses import asdict
+
+    cjk_sym = "测试币USDT"
+    encoded = urllib.parse.quote(cjk_sym, safe="")
+    day_str = "2026-12-09"
+    fetched_at = "2026-12-09T00:05:10Z"
+    anchor_ms = int(datetime(2026, 12, 9, 0, 5, 10, tzinfo=UTC).timestamp() * 1000)
+
+    depth_snap = sh.parse_orderbook_depth(
+        cjk_sym,
+        json.dumps(
+            {
+                "E": anchor_ms,
+                "bids": [["99.99", "250"], ["99.50", "250"], ["98.90", "10"]],
+                "asks": [["100.01", "250"], ["100.50", "250"], ["101.10", "10"]],
+            }
+        ).encode(),
+        fetched_at=fetched_at,
+    )
+    live_quote = sh.BookQuote(
+        symbol=cjk_sym,
+        bid_price=99.99,
+        bid_qty=250.0,
+        ask_price=100.01,
+        ask_qty=250.0,
+        mid_price=100.0,
+        half_spread_bps=1.0,
+        top_bid_notional_usd=24_997.5,
+        top_ask_notional_usd=25_002.5,
+        quote_time_ms=anchor_ms,
+        fetched_at=fetched_at,
+        valid=True,
+    )
+
+    store = LocalStore(tmp_path)
+    store.put(
+        f"derived/shadow/u1-h0009/days/{day_str}.json",
+        json.dumps(
+            {
+                "day": day_str,
+                "hash": "c" * 64,
+                "prev_hash": sh.GENESIS_HASH,
+                "orderbook_depths": {cjk_sym: asdict(depth_snap)},
+                "live_quotes": {cjk_sym: asdict(live_quote)},
+            },
+            ensure_ascii=False,
+        ).encode("utf-8"),
+    )
+
+    def _zip_csv(name: str, text: str) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(name, text)
+        return buf.getvalue()
+
+    depth_csv = (
+        "timestamp,percentage,depth,notional\n"
+        "2026-12-09 00:05:10,-1,500,49872.5\n"
+        "2026-12-09 00:05:10,1,500,50127.5\n"
+    )
+    agg_csv = (
+        "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+        f"1,100.01,1.0,1,1,{anchor_ms},false\n"
+        f"2,99.99,1.0,2,2,{anchor_ms},true\n"
+    )
+    k1m_rows = "\n".join(
+        f"{anchor_ms - (60 - i) * 60_000},100.0,100.1,99.9,100.0,10,"
+        f"{anchor_ms - (59 - i) * 60_000 - 1},1000,5,5,500,0"
+        for i in range(60)
+    )
+    depth_zip = _zip_csv(f"{cjk_sym}-bookDepth-{day_str}.csv", depth_csv)
+    agg_zip = _zip_csv(f"{cjk_sym}-aggTrades-{day_str}.csv", agg_csv)
+    k1m_zip = _zip_csv(f"{cjk_sym}-1m-{day_str}.csv", k1m_rows + "\n")
+
+    seen_urls: list[str] = []
+
+    def _ascii_strict_fetch(url: str) -> bytes:
+        # Real urllib.request.urlopen rejects non-ASCII URLs with UnicodeEncodeError.
+        url.encode("ascii")
+        seen_urls.append(url)
+        assert f"/{encoded}/{encoded}-" in url or f"/{encoded}/1m/{encoded}-" in url
+        if "/bookDepth/" in url:
+            return depth_zip
+        if "/aggTrades/" in url:
+            return agg_zip
+        if f"-1m-{day_str}.zip" in url:
+            return k1m_zip
+        raise OSError("404 not found")
+
+    commit = "c" * 40
+    outcome = sh.verify_shadow_day_against_vision(
+        store, day_str, fetch=_ascii_strict_fetch, code_commit=commit
+    )
+    assert len(seen_urls) == 4  # bookDepth + 2x 1m klines (prev/curr) + aggTrades
+    assert [c.status for c in outcome.depth_checks] == ["ok"]
+    assert [c.status for c in outcome.bbo_checks] == ["ok"]
+    assert [c.status for c in outcome.quote_bbo_checks] == ["ok"]
+    assert outcome.bbo_checks[0].symbol == cjk_sym
+    assert outcome.bbo_checks[0].sigma_source == "vision_1m_klines"
+
+    # Non-OSError coding errors (e.g. UnicodeEncodeError) must propagate, never become missing_*!
+    def _encoding_bug_fetch(_url: str) -> bytes:
+        raise UnicodeEncodeError("ascii", cjk_sym, 0, 3, "ordinal not in range(128)")
+
+    with pytest.raises(UnicodeEncodeError):
+        sh.verify_shadow_day_against_vision(
+            store, day_str, fetch=_encoding_bug_fetch, code_commit=commit
+        )
