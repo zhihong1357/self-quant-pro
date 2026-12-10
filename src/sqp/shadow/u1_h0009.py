@@ -42,10 +42,12 @@ from __future__ import annotations
 import csv
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import math
 import re
+import urllib.parse
 import zipfile
 import zlib
 from dataclasses import asdict, dataclass, field
@@ -2687,6 +2689,14 @@ def _count_bbo_statuses(checks: list[BboCrossCheck], prefix: str) -> dict[str, i
     }
 
 
+_VISION_FETCH_ERRORS = (OSError, http.client.HTTPException)
+
+
+def _vision_url(template: str, *, symbol: str, day: str) -> str:
+    """Percent-encode UTF-8 symbol names (e.g., CJK perpetuals) in Binance Vision URLs."""
+    return template.format(symbol=urllib.parse.quote(symbol, safe=""), day=day)
+
+
 def verify_shadow_day_against_vision(
     store: Store,
     day_str: str,
@@ -2734,11 +2744,11 @@ def verify_shadow_day_against_vision(
         quote_snap = tokyo_quotes.get(sym)
 
         if depth_snap is not None:
-            depth_url = VISION_BOOK_DEPTH_URL.format(symbol=sym, day=day_str)
+            depth_url = _vision_url(VISION_BOOK_DEPTH_URL, symbol=sym, day=day_str)
             depth_csv: bytes | None
             try:
                 depth_zip = fetcher(depth_url)
-            except Exception:
+            except _VISION_FETCH_ERRORS:
                 depth_csv = None
             else:
                 try:
@@ -2767,20 +2777,20 @@ def verify_shadow_day_against_vision(
         if bbo_tolerance_bps is None:
             k1m_blobs: list[bytes] = []
             for k_day in (prev_day_str, day_str):
-                k_url = VISION_KLINES_1M_URL.format(symbol=sym, day=k_day)
+                k_url = _vision_url(VISION_KLINES_1M_URL, symbol=sym, day=k_day)
                 try:
                     k1m_blobs.append(fetcher(k_url))
-                except Exception:
+                except _VISION_FETCH_ERRORS:
                     continue
             if k1m_blobs:
                 sigma_1s = parse_vision_1m_klines_sigma_1s_bps(k1m_blobs, anchor_ms=min_anchor)
             del k1m_blobs
 
-        agg_url = VISION_AGG_TRADES_URL.format(symbol=sym, day=day_str)
+        agg_url = _vision_url(VISION_AGG_TRADES_URL, symbol=sym, day=day_str)
         scan: AggScanResult | None = None
         try:
             agg_raw = fetcher(agg_url)
-        except Exception:
+        except _VISION_FETCH_ERRORS:
             agg_raw = None
         if agg_raw is not None:
             scan = scan_agg_trades_exogenous(

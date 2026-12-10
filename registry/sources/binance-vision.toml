@@ -22,14 +22,16 @@ revisions = "已发布的文件可能被替换；下载器按上游的 ETag 发�
 
 # 合约集合。pattern 是正则表达式，按文件夹名匹配。
 # 已下架、后来同名重新上架的合约，旧数据放在名字后面加 SETTLED 的文件夹里，算不同的合约。
+# Binance 合约与 Vision 目录均包含非 ASCII（如中文名）USDT 永续合约，因此放行 Unicode 字母/表意字符，
+# 同时继续排除带下划线的交割合约（如 BTCUSDT_240329）与历史下划线归档。
 [symbols.um-usdt-perp]
 listing = "data/futures/um/monthly/klines/"
-pattern = "^[0-9A-Z]+USDT(SETTLED)*$"
+pattern = '^(?:[0-9A-Z]|[^\W_a-z])+USDT(SETTLED)*$'
 
 # 有永续合约的币的现货交易对：名字等于合约名去掉 SETTLED，或者再去掉 1000、1M 之类的倍数前缀。
 [symbols.spot-of-perp]
 listing = "data/spot/monthly/klines/"
-pattern = "^[0-9A-Z]+USDT$"
+pattern = '^(?:[0-9A-Z]|[^\W_a-z])+USDT$'
 of = "um-usdt-perp"
 
 [[datasets]]
