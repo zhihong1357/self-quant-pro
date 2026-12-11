@@ -2,6 +2,34 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-11（PR #61，决策 0056，落实模型 B 第 39 轮方案 C：修正 `tbill_direct` 调仓成本 + 收口 H.15 三项加固）· Antigravity · 修复小账户直买国库券调仓漏费漏洞并收口全部工程尾巴，随后进入 G5 静默期
+
+**进展**
+- **PR #60（决策 0055）已合并进 `main`（`14ce9bf15a4a3ed0f8fc3e04b299a73daed32fbf`）并完成实跑与模型 B 第 39 轮真实结果复核**：
+  - `u2-base-sync`（`fed-h15`，运行 `48817269690`）与 `trial`（`T-0010`，运行 `48817704450`，`inputs_sha256 = 0d17a27c...`、`result.json` 指纹 `b8f3bfcb...`、`report.md` 指纹 `e8ca4684...`）均全绿且公开日志零行情数值；
+  - 模型 B 第 39 轮确认 `T-0010` 数据、时点与口径有效，同时抓出 `costs.py` 的 `tbill_direct` 分支漏算每期国库券持仓调整佣金与半价差的真实缺陷；所有者拍板采用**方案 C**（修补模型缺陷 + 收口第 38 轮 3 项 H.15 建议，不重跑 `T-0010`，随后进入静默期）。
+- **本 PR #61（分支 `antigravity/pr61-tbill-direct-cost-and-h15-hardening`，基于 `main@14ce9bf`，新增 [决策 0056](decisions/0056-u2-tbill-direct-rebalance-cost-and-h15-hardening.md) 并按规则 5 写明冻结文件 `config/protocol.toml`，零新增试验、零新增依赖、零改动已合并决策/`STAGE`/`src/sqp/shadow/`）落地 4 项交付**：
+  1. **修正 `tbill_direct` 调仓成本口径（`config/protocol.toml`、`src/sqp/research/costs.py`）**：
+     - `config/protocol.toml [costs.u2_ibkr_etf]` 与 `EtfCostModel` 同步新增 `tbill_direct_half_spread_bps = 0.5`；
+     - `idle_cash_period_effect` 的 `tbill_direct` 分支改为追踪整数 `$1,000` 面值手数变化 `delta_bill_usd = |bill_usd - prev_bill_usd|`（含首次建仓与清仓至 `$0`），每期变动按 `max($5, 0.002% * delta_bill_usd) + delta_bill_usd * 0.5 bps`（× `cost_multiplier`）计费，持有正仓位时另计季度滚动佣金与单边半价差，与 `tbill_etf` 口径拉齐。
+  2. **收口模型 B 第 38 轮 3 项 H.15 建议（`src/sqp/data/u2_base.py`、`registry/sources/fed-h15.toml`）**：
+     - 假日措辞更正为“近似 T+1 营业日规则，未内置联邦假日表，节假日前后可能早 1–3 天；历史段无经济前视且探索段末端安全；前向段以 `fetched_at` 为准”；
+     - `build_fed_h15` 新增 `_load_treasury_10y_reference` 与 `_check_fed_vs_treasury_10y_overlap`，若桶内已有已校验的财政部 `ust-par-yield-curve`，构建落盘前强制校验重叠 10 Yr 满足 `median <= 0.5 bps` 且 `max <= 5.0 bps`（且日期区间重叠时共同交易日不得为 0），不满足即失败不写 Parquet 且错误信息严格零市场数值；
+     - `FED_H15_USER_AGENT` 更新为 `self-quant-pro/1.0 (+https://github.com/zhihong1357/self-quant-pro)`（已实测 `federalreserve.gov` 返回 HTTP 200）。
+  3. **决策 0056 书面定调 `T-0010` 结论边界与现金管理原则**：明确 `T-0010` / `T-0009` 中 `tbill_direct` 小账户金额门槛偏乐观、暂不冻结，待未来 U2 接入真实 ETF 数据后重算；确立 `<$100k` 不留零息现金 + 带宽式短债管理原则；不重跑 `T-0010`。
+  4. **回归单测（`tests/test_costs_capacity.py`、`tests/test_u2_base.py`、`tests/test_g4_step2_studies.py`）**：
+     - 覆盖 `tbill_direct` 首次建仓、增仓、减仓、清仓至 `$0`、子 `$1,000` 漂移零交易、大账户 `0.002%` 比例缩放、2× 压力放大与 `config/protocol.toml` 字段对齐；
+     - 覆盖 `build_fed_h15` 重叠校验（通过、中位 > 0.5 bps 拒落盘、单点 > 5.0 bps 拒落盘、日期错位 0 共同日拒落盘、错误信息零数值）与礼貌 `User-Agent`。
+
+**下一步**
+- 将 **第 40 轮极小复审包（`review_package_b40_pr61_option_c.md`）** 交模型 B 核验签字；
+- 签字后所有者以 **`Create a merge commit`** 合并 PR #61（继续**不要**动谷歌云东京区 `815d69d` 影子作业）；
+- **PR #61 合并后正式进入静默期**，不再在 U2 探索段刷免费代理试验，静候 G5 运营时间节点：
+  1. **2026-12-24（马来西亚 14:00 后）**：手动跑 `g5-settlement`（`mode=rehearsal`、`start_date=2026-12-08`、`end_date=2026-12-23`、`expected_commit=a55be1dbd1eaf1565bb4534a60d40a864f7ce6e9`）；
+  2. **2026-12-31 前**：演练绿勾后开 1 行 PR 往 `registry/ledger/approvals.jsonl` 登记 `g5_settlement_commit`；
+  3. **2027-01-05**：确认每月 `data-sync` 绿勾；
+  4. **2027-01-07/08**：第一阶段正式结算并留存两份页面截图（Cloud Run 执行记录页 + GCP 12 月账单页）。
+
 ## 2026-12-11（PR #60，决策 0055，0 美元 U2 美联储 DDP H.15 1962+ 接入与 1962–2015 滞胀股债双杀压测 `T-0010`）· Antigravity · 将 U2 股债压测前推 31 年至 1962 年，直面 20 年债熊与 1970s 高通胀股债双杀
 
 **进展**

@@ -171,10 +171,11 @@ ibkr_cash_spread_annual = 0.0050      # 超出 $10,000 部分按 BM - 0.50% * mi
 ibkr_cash_full_rate_nav_usd = 100000.0
 tbill_etf_expense_ratio = 0.0009      # 如 SGOV/BIL 管理费 9 bps/年，分红按所选预扣税口径计征并计换仓佣金
 tbill_etf_half_spread_bps = 0.5
-tbill_direct_min_commission_usd = 5.0 # 直接买美国国库券每单最低 $5（0.002% 面值，每 3 个月滚动摊销，0% 预扣税）
+tbill_direct_min_commission_usd = 5.0 # 直接买美国国库券每单最低 $5（0.002% 面值，覆盖每期持仓调整与每 3 个月滚动，0% 预扣税；决策 0056）
 tbill_direct_fee_rate = 0.00002
 tbill_direct_roll_months = 3.0
 tbill_direct_min_face_usd = 1000.0    # 美债最小面值 $1,000
+tbill_direct_half_spread_bps = 0.5    # 短期国库券二级市场单边半价差（bps，决策 0056）
 
 [capacity]
 # 决策 0009 与规程第 8 节容量曲线网格与三地标定义
