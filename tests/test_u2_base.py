@@ -577,6 +577,88 @@ def test_sync_and_build_fed_h15_append_only_dedup_and_user_agent(
     assert u2_base.fed_http_get("https://www.federalreserve.gov/test.csv") == b"ok"
     req_obj, _ = captured[0]
     assert req_obj.get_header("User-agent") == u2_base.FED_H15_USER_AGENT
+    assert "https://github.com/zhihong1357/self-quant-pro" in u2_base.FED_H15_USER_AGENT
+
+
+def test_build_fed_h15_treasury_10y_overlap_guard(tmp_path: Path) -> None:
+    """Model B Round-38 §2.2: build_fed_h15 fails closed when 10 Yr diverges from US Treasury."""
+    t_sync = datetime(2026, 12, 11, 8, 0, tzinfo=UTC)
+
+    def _seed_treasury(store: storage.LocalStore) -> None:
+        ust_csv = (
+            b"Date,10 Yr\n"
+            b"01/02/2015,2.12\n"
+            b"01/05/2015,2.04\n"
+            b"01/06/2015,1.97\n"
+            b"01/07/2015,1.96\n"
+            b"01/08/2015,2.03\n"
+        )
+        store.put("raw/us-treasury/ust-par-yield-curve/2015.csv", ust_csv)
+        rep_ust = u2_base.build_us_treasury(store)
+        assert rep_ust.parts == 1 and not rep_ust.failed
+
+    # 1) Within threshold (<= 0.5 bps median, <= 5.0 bps max) -> build succeeds.
+    s_ok = storage.LocalStore(tmp_path / "ok")
+    _seed_treasury(s_ok)
+    ok_csv = _sample_fed_h15_csv(
+        [
+            "2015-01-02,0.02,2.120",
+            "2015-01-05,0.03,2.044",  # +0.4 bps
+            "2015-01-06,0.03,1.970",
+            "2015-01-07,0.03,1.960",
+            "2015-01-08,0.03,2.030",
+        ]
+    )
+    u2_base.sync_fed_h15(REPO, s_ok, fetch=lambda _u: ok_csv, now=t_sync)
+    rep_ok = u2_base.build_fed_h15(s_ok)
+    assert rep_ok.parts == 1 and not rep_ok.failed
+
+    # 2) Systematic median offset (+1.0 bps > 0.5 bps) -> build fails closed, 0 Parquet written.
+    s_med = storage.LocalStore(tmp_path / "bad_med")
+    _seed_treasury(s_med)
+    bad_med_csv = _sample_fed_h15_csv(
+        [
+            "2015-01-02,0.02,2.130",
+            "2015-01-05,0.03,2.050",
+            "2015-01-06,0.03,1.980",
+            "2015-01-07,0.03,1.970",
+            "2015-01-08,0.03,2.040",
+        ]
+    )
+    u2_base.sync_fed_h15(REPO, s_med, fetch=lambda _u: bad_med_csv, now=t_sync)
+    rep_med = u2_base.build_fed_h15(s_med)
+    assert rep_med.parts == 0 and len(rep_med.failed) == 1
+    assert "重叠校验未通过" in rep_med.failed[0]
+    assert "2.13" not in rep_med.failed[0]  # Rule 3: no raw market values in logs/errors
+    assert s_med.keys("datasets/fed-h15/") == []
+
+    # 3) Single outlier (+8.0 bps > 5.0 bps max, even though median is 0.0 bps) -> fails closed.
+    s_max = storage.LocalStore(tmp_path / "bad_max")
+    _seed_treasury(s_max)
+    bad_max_csv = _sample_fed_h15_csv(
+        [
+            "2015-01-02,0.02,2.120",
+            "2015-01-05,0.03,2.040",
+            "2015-01-06,0.03,2.050",  # +8.0 bps spike
+            "2015-01-07,0.03,1.960",
+            "2015-01-08,0.03,2.030",
+        ]
+    )
+    u2_base.sync_fed_h15(REPO, s_max, fetch=lambda _u: bad_max_csv, now=t_sync)
+    rep_max = u2_base.build_fed_h15(s_max)
+    assert rep_max.parts == 0 and len(rep_max.failed) == 1
+    assert "重叠校验未通过" in rep_max.failed[0]
+    assert s_max.keys("datasets/fed-h15/") == []
+
+    # 4) Overlapping date span with 0 common dates (date misalignment) -> fails closed.
+    s_mis = storage.LocalStore(tmp_path / "bad_dates")
+    _seed_treasury(s_mis)
+    bad_dates_csv = _sample_fed_h15_csv(["2015-01-03,0.02,2.120", "2015-01-04,0.02,2.040"])
+    u2_base.sync_fed_h15(REPO, s_mis, fetch=lambda _u: bad_dates_csv, now=t_sync)
+    rep_mis = u2_base.build_fed_h15(s_mis)
+    assert rep_mis.parts == 0 and len(rep_mis.failed) == 1
+    assert "共同交易日为 0" in rep_mis.failed[0]
+    assert s_mis.keys("datasets/fed-h15/") == []
 
 
 def test_u2_base_sync_workflow_includes_fed_h15() -> None:

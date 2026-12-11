@@ -8,7 +8,7 @@ Covers the three sources registered in decisions 0034 and 0055:
   stress testing and mechanism falsification (never mixed with live/real ETF results).
 - Federal Reserve Board DDP H.15 (`registry/sources/fed-h15.toml`, Public Domain, 1962+):
   daily constant-maturity Treasury yields back to 1962-01-02 for stagflation & rising-rate
-  bond stress testing (T+1 business-day conservative publication lag).
+  bond stress testing (approximate T+1 business-day lag in history; `fetched_at` in forward).
 
 Storage layout (strictly create-only, never overwrites existing objects):
 - Raw archives:
@@ -36,6 +36,7 @@ import io
 import json
 import math
 import re
+import statistics
 import time
 import tomllib
 import urllib.error
@@ -68,7 +69,9 @@ FED_H15_RAW_PREFIX = "raw/fed-h15/"
 FED_H15_MANIFEST_PREFIX = "manifests/fed-h15/"
 FED_H15_DATASET_PREFIX = "datasets/fed-h15/"
 
-FED_H15_USER_AGENT = "self-quant-pro/1.0"
+FED_H15_USER_AGENT = "self-quant-pro/1.0 (+https://github.com/zhihong1357/self-quant-pro)"
+FED_H15_OVERLAP_MAX_MEDIAN_BPS = 0.5
+FED_H15_OVERLAP_MAX_ABS_BPS = 5.0
 FED_H15_SERIES_MAP: dict[str, str] = {
     "RIFLGFCM01_N.B": "1 Mo",
     "RIFLGFCM03_N.B": "3 Mo",
@@ -942,11 +945,13 @@ def _fed_h15_knowable(
     seen_at: datetime | None = None,
     require_forward_seen: bool = False,
 ) -> datetime:
-    """Conservative release time for Fed H.15 daily CMT yields (T+1 business day 16:15 ET).
+    """Approximate release time for Fed H.15 daily CMT yields (T+1 business day 16:15 ET).
 
     Fed H.15 publishes prior business day yields at ~16:15 ET on the next business day
-    (Fri -> Mon 16:15 ET; Mon-Thu -> next day 16:15 ET). We add until the next UTC midnight
-    after the publication business day (giving >= 2h45m buffer in EST and >= 3h45m in EDT).
+    (Fri -> Mon 16:15 ET; Mon-Thu -> next day 16:15 ET). We advance to the next UTC midnight
+    after that weekday. Note: no U.S. federal holiday calendar is embedded, so dates around
+    holidays may be 1-3 days early; this carries no economic lookahead in history (10Y yields
+    are observable market rates on day `d`, and the exploration cutoff 2015-12-29/30/31 is safe).
     For forward observations (`d >= U2_FORWARD_START`), takes `max(rule_time, seen_at)` and
     fails closed when `require_forward_seen=True` and `seen_at is None`.
     """
@@ -1142,6 +1147,97 @@ def sync_fed_h15(
     return report
 
 
+_YEAR_PQ_KEY = re.compile(r"/(?P<year>\d{4})\.r(?P<rev>\d{2,})\.parquet$")
+
+
+def _load_treasury_10y_reference(store: Store) -> dict[date, float]:
+    """Load verified latest committed US Treasury 10 Yr yields for build-time overlap checking."""
+    prefix = f"{TREASURY_DATASET_PREFIX}ust-par-yield-curve/{VERSION}/"
+    keys = store.keys(prefix)
+    if not keys:
+        return {}
+    present = set(keys)
+    committed = {k.removesuffix(".inputs.json") for k in keys if k.endswith(".inputs.json")}
+    latest_by_year: dict[int, tuple[int, str]] = {}
+    for key in keys:
+        match = _YEAR_PQ_KEY.search(key)
+        if match is None:
+            continue
+        stem = key.removesuffix(".parquet")
+        if stem not in committed:
+            continue
+        yr = int(match.group("year"))
+        rev = int(match.group("rev"))
+        prev = latest_by_year.get(yr)
+        if prev is None or rev > prev[0]:
+            latest_by_year[yr] = (rev, key)
+
+    out: dict[date, float] = {}
+    for yr in sorted(latest_by_year):
+        pq_key = latest_by_year[yr][1]
+        sha_key = build.checksum_key(pq_key)
+        if sha_key not in present:
+            raise ValueError(f"财政部参考分块缺少校验值：{pq_key}")
+        meta = json.loads(store.get(sha_key))
+        raw = store.get(pq_key)
+        if (
+            not isinstance(meta, dict)
+            or meta.get("key") != pq_key
+            or meta.get("sha256") != hashlib.sha256(raw).hexdigest()
+        ):
+            raise ValueError(f"财政部参考分块校验失败：{pq_key}")
+        df = pl.read_parquet(io.BytesIO(raw), columns=["date", "series", "value"]).filter(
+            pl.col("series") == "10 Yr"
+        )
+        for row in df.iter_rows(named=True):
+            val = float(row["value"])
+            if math.isfinite(val):
+                out[row["date"]] = val
+    return out
+
+
+def _check_fed_vs_treasury_10y_overlap(
+    frame: pl.DataFrame,
+    ust_10y_ref: dict[date, float],
+    *,
+    max_median_bps: float = FED_H15_OVERLAP_MAX_MEDIAN_BPS,
+    max_abs_bps: float = FED_H15_OVERLAP_MAX_ABS_BPS,
+) -> None:
+    """Fail closed at build time if Fed H.15 10 Yr diverges from US Treasury 10 Yr (Decision 0056).
+
+    Error messages intentionally omit market/derived numbers (Rule 3).
+    """
+    if not ust_10y_ref:
+        return
+    fed_10y: dict[date, float] = {}
+    for row in frame.filter(pl.col("series") == "10 Yr").iter_rows(named=True):
+        val = float(row["value"])
+        if math.isfinite(val):
+            fed_10y[row["date"]] = val
+    if not fed_10y:
+        raise ValueError("美联储 H.15 缺少有效 10 Yr 观测")
+
+    fed_min, fed_max = min(fed_10y), max(fed_10y)
+    ust_min, ust_max = min(ust_10y_ref), max(ust_10y_ref)
+    if fed_max < ust_min or fed_min > ust_max:
+        return
+
+    common = sorted(set(fed_10y) & set(ust_10y_ref))
+    if not common:
+        raise ValueError(
+            "美联储 H.15 与财政部 10 Yr 日期区间重叠但共同交易日为 0，疑为日期解析错位"
+        )
+
+    abs_diffs_bps = [abs(fed_10y[d] - ust_10y_ref[d]) * 10_000.0 for d in common]
+    med_bps = statistics.median(abs_diffs_bps)
+    max_bps = max(abs_diffs_bps)
+    if med_bps > max_median_bps or max_bps > max_abs_bps:
+        raise ValueError(
+            f"美联储 H.15 与财政部 10 Yr 重叠校验未通过（重叠 {len(common)} 日，"
+            f"超出允许上限 median <= {max_median_bps} bps 且 max <= {max_abs_bps} bps）"
+        )
+
+
 def build_fed_h15(store: Store, *, room: int = 10**12) -> BuildReport:
     """Build append-only Parquet tables for all raw Fed H.15 CSV snapshots not yet materialized."""
     report = BuildReport(source="fed-h15")
@@ -1155,6 +1251,7 @@ def build_fed_h15(store: Store, *, room: int = 10**12) -> BuildReport:
     report.failed.extend(manifest_errors)
     remaining = max(0, room)
     parts_by_ds: dict[str, dict[str, dict]] = {}
+    ust_10y_ref: dict[date, float] | None = None
 
     for (dataset, asof), raw_keys in sorted(grouped.items()):
         if dataset not in parts_by_ds:
@@ -1176,6 +1273,9 @@ def build_fed_h15(store: Store, *, room: int = 10**12) -> BuildReport:
             )
             if frame.height < 1:
                 raise ValueError("解析后无有效数据行")
+            if ust_10y_ref is None:
+                ust_10y_ref = _load_treasury_10y_reference(store)
+            _check_fed_vs_treasury_10y_overlap(frame, ust_10y_ref)
             written = _write_parquet_part(
                 store,
                 dataset_prefix=FED_H15_DATASET_PREFIX,

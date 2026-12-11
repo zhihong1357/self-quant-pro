@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import math
 import random
+import tomllib
+from pathlib import Path
 
 import pytest
 
 from sqp.research import costs
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_ibkr_tiered_and_fixed_commission_and_passthrough_fees():
@@ -131,30 +135,18 @@ def test_b1_idle_cash_four_capital_points_exact_rules():
     )
     assert math.isclose(sum(sim_50k.idle_cash_returns), 0.80 * 0.035 * 0.5, rel_tol=1e-12)
 
-    # 2) tbill_direct: 0% withholding tax, $1,000 min face, quarterly $5 min commission amortized.
+    # 2) tbill_direct: 0% withholding tax, $1,000 min face, day-0 buy + 4 quarterly rolls
+    #    (each max($5, 0.002% * face) + 0.5 bps half-spread, Decision 0056).
     m_dir = costs.EtfCostModel.ibkr_pro_tiered(
         idle_cash_model="tbill_direct", dividend_withholding_tax_rate=0.30
     )
-    # $1,000 -> 1 bill ($1,000), gross 4.0% - (4 * $5 / $1,000 = 2.0%) = 2.0%/yr.
-    sim_d1k = costs.simulate_cost_adjusted_returns(
-        execs_100, m_dir, capital_usd=1_000.0, periods_per_year=252.0
-    )
-    assert math.isclose(sum(sim_d1k.idle_cash_returns), 0.04 - 0.02, rel_tol=1e-12)
-    # $3,000 -> 3 bills, gross 4.0% - (4 * $5 / $3,000) = 4.0% - 0.6667% = 3.3333%/yr.
-    sim_d3k = costs.simulate_cost_adjusted_returns(
-        execs_100, m_dir, capital_usd=3_000.0, periods_per_year=252.0
-    )
-    assert math.isclose(sum(sim_d3k.idle_cash_returns), 0.04 - (20.0 / 3_000.0), rel_tol=1e-12)
-    # $10,000 -> 10 bills, gross 4.0% - (20 / 10,000 = 0.2%) = 3.8%/yr.
-    sim_d10k = costs.simulate_cost_adjusted_returns(
-        execs_100, m_dir, capital_usd=10_000.0, periods_per_year=252.0
-    )
-    assert math.isclose(sum(sim_d10k.idle_cash_returns), 0.04 - 0.002, rel_tol=1e-12)
-    # $100,000 -> 100 bills, gross 4.0% - (20 / 100,000 = 0.02%) = 3.98%/yr.
-    sim_d100k = costs.simulate_cost_adjusted_returns(
-        execs_100, m_dir, capital_usd=100_000.0, periods_per_year=252.0
-    )
-    assert math.isclose(sum(sim_d100k.idle_cash_returns), 0.04 - 0.0002, rel_tol=1e-12)
+    for cap in (1_000.0, 3_000.0, 10_000.0, 100_000.0):
+        sim_d = costs.simulate_cost_adjusted_returns(
+            execs_100, m_dir, capital_usd=cap, periods_per_year=252.0
+        )
+        one_trade_usd = max(5.0, cap * 0.00002) + cap * 0.00005
+        expected_net = 0.04 - (5.0 * one_trade_usd) / cap  # 1 initial buy + 4 quarterly rolls
+        assert math.isclose(sum(sim_d.idle_cash_returns), expected_net, rel_tol=1e-12)
     # Sub-$1,000 idle cash ($640 on a $1,000 account at 64% idle) cannot buy a T-bill -> 0%!
     execs_64 = [
         costs.PeriodExecution(0.0, 0.36, idle_cash_weight=0.64, risk_free_return=rf_daily)
@@ -424,3 +416,112 @@ def test_b3_risk_free_idle_cash_model_is_capital_and_tax_invariant():
                 )
                 assert math.isclose(carry, idle_w * rf_t, abs_tol=1e-15)
                 assert exec_c == 0.0
+
+
+def test_tbill_direct_rebalance_charges_commission_and_spread_including_full_exit():
+    """Model B Round-39 §3 / Decision 0056: tbill_direct charges per-period lot changes + spread."""
+    proto = tomllib.loads((ROOT / "config/protocol.toml").read_text(encoding="utf-8"))
+    u2_cfg = proto["costs"]["u2_ibkr_etf"]
+    m = costs.EtfCostModel.ibkr_pro_tiered(
+        idle_cash_model="tbill_direct", dividend_withholding_tax_rate=0.30
+    )
+    assert m.tbill_direct_min_commission_usd == u2_cfg["tbill_direct_min_commission_usd"]
+    assert m.tbill_direct_fee_rate == u2_cfg["tbill_direct_fee_rate"]
+    assert m.tbill_direct_roll_months == u2_cfg["tbill_direct_roll_months"]
+    assert m.tbill_direct_min_face_usd == u2_cfg["tbill_direct_min_face_usd"]
+    assert m.tbill_direct_half_spread_bps == u2_cfg["tbill_direct_half_spread_bps"]
+
+    rf_daily = 0.04 / 252.0
+    cap_10k = 10_000.0
+    spread_rate = 0.5e-4  # 0.5 bps
+
+    # 1) Sub-$1,000 drift ($5,100 -> $5,900 -> still 5 lots = $5,000): roll only, ZERO rebalance.
+    c_hold, cost_hold = m.idle_cash_period_effect(
+        capital_usd=cap_10k,
+        idle_cash_weight=0.59,
+        prev_idle_cash_weight=0.51,
+        risk_free_return=rf_daily,
+        periods_per_year=252.0,
+    )
+    assert math.isclose(c_hold, (5_000.0 / cap_10k) * rf_daily, rel_tol=1e-12)
+    exp_roll_5k = ((5.0 + 5_000.0 * spread_rate) * 4.0 / 252.0) / cap_10k
+    assert math.isclose(cost_hold, exp_roll_5k, rel_tol=1e-12)
+
+    # 2) Lot increase ($2,000 -> $5,000, delta=$3,000): charges $5 min + 0.5 bps * $3,000 + roll.
+    _, cost_up = m.idle_cash_period_effect(
+        capital_usd=cap_10k,
+        idle_cash_weight=0.50,
+        prev_idle_cash_weight=0.20,
+        risk_free_return=rf_daily,
+        periods_per_year=252.0,
+    )
+    exp_rebal_3k = (5.0 + 3_000.0 * spread_rate) / cap_10k
+    assert math.isclose(cost_up, exp_roll_5k + exp_rebal_3k, rel_tol=1e-12)
+
+    # 3) Partial decrease ($5,000 -> $2,000, delta=$3,000): charges same rebalance fee + 2k roll.
+    _, cost_dn = m.idle_cash_period_effect(
+        capital_usd=cap_10k,
+        idle_cash_weight=0.20,
+        prev_idle_cash_weight=0.50,
+        risk_free_return=rf_daily,
+        periods_per_year=252.0,
+    )
+    exp_roll_2k = ((5.0 + 2_000.0 * spread_rate) * 4.0 / 252.0) / cap_10k
+    assert math.isclose(cost_dn, exp_roll_2k + exp_rebal_3k, rel_tol=1e-12)
+
+    # 4) Full exit to $0 ($2,000 -> $0): carry=0, roll=0, STILL charges exit fee on $2,000!
+    c_exit, cost_exit = m.idle_cash_period_effect(
+        capital_usd=cap_10k,
+        idle_cash_weight=0.05,  # $500 -> 0 lots
+        prev_idle_cash_weight=0.20,  # $2,000 -> 2 lots
+        risk_free_return=rf_daily,
+        periods_per_year=252.0,
+    )
+    assert c_exit == 0.0
+    assert math.isclose(cost_exit, (5.0 + 2_000.0 * spread_rate) / cap_10k, rel_tol=1e-12)
+
+    # 5) 2x cost multiplier doubles both rebalance and roll costs exactly.
+    _, cost_up_2x = m.idle_cash_period_effect(
+        capital_usd=cap_10k,
+        idle_cash_weight=0.50,
+        prev_idle_cash_weight=0.20,
+        risk_free_return=rf_daily,
+        periods_per_year=252.0,
+        cost_multiplier=2.0,
+    )
+    assert math.isclose(cost_up_2x, 2.0 * cost_up, rel_tol=1e-12)
+
+    # 6) Large account ($10M, 0.30 -> 0.50, delta=$2M): proportional 0.002% ($40 > $5) + 0.5 bps.
+    cap_10m = 10_000_000.0
+    _, cost_lg = m.idle_cash_period_effect(
+        capital_usd=cap_10m,
+        idle_cash_weight=0.50,
+        prev_idle_cash_weight=0.30,
+        risk_free_return=rf_daily,
+        periods_per_year=252.0,
+    )
+    exp_roll_5m = ((5_000_000.0 * 0.00002 + 5_000_000.0 * spread_rate) * 4.0 / 252.0) / cap_10m
+    exp_rebal_2m = (2_000_000.0 * 0.00002 + 2_000_000.0 * spread_rate) / cap_10m
+    assert math.isclose(cost_lg, exp_roll_5m + exp_rebal_2m, rel_tol=1e-12)
+
+    # 7) Multi-rebalance year (12 monthly swings between 40% and 70% idle) penalizes $3k heavily.
+    weights = [0.40 if (i // 21) % 2 == 0 else 0.70 for i in range(252)]
+    execs_sw = [
+        costs.PeriodExecution(
+            gross_return=0.0,
+            invested_weight=1.0 - w,
+            idle_cash_weight=w,
+            risk_free_return=rf_daily,
+        )
+        for w in weights
+    ]
+    sim_3k = costs.simulate_cost_adjusted_returns(
+        execs_sw, m, capital_usd=3_000.0, periods_per_year=252.0
+    )
+    sim_10k = costs.simulate_cost_adjusted_returns(
+        execs_sw, m, capital_usd=10_000.0, periods_per_year=252.0
+    )
+    # 12 lot adjustments ($5+ each) on $3k > 2.0%/yr total exec cost; on $10k > 0.6%/yr.
+    assert sum(sim_3k.exec_cost_returns) > 0.025
+    assert sum(sim_10k.exec_cost_returns) > 0.007
+    assert sum(sim_3k.exec_cost_returns) > sum(sim_10k.exec_cost_returns)

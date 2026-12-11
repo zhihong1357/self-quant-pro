@@ -170,7 +170,8 @@ class EtfCostModel:
       capacity curves, minimum viable capital, and personal return estimation:
       * `ibkr_cash`: first `$10,000` -> `0%`; excess -> `max(0, BM - 0.50%) * min(1, NAV / $100k)`;
       * `tbill_etf`: 0-3M T-bill ETF earning `max(0, BM - TER) * (1 - tax_rate)` minus trade costs;
-      * `tbill_direct`: direct US T-bills (`$1,000` lots, 0% NRA tax, `max($5, 0.002% * face)`/qtr);
+      * `tbill_direct`: direct US T-bills (`$1,000` lots, 0% NRA tax, `max($5, 0.002% * face)` +
+        half-spread on BOTH per-period lot adjustments `|delta_face|` and quarterly rolls);
     - `none`: idle cash earns `0%`.
 
     Note on `annual_expense_ratio`:
@@ -203,6 +204,7 @@ class EtfCostModel:
     tbill_direct_fee_rate: float = 0.00002
     tbill_direct_roll_months: float = 3.0
     tbill_direct_min_face_usd: float = 1_000.0
+    tbill_direct_half_spread_bps: float = 0.5
 
     def __post_init__(self) -> None:
         if self.commission_plan not in ("ibkr_pro_tiered", "ibkr_pro_fixed", "custom"):
@@ -244,6 +246,7 @@ class EtfCostModel:
         _check_non_negative(self.tbill_direct_fee_rate, "tbill_direct_fee_rate")
         _check_positive(self.tbill_direct_roll_months, "tbill_direct_roll_months")
         _check_positive(self.tbill_direct_min_face_usd, "tbill_direct_min_face_usd")
+        _check_non_negative(self.tbill_direct_half_spread_bps, "tbill_direct_half_spread_bps")
 
     @classmethod
     def ibkr_pro_tiered(
@@ -397,15 +400,38 @@ class EtfCostModel:
 
         # idle_cash_model == "tbill_direct"
         # Direct US Treasury bills trade in $1,000 face increments; 0% NRA withholding tax.
+        # Both per-period lot adjustments (|delta_bill_usd|, including full exits to $0) and
+        # quarterly maturity rolls incur IBKR Treasury commission + secondary-market half-spread.
         lots = math.floor(idle_usd / self.tbill_direct_min_face_usd)
         bill_usd = lots * self.tbill_direct_min_face_usd
-        if bill_usd <= 0.0:
-            return 0.0, 0.0
-        carry = (bill_usd / cap) * (max(0.0, bm_annual) / ppy)
-        rolls_per_year = 12.0 / self.tbill_direct_roll_months
-        roll_comm = max(self.tbill_direct_min_commission_usd, bill_usd * self.tbill_direct_fee_rate)
-        amort_cost_frac = ((roll_comm * rolls_per_year * mult) / ppy) / cap
-        return carry, amort_cost_frac
+        prev_idle_usd = cap * prev_w
+        prev_lots = math.floor(prev_idle_usd / self.tbill_direct_min_face_usd)
+        prev_bill_usd = prev_lots * self.tbill_direct_min_face_usd
+
+        carry = (bill_usd / cap) * (max(0.0, bm_annual) / ppy) if bill_usd > 0.0 else 0.0
+        half_spread_rate = self.tbill_direct_half_spread_bps * 1e-4
+
+        roll_cost_usd = 0.0
+        if bill_usd > 0.0:
+            rolls_per_year = 12.0 / self.tbill_direct_roll_months
+            roll_comm = max(
+                self.tbill_direct_min_commission_usd, bill_usd * self.tbill_direct_fee_rate
+            )
+            roll_spread = bill_usd * half_spread_rate
+            roll_cost_usd = ((roll_comm + roll_spread) * rolls_per_year) / ppy
+
+        rebal_cost_usd = 0.0
+        delta_bill_usd = abs(bill_usd - prev_bill_usd)
+        if delta_bill_usd > 0.0:
+            rebal_comm = max(
+                self.tbill_direct_min_commission_usd,
+                delta_bill_usd * self.tbill_direct_fee_rate,
+            )
+            rebal_spread = delta_bill_usd * half_spread_rate
+            rebal_cost_usd = rebal_comm + rebal_spread
+
+        total_cost_frac = ((roll_cost_usd + rebal_cost_usd) * mult) / cap
+        return carry, total_cost_frac
 
     def leg_cost_usd(
         self,
