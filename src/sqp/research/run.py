@@ -48,6 +48,7 @@ from sqp.data.pit import (
     consume_vault_approval,
     dataset_window_ready,
     parse_iso_utc,
+    snapshot_datasets_ready,
 )
 from sqp.research import blind, calendar, ipc, replay, sandbox, trials
 from sqp.research import verdict as verdict_mod
@@ -211,33 +212,51 @@ def _outcome(result: object) -> tuple[dict, dict, str | None, dict | None]:
 
 
 def _preflight_readiness(store: Store, params: dict, *, required: bool = False) -> None:
-    """Verify required dataset months/symbols exist in .inputs.json before consuming approval."""
+    """Verify required dataset metadata exists before writing started.json or consuming approval."""
     dataset = params.get("required_dataset")
     symbols = params.get("required_symbols")
     start_month = params.get("required_start_month")
     end_month = params.get("required_end_month")
-    if not any(v is not None for v in (dataset, symbols, start_month, end_month)):
-        if required:
+    if any(v is not None for v in (dataset, symbols, start_month, end_month)):
+        if not (
+            isinstance(dataset, str)
+            and isinstance(symbols, list)
+            and symbols
+            and all(isinstance(s, str) and s for s in symbols)
+            and isinstance(start_month, str)
+            and isinstance(end_month, str)
+        ):
             raise TrialRefused(
-                "盲复现试验卡缺少必填的 required_dataset / required_symbols / 月份前置检查参数"
+                "试验卡的 required_dataset / required_symbols / 月份前置检查参数格式不对"
             )
-        return
-    if not (
-        isinstance(dataset, str)
-        and isinstance(symbols, list)
-        and symbols
-        and all(isinstance(s, str) and s for s in symbols)
-        and isinstance(start_month, str)
-        and isinstance(end_month, str)
-    ):
+        missing = dataset_window_ready(store, dataset, symbols, start_month, end_month)
+        if missing:
+            preview = "、".join(missing[:6])
+            more = f" 等共 {len(missing)} 项" if len(missing) > 6 else ""
+            raise TrialRefused(f"数据还没到齐，本次未开始、未消耗批准：缺少 {preview}{more}")
+    elif required:
         raise TrialRefused(
-            "试验卡的 required_dataset / required_symbols / 月份前置检查参数格式不对"
+            "盲复现试验卡缺少必填的 required_dataset / required_symbols / 月份前置检查参数"
         )
-    missing = dataset_window_ready(store, dataset, symbols, start_month, end_month)
-    if missing:
-        preview = "、".join(missing[:6])
-        more = f" 等共 {len(missing)} 项" if len(missing) > 6 else ""
-        raise TrialRefused(f"数据还没到齐，本次未开始、未消耗批准：缺少 {preview}{more}")
+
+    req_snaps = params.get("required_snapshot_datasets")
+    if req_snaps is not None:
+        if not (
+            isinstance(req_snaps, list)
+            and req_snaps
+            and all(isinstance(s, str) and s for s in req_snaps)
+        ):
+            raise TrialRefused("试验卡的 required_snapshot_datasets 前置检查参数格式不对")
+        try:
+            missing_snaps = snapshot_datasets_ready(store, req_snaps)
+        except ValueError as exc:
+            raise TrialRefused(f"试验卡的 required_snapshot_datasets 参数不合法：{exc}") from None
+        if missing_snaps:
+            preview = "、".join(missing_snaps[:6])
+            more = f" 等共 {len(missing_snaps)} 项" if len(missing_snaps) > 6 else ""
+            raise TrialRefused(
+                f"数据还没到齐，本次未开始、未消耗批准：缺少快照数据集 {preview}{more}"
+            )
 
 
 def run_trial(
@@ -306,6 +325,8 @@ def run_trial(
                 raise TrialRefused("盲复现引用的继承基线不在 main 的 manifest.json 中")
             ref_bytes = blind.load_reference_bytes(ref, store, fetch=fetch)
             blind.validate_reference_bytes(trial.study, ref_bytes)
+        else:
+            _preflight_readiness(store, trial.params, required=False)
         if trial.segment == "vault":
             if trial.approval is None:
                 raise TrialRefused("读金库段必须提供 approval（批准记录的 seq）")

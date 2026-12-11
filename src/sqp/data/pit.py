@@ -71,7 +71,7 @@ _MONTH_RE = re.compile(r"^(?P<year>\d{4})-(?P<month>0[1-9]|1[0-2])$")
 _TRIAL_ID = re.compile(r"^T-\d{4,}$")
 _DATASET_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _QUALIFIED_DATASET = re.compile(
-    r"^(?P<source>us-treasury|kenneth-french)/(?P<name>[a-z0-9][a-z0-9-]{0,63})"
+    r"^(?P<source>us-treasury|kenneth-french|fed-h15)/(?P<name>[a-z0-9][a-z0-9-]{0,63})"
     r"(?:@(?P<snapshot>\d{8}))?$"
 )
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
@@ -552,6 +552,45 @@ def dataset_window_ready(
     return missing
 
 
+def snapshot_datasets_ready(
+    store: Store,
+    datasets: Sequence[str],
+) -> list[str]:
+    """Check committed snapshot metadata only (never parquet rows) for required snapshot datasets.
+
+    Accepts `<source>/<name>` (or `<source>/<name>@<YYYYMMDD>`) where `<source>` is a
+    snapshot-based U2 base source (`kenneth-french` or `fed-h15`). Returns a list of missing
+    dataset identifiers; empty means every required snapshot has a committed parquet/sha256/inputs
+    triplet ready to read.
+    """
+    missing: list[str] = []
+    for ds in datasets:
+        match = _QUALIFIED_DATASET.match(ds) if isinstance(ds, str) else None
+        if match is None or match.group("source") not in ("kenneth-french", "fed-h15"):
+            raise ValueError(f"快照数据集名称不合法：{ds!r}")
+        source = match.group("source")
+        name = match.group("name")
+        wanted_snap = match.group("snapshot")
+        prefix = f"datasets/{source}/{name}/{VERSION}/"
+        keys = store.keys(prefix)
+        present = set(keys)
+        committed = {k.removesuffix(".inputs.json") for k in keys if k.endswith(".inputs.json")}
+        ready = False
+        for key in keys:
+            sm = _SNAPSHOT_PART.search(key)
+            if sm is None:
+                continue
+            if wanted_snap is not None and sm.group("snap") != wanted_snap:
+                continue
+            stem = key.removesuffix(".parquet")
+            if stem in committed and checksum_key(key) in present:
+                ready = True
+                break
+        if not ready:
+            missing.append(ds)
+    return missing
+
+
 def _running_main_in_actions(repo_root: Path) -> bool:
     """GitHub Actions, started by a schedule or by hand on main, running main's commit.
 
@@ -984,8 +1023,8 @@ class PointInTime:
         """Rows whose knowable_time lies in [start, end]. Never anything after `end`.
 
         Supports bare Binance dataset names (`um-klines-1h`, `um-funding`) as well as
-        allowlisted U2 base sources (`us-treasury/<dataset>`, `kenneth-french/<dataset>`
-        with optional `@YYYYMMDD` snapshot pin).
+        allowlisted U2 base sources (`us-treasury/<dataset>`, `kenneth-french/<dataset>`,
+        and `fed-h15/<dataset>` with optional `@YYYYMMDD` snapshot pin).
         """
         if type(dataset) is not str:
             raise ValueError("dataset 名称不合法（仅允许小写字母、数字和连字符，1～64 字符）")

@@ -755,7 +755,9 @@ def _data_sync_u2_base(args: argparse.Namespace) -> int:
     store = factory()
     used = sum(store.sizes().values())
     room = max(0, limit - used)
-    sources = ("us-treasury", "kenneth-french") if args.source == "all" else (args.source,)
+    sources = (
+        ("us-treasury", "kenneth-french", "fed-h15") if args.source == "all" else (args.source,)
+    )
     failed = 0
     capped = 0
     for src in sources:
@@ -768,8 +770,10 @@ def _data_sync_u2_base(args: argparse.Namespace) -> int:
                 room=room,
                 dry_run=args.dry_run,
             )
-        else:
+        elif src == "kenneth-french":
             rep = u2_base.sync_kenneth_french(root, store, room=room, dry_run=args.dry_run)
+        else:
+            rep = u2_base.sync_fed_h15(root, store, room=room, dry_run=args.dry_run)
         room = max(0, room - rep.bytes_written)
         action = "计划同步" if args.dry_run else "已写入"
         print(
@@ -794,15 +798,18 @@ def _data_build_u2_base(args: argparse.Namespace) -> int:
     store = factory()
     used = sum(store.sizes().values())
     room = max(0, limit - used)
-    sources = ("us-treasury", "kenneth-french") if args.source == "all" else (args.source,)
+    sources = (
+        ("us-treasury", "kenneth-french", "fed-h15") if args.source == "all" else (args.source,)
+    )
     capped = 0
     failed = 0
     for src in sources:
-        rep = (
-            u2_base.build_us_treasury(store, room=room)
-            if src == "us-treasury"
-            else u2_base.build_kenneth_french(store, room=room)
-        )
+        if src == "us-treasury":
+            rep = u2_base.build_us_treasury(store, room=room)
+        elif src == "kenneth-french":
+            rep = u2_base.build_kenneth_french(store, room=room)
+        else:
+            rep = u2_base.build_fed_h15(store, room=room)
         room = max(0, room - rep.bytes_written)
         capped += len(rep.capped)
         failed += len(rep.failed)
@@ -1005,13 +1012,13 @@ def main(argv: list[str] | None = None) -> int:
     f.set_defaults(func=_data_profile)
     su = data_sub.add_parser(
         "sync-u2-base",
-        help="同步 U2 零成本基础源（美国财政部利率曲线与 Kenneth French 因子库，只增不改）",
+        help="同步 U2 零成本基础源（财政部利率曲线、Kenneth French 因子库与美联储 H.15，只增不改）",
     )
     su.add_argument("--repo", default=".", help="读哪个仓库的数据源登记和存储配置")
     su.add_argument("--local", help="存进这个本机目录，而不是谷歌云存储桶")
     su.add_argument(
         "--source",
-        choices=("all", "us-treasury", "kenneth-french"),
+        choices=("all", "us-treasury", "kenneth-french", "fed-h15"),
         default="all",
         help="同步哪个数据源，默认全部",
     )
@@ -1027,7 +1034,7 @@ def main(argv: list[str] | None = None) -> int:
     bu.add_argument("--local", help="用这个本机目录，而不是谷歌云存储桶")
     bu.add_argument(
         "--source",
-        choices=("all", "us-treasury", "kenneth-french"),
+        choices=("all", "us-treasury", "kenneth-french", "fed-h15"),
         default="all",
         help="整理哪个数据源，默认全部",
     )

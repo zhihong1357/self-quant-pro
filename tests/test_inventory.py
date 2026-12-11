@@ -85,9 +85,11 @@ def test_inventory_vision_tokyo_gen1_u2_and_zero_leakage(tmp_path: Path) -> None
     # 3. Gen1 Deribit GEX git bundle.
     _create_gen1_bundle_in_store(tmp_path, store)
 
-    # 4. U2 zero-cost base source artifacts.
+    # 4. U2 zero-cost base source artifacts (US Treasury + Fed H.15).
     store.put("raw/us-treasury/ust-par-yield-curve/2025.csv", b"Date,10 Yr\n01/02/2025,4.5\n")
     store.put("datasets/us-treasury/ust-par-yield-curve/v1/2025.r01.inputs.json", b"{}")
+    store.put("raw/fed-h15/h15-cmt-daily/20261211_h15_cmt_daily.csv", b"Time Period\n")
+    store.put("datasets/fed-h15/h15-cmt-daily/v1/snapshot_20261211.r01.inputs.json", b"{}")
 
     inv = inventory.inspect_bucket(
         REPO,
@@ -129,16 +131,21 @@ def test_inventory_vision_tokyo_gen1_u2_and_zero_leakage(tmp_path: Path) -> None
     assert g.unique_dates == 3
     assert g.missing_calendar_days == 1
 
-    # U2 base checks.
-    assert len(inv.u2_base) == 1
-    assert inv.u2_base[0].raw_objects == 1
-    assert inv.u2_base[0].built_buckets == 1
+    # U2 base checks (both us-treasury and fed-h15).
+    assert len(inv.u2_base) == 2
+    by_u2 = {(u.source, u.dataset): u for u in inv.u2_base}
+    assert by_u2[("us-treasury", "ust-par-yield-curve")].raw_objects == 1
+    assert by_u2[("us-treasury", "ust-par-yield-curve")].built_buckets == 1
+    assert by_u2[("fed-h15", "h15-cmt-daily")].raw_objects == 1
+    assert by_u2[("fed-h15", "h15-cmt-daily")].built_buckets == 1
 
     # Zero leakage of sentinel payload value anywhere in text or JSON output.
     rendered = inventory.format_inventory(inv)
     as_json = json.dumps(inv.to_dict())
     assert "987654321" not in rendered
     assert "987654321" not in as_json
+    assert "美联储 H.15" in rendered
+    assert "fed-h15/h15-cmt-daily" in rendered
     assert "目标月 2026-11：未到齐" in rendered
     assert "距今 36.0 小时" in rendered
     assert "缺 1 天" in rendered

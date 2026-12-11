@@ -1,23 +1,29 @@
 """Append-only sync, parsing, and Parquet table builders for zero-cost U2 base sources.
 
-Covers the two sources registered in decision 0034:
+Covers the three sources registered in decisions 0034 and 0055:
 - U.S. Department of the Treasury daily yield curves (`registry/sources/us-treasury.toml`,
   Public Domain, 1990+): used for cash/risk-free benchmarks, rate-curve slope, and macro regimes.
 - Kenneth R. French Data Library (`registry/sources/kenneth-french.toml`, 1926+ CRSP,
   inferred research use, private bucket only): used strictly for equity-only long-history
   stress testing and mechanism falsification (never mixed with live/real ETF results).
+- Federal Reserve Board DDP H.15 (`registry/sources/fed-h15.toml`, Public Domain, 1962+):
+  daily constant-maturity Treasury yields back to 1962-01-02 for stagflation & rising-rate
+  bond stress testing (T+1 business-day conservative publication lag).
 
 Storage layout (strictly create-only, never overwrites existing objects):
 - Raw archives:
   - `raw/us-treasury/<dataset>/<YYYY>.csv` (completed past years)
   - `raw/us-treasury/<dataset>/<YYYY>_asof_<YYYYMMDD>.csv` (current year snapshots)
   - `raw/kenneth-french/<dataset>/<YYYYMMDD>_<zip_filename>` (dated full-history snapshots)
+  - `raw/fed-h15/<dataset>/<YYYYMMDD>_<csv_filename>` (dated full-history snapshots)
 - Manifests:
   - `manifests/us-treasury/<timestamp>.jsonl`
   - `manifests/kenneth-french/<timestamp>.jsonl`
+  - `manifests/fed-h15/<timestamp>.jsonl`
 - Research Parquet tables (tidy long format: `date`, `series`, `value`, `knowable_time`):
   - `datasets/us-treasury/<dataset>/v1/<YYYY>.rNN.{parquet,sha256.json,inputs.json}`
   - `datasets/kenneth-french/<dataset>/v1/snapshot_<YYYYMMDD>.rNN.{parquet,sha256.json,inputs.json}`
+  - `datasets/fed-h15/<dataset>/v1/snapshot_<YYYYMMDD>.rNN.{parquet,sha256.json,inputs.json}`
 """
 
 from __future__ import annotations
@@ -25,11 +31,15 @@ from __future__ import annotations
 import calendar
 import csv
 import hashlib
+import http.client
 import io
 import json
 import math
 import re
+import time
 import tomllib
+import urllib.error
+import urllib.request
 import zipfile
 from collections import defaultdict
 from collections.abc import Callable
@@ -44,6 +54,7 @@ from sqp.storage import ObjectExists, Store
 
 TREASURY_SOURCE = "registry/sources/us-treasury.toml"
 FRENCH_SOURCE = "registry/sources/kenneth-french.toml"
+FED_H15_SOURCE = "registry/sources/fed-h15.toml"
 
 TREASURY_RAW_PREFIX = "raw/us-treasury/"
 TREASURY_MANIFEST_PREFIX = "manifests/us-treasury/"
@@ -52,6 +63,25 @@ TREASURY_DATASET_PREFIX = "datasets/us-treasury/"
 FRENCH_RAW_PREFIX = "raw/kenneth-french/"
 FRENCH_MANIFEST_PREFIX = "manifests/kenneth-french/"
 FRENCH_DATASET_PREFIX = "datasets/kenneth-french/"
+
+FED_H15_RAW_PREFIX = "raw/fed-h15/"
+FED_H15_MANIFEST_PREFIX = "manifests/fed-h15/"
+FED_H15_DATASET_PREFIX = "datasets/fed-h15/"
+
+FED_H15_USER_AGENT = "self-quant-pro/1.0"
+FED_H15_SERIES_MAP: dict[str, str] = {
+    "RIFLGFCM01_N.B": "1 Mo",
+    "RIFLGFCM03_N.B": "3 Mo",
+    "RIFLGFCM06_N.B": "6 Mo",
+    "RIFLGFCY01_N.B": "1 Yr",
+    "RIFLGFCY02_N.B": "2 Yr",
+    "RIFLGFCY03_N.B": "3 Yr",
+    "RIFLGFCY05_N.B": "5 Yr",
+    "RIFLGFCY07_N.B": "7 Yr",
+    "RIFLGFCY10_N.B": "10 Yr",
+    "RIFLGFCY20_N.B": "20 Yr",
+    "RIFLGFCY30_N.B": "30 Yr",
+}
 
 VERSION = "v1"
 MAX_UNZIPPED_BYTES = 50_000_000  # 50 MB guard against malformed or hostile ZIPs
@@ -68,10 +98,29 @@ _TREASURY_KEY = re.compile(
     r"^raw/us-treasury/(?P<dataset>[^/]+)/(?P<year>\d{4})(?:_asof_(?P<asof>\d{8}))?\.csv$"
 )
 _FRENCH_KEY = re.compile(r"^raw/kenneth-french/(?P<dataset>[^/]+)/(?P<asof>\d{8})_[^/]+\.zip$")
+_FED_H15_KEY = re.compile(r"^raw/fed-h15/(?P<dataset>[^/]+)/(?P<asof>\d{8})_[^/]+\.csv$")
 _PART_KEY = re.compile(r"/(?P<bucket>[^/]+)\.r(?P<part>\d{2,})\.(?P<ext>parquet|inputs\.json)$")
 _FRENCH_MISSING = frozenset({"-99.99", "-999", "-999.0", "-999.00", "-999.99", "-99.9"})
 
 Fetch = Callable[[str], bytes]
+
+
+def fed_http_get(url: str, *, attempts: int = 4, timeout: float = 60) -> bytes:
+    """HTTP GET with explicit User-Agent (federalreserve.gov rejects default Python-urllib)."""
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, headers={"User-Agent": FED_H15_USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            retry = exc.code == 429 or exc.code >= 500
+            if not retry or attempt == attempts - 1:
+                raise
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError):
+            if attempt == attempts - 1:
+                raise
+        time.sleep(2**attempt)
+    raise AssertionError("unreachable")
 
 
 @dataclass(frozen=True)
@@ -83,6 +132,13 @@ class TreasuryDataset:
 
 @dataclass(frozen=True)
 class FrenchDataset:
+    id: str
+    file: str
+    url: str
+
+
+@dataclass(frozen=True)
+class FedH15Dataset:
     id: str
     file: str
     url: str
@@ -132,6 +188,15 @@ def load_french_datasets(repo_root: Path) -> tuple[FrenchDataset, ...]:
     base = str(doc["ftp_base"]).rstrip("/") + "/"
     return tuple(
         FrenchDataset(id=str(ds["id"]), file=str(ds["file"]), url=base + str(ds["file"]))
+        for ds in doc["datasets"]
+    )
+
+
+def load_fed_h15_datasets(repo_root: Path) -> tuple[FedH15Dataset, ...]:
+    with (repo_root / FED_H15_SOURCE).open("rb") as f:
+        doc = tomllib.load(f)
+    return tuple(
+        FedH15Dataset(id=str(ds["id"]), file=str(ds["file"]), url=str(ds["url"]))
         for ds in doc["datasets"]
     )
 
@@ -842,6 +907,278 @@ def build_kenneth_french(store: Store, *, room: int = 10**12) -> BuildReport:
             written = _write_parquet_part(
                 store,
                 dataset_prefix=FRENCH_DATASET_PREFIX,
+                dataset=dataset,
+                bucket=bucket,
+                part_no=info["next"],
+                frame=frame,
+                input_meta=[{"key": raw_key, "sha256": sha, "bytes": len(raw_bytes)}],
+                room=remaining,
+            )
+        except Exception as exc:
+            report.failed.append(
+                f"{dataset}/{bucket} ({raw_key}): {type(exc).__name__}: {exc}"[:200]
+            )
+            continue
+
+        if written is None:
+            report.capped.append(f"{dataset}/{bucket}")
+            continue
+        info["next"] += 1
+        info["seen_inputs"].add((raw_key, sha))
+        remaining -= written
+        report.parts += 1
+        report.rows += frame.height
+        report.bytes_written += written
+
+    return report
+
+
+# --- Federal Reserve Board DDP H.15 (1962+ Public Domain daily CMT yields) ---
+
+
+def _fed_h15_knowable(
+    d: date,
+    *,
+    seen_at: datetime | None = None,
+    require_forward_seen: bool = False,
+) -> datetime:
+    """Conservative release time for Fed H.15 daily CMT yields (T+1 business day 16:15 ET).
+
+    Fed H.15 publishes prior business day yields at ~16:15 ET on the next business day
+    (Fri -> Mon 16:15 ET; Mon-Thu -> next day 16:15 ET). We add until the next UTC midnight
+    after the publication business day (giving >= 2h45m buffer in EST and >= 3h45m in EDT).
+    For forward observations (`d >= U2_FORWARD_START`), takes `max(rule_time, seen_at)` and
+    fails closed when `require_forward_seen=True` and `seen_at is None`.
+    """
+    wd = d.weekday()
+    if wd == 4:  # Friday -> Monday publication
+        pub_day = d + timedelta(days=3)
+    elif wd == 5:  # Saturday -> Monday publication
+        pub_day = d + timedelta(days=2)
+    else:
+        pub_day = d + timedelta(days=1)
+    rule_time = datetime(pub_day.year, pub_day.month, pub_day.day, tzinfo=UTC) + timedelta(days=1)
+    if d >= U2_FORWARD_START:
+        if seen_at is None:
+            if require_forward_seen:
+                raise ValueError(
+                    f"前向日期 {d.isoformat()} 缺少清单抓取时间 fetched_at（拒绝退回规则时间）"
+                )
+            return rule_time
+        return max(rule_time, seen_at.astimezone(UTC))
+    return rule_time
+
+
+def parse_fed_h15_csv(
+    raw: bytes,
+    *,
+    fetched_at: datetime | None = None,
+    require_forward_seen: bool = False,
+) -> pl.DataFrame:
+    """Parse a Federal Reserve Board DDP H.15 CMT CSV into a tidy long Polars DataFrame.
+
+    Validates the DDP metadata header (`Time Period` row, `Unit: Percent:_Per_Year`,
+    `Multiplier: 1`, and presence of 10-year CMT `RIFLGFCY10_N.B`), maps Fed series codes
+    to canonical Treasury maturity labels (`10 Yr`, `3 Mo`, etc.), skips `ND`/blank cells,
+    converts percentage points to decimal yields, and rejects conflicting duplicate cells.
+    """
+    text = raw.decode("utf-8-sig")
+    rows = list(csv.reader(io.StringIO(text)))
+    header_idx: int | None = None
+    unit_row: list[str] | None = None
+    mult_row: list[str] | None = None
+    for idx, row in enumerate(rows[:20]):
+        if not row:
+            continue
+        first = row[0].strip()
+        if first.lower().startswith("unit:"):
+            unit_row = [c.strip() for c in row]
+        elif first.lower().startswith("multiplier:"):
+            mult_row = [c.strip() for c in row]
+        elif first == "Time Period":
+            header_idx = idx
+            break
+    if header_idx is None:
+        raise ValueError("美联储 H.15 CSV 缺少 Time Period 表头")
+    if unit_row is None or mult_row is None:
+        raise ValueError("美联储 H.15 CSV 缺少 Unit 或 Multiplier 元数据行")
+
+    header = [c.strip() for c in rows[header_idx]]
+    col_specs: list[tuple[int, str]] = []
+    for col_idx in range(1, len(header)):
+        code = header[col_idx]
+        canonical = FED_H15_SERIES_MAP.get(code)
+        if canonical is None:
+            continue
+        unit_val = unit_row[col_idx] if col_idx < len(unit_row) else ""
+        if unit_val != "Percent:_Per_Year":
+            raise ValueError(f"美联储 H.15 列 {code} 单位异常：{unit_val!r}")
+        mult_val = mult_row[col_idx] if col_idx < len(mult_row) else ""
+        if mult_val != "1":
+            raise ValueError(f"美联储 H.15 列 {code} 乘数异常：{mult_val!r}")
+        col_specs.append((col_idx, canonical))
+
+    if not any(label == "10 Yr" for _, label in col_specs):
+        raise ValueError("美联储 H.15 CSV 缺少 10 年期恒定期限列 RIFLGFCY10_N.B")
+
+    dates: list[date] = []
+    series: list[str] = []
+    values: list[float] = []
+    knowables: list[datetime] = []
+
+    for row in rows[header_idx + 1 :]:
+        if not row or not row[0].strip():
+            continue
+        d = date.fromisoformat(row[0].strip())
+        kt = _fed_h15_knowable(d, seen_at=fetched_at, require_forward_seen=require_forward_seen)
+        for col_idx, canonical in col_specs:
+            if col_idx >= len(row):
+                continue
+            token = row[col_idx].strip()
+            if not token or token.upper() in {"ND", "N/A", "NA", "-"}:
+                continue
+            val = float(token)
+            if not math.isfinite(val):
+                continue
+            dates.append(d)
+            series.append(canonical)
+            values.append(val / 100.0)
+            knowables.append(kt)
+
+    if not dates:
+        return _empty_tidy_frame()
+
+    frame = pl.DataFrame(
+        {
+            "date": dates,
+            "series": series,
+            "value": values,
+            "knowable_time": pl.Series(knowables).cast(pl.Datetime("us", "UTC")),
+        }
+    )
+    return _dedup_or_raise(frame, label="美联储 H.15 CSV ")
+
+
+def sync_fed_h15(
+    repo_root: Path,
+    store: Store,
+    *,
+    fetch: Fetch = fed_http_get,
+    now: datetime | None = None,
+    room: int = 10**12,
+    dry_run: bool = False,
+) -> SyncReport:
+    """Mirror dated Federal Reserve H.15 CSV snapshots into append-only storage (validated)."""
+    ts = (now or datetime.now(UTC)).astimezone(UTC)
+    asof = ts.strftime("%Y%m%d")
+    report = SyncReport(source="fed-h15")
+
+    existing_keys = set(store.keys(FED_H15_RAW_PREFIX))
+    latest_sha = _latest_manifest_hashes(store, FED_H15_MANIFEST_PREFIX)
+    manifest_records: list[dict] = []
+    remaining = max(0, room)
+
+    for ds in load_fed_h15_datasets(repo_root):
+        key = f"{FED_H15_RAW_PREFIX}{ds.id}/{asof}_{ds.file}"
+        if key in existing_keys:
+            report.skipped_existing += 1
+            continue
+        if dry_run:
+            report.written.append(key)
+            continue
+
+        try:
+            raw = fetch(ds.url)
+        except Exception as exc:
+            report.failed.append(f"{ds.id}: {type(exc).__name__}: {exc}"[:200])
+            continue
+
+        if not raw.strip():
+            report.failed.append(f"{ds.id}: 空响应")
+            continue
+
+        try:
+            parsed = parse_fed_h15_csv(raw)
+        except Exception as exc:
+            report.failed.append(f"{ds.id}: 内容校验失败: {type(exc).__name__}: {exc}"[:200])
+            continue
+        if parsed.height < 1:
+            report.failed.append(f"{ds.id}: 内容校验失败: CSV 无有效数据行")
+            continue
+
+        sha = hashlib.sha256(raw).hexdigest()
+        if latest_sha.get(ds.id) == sha:
+            report.skipped_unchanged += 1
+            continue
+
+        if len(raw) > remaining:
+            report.capped.append(key)
+            continue
+
+        try:
+            store.put(key, raw, content_type="text/csv")
+        except ObjectExists:
+            report.skipped_existing += 1
+            continue
+
+        remaining -= len(raw)
+        report.bytes_written += len(raw)
+        report.written.append(key)
+        latest_sha[ds.id] = sha
+        manifest_records.append(
+            {
+                "key": key,
+                "dataset": ds.id,
+                "tag": ds.id,
+                "bytes": len(raw),
+                "sha256": sha,
+                "url": ds.url,
+                "fetched_at": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        )
+
+    if not dry_run and manifest_records:
+        report.manifest = _write_manifest(store, FED_H15_MANIFEST_PREFIX, manifest_records, ts)
+    return report
+
+
+def build_fed_h15(store: Store, *, room: int = 10**12) -> BuildReport:
+    """Build append-only Parquet tables for all raw Fed H.15 CSV snapshots not yet materialized."""
+    report = BuildReport(source="fed-h15")
+    grouped: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for key in sorted(store.keys(FED_H15_RAW_PREFIX)):
+        match = _FED_H15_KEY.match(key)
+        if match:
+            grouped[(match["dataset"], match["asof"])].append(key)
+
+    fetched_by_key, manifest_errors = _manifest_fetched_at(store, FED_H15_MANIFEST_PREFIX)
+    report.failed.extend(manifest_errors)
+    remaining = max(0, room)
+    parts_by_ds: dict[str, dict[str, dict]] = {}
+
+    for (dataset, asof), raw_keys in sorted(grouped.items()):
+        if dataset not in parts_by_ds:
+            parts_by_ds[dataset] = _existing_parts(store, FED_H15_DATASET_PREFIX, dataset)
+        bucket = f"snapshot_{asof}"
+        info = parts_by_ds[dataset][bucket]
+
+        raw_key = raw_keys[-1]
+        try:
+            raw_bytes = store.get(raw_key)
+            sha = hashlib.sha256(raw_bytes).hexdigest()
+            if (raw_key, sha) in info["seen_inputs"]:
+                continue
+
+            frame = parse_fed_h15_csv(
+                raw_bytes,
+                fetched_at=fetched_by_key.get(raw_key),
+                require_forward_seen=True,
+            )
+            if frame.height < 1:
+                raise ValueError("解析后无有效数据行")
+            written = _write_parquet_part(
+                store,
+                dataset_prefix=FED_H15_DATASET_PREFIX,
                 dataset=dataset,
                 bucket=bucket,
                 part_no=info["next"],
