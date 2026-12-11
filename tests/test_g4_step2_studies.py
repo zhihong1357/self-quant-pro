@@ -19,9 +19,9 @@ import pytest
 
 from sqp import ledger
 from sqp.data.build import checksum_key
-from sqp.data.pit import AccessRefused, IntegrityError, PointInTime
-from sqp.research import calendar, engine, model, run, trials
-from sqp.research.studies import h0009_capacity_admission, u2_proxy_stress
+from sqp.data.pit import AccessRefused, IntegrityError, PointInTime, snapshot_datasets_ready
+from sqp.research import calendar, engine, ipc, model, run, trials
+from sqp.research.studies import h0009_capacity_admission, u2_proxy_stress, u2_stagflation_stress
 from sqp.storage import LocalStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,7 +76,11 @@ def _init_mini_repo(tmp_path: Path) -> Path:
     shutil.copy(ROOT / "registry/hypotheses/H-0009.toml", repo / "registry/hypotheses/H-0009.toml")
     shutil.copy(ROOT / "registry/hypotheses/H-0011.toml", repo / "registry/hypotheses/H-0011.toml")
     shutil.copy(ROOT / "registry/inherited/trials.json", repo / "registry/inherited/trials.json")
-    for study_file in ("h0009_capacity_admission.py", "u2_proxy_stress.py"):
+    for study_file in (
+        "h0009_capacity_admission.py",
+        "u2_proxy_stress.py",
+        "u2_stagflation_stress.py",
+    ):
         shutil.copy(
             ROOT / "src/sqp/research/studies" / study_file,
             repo / "src/sqp/research/studies" / study_file,
@@ -843,3 +847,330 @@ def test_registered_t0008_and_t0009_match_frozen_protocol_and_t0006() -> None:
         t9.params["proxy_annual_expense_ratio"]
         == proto["costs"]["u2_ibkr_etf"]["proxy_annual_expense_ratio"]
     )
+
+
+def test_fed_h15_pit_ipc_isolation_and_preflight_prevents_trial_burn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fed H.15 PIT/IPC enforces U2-only isolation and preflight blocks before started.json."""
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+
+    assert ipc._DATASET_RE.fullmatch("fed-h15/h15-cmt-daily") is not None
+    assert ipc._DATASET_RE.fullmatch("fed-h15/h15-cmt-daily@20261211") is not None
+    assert ipc._DATASET_RE.fullmatch("fed-h15/../escape") is None
+
+    repo = _init_mini_repo(tmp_path)
+    store = LocalStore(tmp_path / "lake_h15_guard")
+    _populate_u2_store(store, start_year=2013, end_year=2016)
+
+    # Register a U2 exploration trial requiring fed-h15/h15-cmt-daily BEFORE it exists in store.
+    params = {
+        "capital_grid_usd": [1000.0, 10000.0],
+        "end": "2015-12-31T23:59:59+00:00",
+        "required_snapshot_datasets": [
+            "fed-h15/h15-cmt-daily",
+            "kenneth-french/ff-us-factors-daily",
+        ],
+        "tax_rates": [0.0, 0.3],
+    }
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-0011",
+            "study": "u2_stagflation_stress",
+            "segment": "exploration",
+            "params": params,
+            "note": "preflight guard test",
+        },
+    )
+    _merge(repo, "register T-0001 requiring fed-h15")
+
+    assert snapshot_datasets_ready(store, ["fed-h15/h15-cmt-daily"]) == ["fed-h15/h15-cmt-daily"]
+    with pytest.raises(run.TrialRefused, match="缺少快照数据集 fed-h15/h15-cmt-daily"):
+        run.run_trial(repo, store, "T-0001", isolation="subprocess")
+    # Critical: started.json MUST NOT exist so the trial card is NOT burned!
+    assert not store.exists(run.started_key("T-0001"))
+
+    # Partial snapshot missing .inputs.json / .sha256.json MUST still be treated as not ready.
+    h15_df = pl.DataFrame(
+        {
+            "date": [date(2015, 12, 29), date(2016, 1, 4)],
+            "series": ["10 Yr", "10 Yr"],
+            "value": [0.0232, 0.0225],
+            "knowable_time": pl.Series(
+                [datetime(2015, 12, 31, 0, 0, tzinfo=UTC), datetime(2016, 1, 6, 0, 0, tzinfo=UTC)]
+            ).cast(pl.Datetime("us", "UTC")),
+        }
+    )
+    buf = io.BytesIO()
+    h15_df.write_parquet(buf)
+    store.put("datasets/fed-h15/h15-cmt-daily/v1/snapshot_20261211.r01.parquet", buf.getvalue())
+    assert snapshot_datasets_ready(store, ["fed-h15/h15-cmt-daily"]) == ["fed-h15/h15-cmt-daily"]
+
+    # Once committed triplet is written, snapshot_datasets_ready passes and PIT enforces U2-only.
+    _put_part(
+        store,
+        "datasets/fed-h15/h15-cmt-daily/v1/snapshot_20261212.r01.parquet",
+        h15_df,
+        "raw/fed-h15/20261212.csv",
+    )
+    assert snapshot_datasets_ready(store, ["fed-h15/h15-cmt-daily"]) == []
+    assert snapshot_datasets_ready(store, ["fed-h15/h15-cmt-daily@20261212"]) == []
+    assert snapshot_datasets_ready(store, ["fed-h15/h15-cmt-daily@20261299"]) == [
+        "fed-h15/h15-cmt-daily@20261299"
+    ]
+
+    pit_u2 = PointInTime(repo, store, universe="U2")
+    end_exp = datetime(2015, 12, 31, 23, 59, 59, tzinfo=UTC)
+    got = pit_u2.table("fed-h15/h15-cmt-daily", end=end_exp)
+    assert got["date"].to_list() == [date(2015, 12, 29)]  # 2016 row strictly filtered out!
+
+    pit_u1 = PointInTime(repo, store, universe="U1")
+    with pytest.raises(AccessRefused, match="仅限研究宇宙 U2"):
+        pit_u1.table("fed-h15/h15-cmt-daily", end=datetime(2023, 12, 31, tzinfo=UTC))
+    with pytest.raises(AccessRefused):
+        pit_u2.table("fed-h15/h15-cmt-daily", end=datetime(2016, 2, 1, tzinfo=UTC))
+
+
+def _populate_1962_2016_stagflation_store(store: LocalStore) -> tuple[list[date], list[date]]:
+    """Build synthetic 1962-2016 U2 tables with a secular 1962-1981 rising-rate bond bear market."""
+    rng = random.Random(20261211)
+    all_dates: list[date] = []
+    cur = date(1962, 1, 2)
+    while cur <= date(2016, 6, 30):
+        if calendar.is_trading_day("nyse_trading_days", cur):
+            all_dates.append(cur)
+        cur += timedelta(days=1)
+
+    ff_rows: list[tuple[date, str, float, datetime]] = []
+    fed_rows: list[tuple[date, str, float, datetime]] = []
+    ust_by_year: dict[int, list[tuple[date, str, float, datetime]]] = {}
+
+    y10 = 0.040
+    y3m = 0.030
+    for idx, d in enumerate(all_dates):
+        # Secular rising rates 1962-1981 (4% -> 14%), secular falling rates 1982-2015 (14% -> 2%).
+        if d <= date(1981, 9, 30):
+            y10 = max(0.03, min(0.155, y10 + 0.000022 + rng.gauss(0.0, 0.00035)))
+            y3m = max(0.02, min(0.160, y3m + 0.000024 + rng.gauss(0.0, 0.00020)))
+        else:
+            y10 = max(0.015, min(0.155, y10 - 0.000015 + rng.gauss(0.0, 0.00035)))
+            y3m = max(0.001, min(0.150, y3m - 0.000018 + rng.gauss(0.0, 0.00015)))
+
+        # Equity: 1973-1974 crash, choppy 1979-1982, 1982-1999 bull, 2000-2002 / 2008 dips.
+        if date(1973, 1, 1) <= d <= date(1974, 12, 31):
+            eq_drift = -0.0011
+        elif date(1979, 1, 1) <= d <= date(1982, 8, 31):
+            eq_drift = -0.0002 if (idx % 120) < 60 else 0.0003
+        else:
+            eq_drift = 0.00045 if (idx % 400) < 300 else -0.00045
+        mkt_rf = eq_drift + rng.gauss(0.0, 0.009)
+        rf_d = max(0.0, y3m) / 252.0
+
+        # Kenneth French knowable_time: end of following month.
+        ny, nm = (d.year + 1, 1) if d.month == 12 else (d.year, d.month + 1)
+        next_next = date(ny + (1 if nm == 12 else 0), 1 if nm == 12 else nm + 1, 1)
+        last_dom = next_next - timedelta(days=1)
+        kt_ff = datetime(last_dom.year, last_dom.month, last_dom.day, 23, 59, 59, tzinfo=UTC)
+        ff_rows.append((d, "Mkt-RF", mkt_rf, kt_ff))
+        ff_rows.append((d, "RF", rf_d, kt_ff))
+
+        # Fed H.15 conservative T+1 business day -> next UTC midnight.
+        pub_d = d + timedelta(days=3 if d.weekday() == 4 else 1)
+        kt_fed = datetime(pub_d.year, pub_d.month, pub_d.day, tzinfo=UTC) + timedelta(days=1)
+        fed_rows.append((d, "10 Yr", y10, kt_fed))
+        if d >= date(1981, 9, 1):
+            fed_rows.append((d, "3 Mo", y3m, kt_fed))
+
+        # US Treasury 1990+ (matches Fed H.15 10 Yr within <= 1 bp).
+        if d.year >= 1990:
+            kt_ust = datetime(d.year, d.month, d.day, tzinfo=UTC) + timedelta(days=1)
+            ust_by_year.setdefault(d.year, []).append((d, "3 Mo", y3m, kt_ust))
+            ust_by_year[d.year].append((d, "10 Yr", y10 + 0.00005, kt_ust))
+
+    ff_df = pl.DataFrame(
+        {
+            "date": [r[0] for r in ff_rows],
+            "series": [r[1] for r in ff_rows],
+            "value": [r[2] for r in ff_rows],
+            "knowable_time": pl.Series([r[3] for r in ff_rows]).cast(pl.Datetime("us", "UTC")),
+        }
+    )
+    fed_df = pl.DataFrame(
+        {
+            "date": [r[0] for r in fed_rows],
+            "series": [r[1] for r in fed_rows],
+            "value": [r[2] for r in fed_rows],
+            "knowable_time": pl.Series([r[3] for r in fed_rows]).cast(pl.Datetime("us", "UTC")),
+        }
+    )
+    _put_part(
+        store,
+        "datasets/kenneth-french/ff-us-factors-daily/v1/snapshot_20261211.r01.parquet",
+        ff_df,
+        "raw/kenneth-french/20261211.zip",
+    )
+    _put_part(
+        store,
+        "datasets/fed-h15/h15-cmt-daily/v1/snapshot_20261211.r01.parquet",
+        fed_df,
+        "raw/fed-h15/20261211.csv",
+    )
+    for yr, rows in ust_by_year.items():
+        df_y = pl.DataFrame(
+            {
+                "date": [r[0] for r in rows],
+                "series": [r[1] for r in rows],
+                "value": [r[2] for r in rows],
+                "knowable_time": pl.Series([r[3] for r in rows]).cast(pl.Datetime("us", "UTC")),
+            }
+        )
+        _put_part(
+            store,
+            f"datasets/us-treasury/ust-par-yield-curve/v1/{yr}.r01.parquet",
+            df_y,
+            f"raw/us-treasury/{yr}.csv",
+        )
+    exp_dates_93 = [d for d in all_dates if date(1993, 1, 29) <= d <= date(2015, 11, 30)]
+    return all_dates, exp_dates_93
+
+
+def test_t0010_u2_stagflation_stress_end_to_end_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-0010 (`u2_stagflation_stress`): 54-yr subprocess run, overlap, 8 regimes & tax stress."""
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    repo = _init_mini_repo(tmp_path)
+    store = LocalStore(tmp_path / "lake_u2_1962")
+    _, exp_dates_93 = _populate_1962_2016_stagflation_store(store)
+
+    params = {
+        "base_dividend_yield_annual": 0.025,
+        "capital_grid_usd": [1000.0, 10000.0, 100000.0, 1000000.0],
+        "end": "2015-12-31T23:59:59+00:00",
+        "ewc_nu": 12,
+        "fed_h15_dataset": "fed-h15/h15-cmt-daily",
+        "ff_factors_dataset": "kenneth-french/ff-us-factors-daily",
+        "proxy_annual_expense_ratio": 0.001,
+        "required_snapshot_datasets": [
+            "fed-h15/h15-cmt-daily",
+            "kenneth-french/ff-us-factors-daily",
+        ],
+        "stagflation_dividend_yield_annual": 0.06,
+        "start_date": "1962-01-02",
+        "stressed_cost_multiplier": 2.0,
+        "tax_rates": [0.0, 0.3],
+        "u2_1993_start": "1993-01-29",
+        "unified_one_way_cost_rate": 0.0005,
+        "ust_dataset": "us-treasury/ust-par-yield-curve",
+    }
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-0011",
+            "study": "u2_stagflation_stress",
+            "segment": "exploration",
+            "tests": 1,
+            "params": params,
+            "note": "synthetic T-0010 1962-2015 stagflation stress test",
+        },
+    )
+    _merge(repo, "register T-0001 u2_stagflation_stress")
+
+    done = run.run_trial(repo, store, "T-0001", isolation="subprocess")
+    assert done.trial == "T-0001"
+    report_md = store.get("derived/trials/T-0001/report.md").decode("utf-8")
+    assert "【严格代理口径·非真实 ETF】" in report_md
+    assert "1962–1981 利率单边上行期" in report_md
+    assert "1968–1982 滞胀期" in report_md
+
+    res_doc = json.loads(store.get("derived/trials/T-0001/result.json"))
+    assert res_doc.get("verdict") is None
+    m = res_doc["metrics"]
+    assert m["proxy_only_not_real_etf"] is True
+    assert m["segment"] == "exploration"
+    assert m["full_date_range"][0] == "1962-01-02"
+    # Strictly inside U2 exploration (zero 2016 peek).
+    assert m["full_date_range"][1] <= "2015-11-30"
+
+    # 1990-2015 Fed H.15 vs US Treasury 10 Yr overlap audit (~0.5 bps planted diff).
+    ov = m["fed_h15_vs_ust_10y_overlap"]
+    assert ov["overlap_days"] > 6000
+    assert ov["median_abs_diff_bps"] == pytest.approx(0.5, abs=0.05)
+    assert ov["correlation"] > 0.9999
+
+    # All 8 macro regimes populated with unified, standalone sleeves, benchmarks, and weights.
+    expected_regimes = {label for label, _, _ in u2_stagflation_stress.REGIME_WINDOWS}
+    assert set(m["regime_matrix"]) == expected_regimes
+    for label in expected_regimes:
+        reg = m["regime_matrix"][label]
+        assert set(reg) == {
+            "tsmom_stock_bond_unified",
+            "tsmom_equity_sleeve",
+            "tsmom_10y_bond_sleeve",
+            "buy_and_hold_60_40",
+            "buy_and_hold_equity",
+            "buy_and_hold_10y_bond",
+            "tsmom_sleeve_weights",
+        }
+        assert reg["tsmom_stock_bond_unified"]["periods"] >= 200
+        assert reg["tsmom_stock_bond_unified"]["max_drawdown"] is not None
+        assert reg["tsmom_10y_bond_sleeve"]["max_drawdown"] is not None
+
+    # Both RF cross-checks populated and 1993-2015 matches runner calendar bit-for-bit!
+    assert m["rf_crosscheck_1982_2015"]["periods"] > 8000
+    rf93 = m["rf_crosscheck_1993_2015_official_cmt"]
+    ucard = tomllib.loads((repo / "registry/universes/U2.toml").read_text(encoding="utf-8"))
+    rf_direct = calendar.compute_risk_free_returns(
+        store,
+        calendar.parse_universe_risk_free(ucard),
+        calendar_id="nyse_trading_days",
+        frequency="daily",
+        segment_start=date(1993, 1, 29),
+        return_dates=exp_dates_93,
+    )
+    assert rf93["risk_free_sha256"] == model.hash_risk_free_series(exp_dates_93, rf_direct.returns)
+    assert rf93["rf_inputs_sha256"] == rf_direct.rf_inputs_sha256
+
+    # Dual-tax base (2.5%) vs stagflation high-yield (6.0%): higher yield -> higher 30% drag.
+    base_30 = m["capacity_suites_1962_2015"]["base_yield_2_5pct"]["tax_30pct"]["curves"][
+        "ibkr_cash"
+    ]["points"][1]
+    hi_30 = m["capacity_suites_1962_2015"]["high_yield_stress_6_0pct"]["tax_30pct"]["curves"][
+        "ibkr_cash"
+    ]["points"][1]
+    assert hi_30["avg_annual_holding_drag"] > base_30["avg_annual_holding_drag"]
+
+    # Attempting to read past U2 exploration (2015-12-31) fails closed!
+    with pytest.raises(ValueError, match="严禁读取 U2 探索段"):
+        u2_stagflation_stress.run(
+            PointInTime(repo, store, universe="U2"),
+            dict(params, end="2016-06-01T00:00:00+00:00"),
+        )
+
+
+def test_registered_t0010_matches_frozen_protocol_and_preflight_guard() -> None:
+    """Verify real ledger card T-0010 aligns with config/protocol.toml and protects against burn."""
+    proto = tomllib.loads((ROOT / "config/protocol.toml").read_text(encoding="utf-8"))
+    cards = {t.id: t for t in trials.parse((ROOT / trials.TRIALS).read_text(encoding="utf-8"))}
+    t10 = cards["T-0010"]
+    assert t10.hypothesis == "H-0011"
+    assert t10.segment == "exploration"
+    assert t10.study == "u2_stagflation_stress"
+    assert t10.params["end"] <= "2015-12-31T23:59:59+00:00"
+    assert t10.params["capital_grid_usd"] == proto["capacity"]["capital_grid_usd"]
+    assert (
+        t10.params["tax_rates"] == proto["costs"]["u2_ibkr_etf"]["dividend_withholding_tax_regimes"]
+    )
+    assert (
+        t10.params["proxy_annual_expense_ratio"]
+        == proto["costs"]["u2_ibkr_etf"]["proxy_annual_expense_ratio"]
+    )
+    assert "fed-h15/h15-cmt-daily" in t10.params["required_snapshot_datasets"]
+    assert "kenneth-french/ff-us-factors-daily" in t10.params["required_snapshot_datasets"]

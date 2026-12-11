@@ -75,7 +75,8 @@ ERROR_CODES = frozenset(
 _DATASET_RE = re.compile(
     r"^(?:[a-z0-9][a-z0-9-]{0,63}"
     r"|us-treasury/[a-z0-9][a-z0-9-]{0,63}"
-    r"|kenneth-french/[a-z0-9][a-z0-9-]{0,63}(?:@\d{8})?)$"
+    r"|kenneth-french/[a-z0-9][a-z0-9-]{0,63}(?:@\d{8})?"
+    r"|fed-h15/[a-z0-9][a-z0-9-]{0,63}(?:@\d{8})?)$"
 )
 _COLUMN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")

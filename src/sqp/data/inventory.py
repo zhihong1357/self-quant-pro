@@ -38,11 +38,15 @@ _U2_TREASURY_RAW = re.compile(
     r"^raw/us-treasury/(?P<dataset>[^/]+)/(?P<year>\d{4})(?:_asof_\d{8})?\.csv$"
 )
 _U2_FRENCH_RAW = re.compile(r"^raw/kenneth-french/(?P<dataset>[^/]+)/(?P<asof>\d{8})_[^/]+\.zip$")
+_U2_FED_H15_RAW = re.compile(r"^raw/fed-h15/(?P<dataset>[^/]+)/(?P<asof>\d{8})_[^/]+\.csv$")
 _U2_TREASURY_DS = re.compile(
     r"^datasets/us-treasury/(?P<dataset>[^/]+)/v\d+/(?P<year>\d{4})\.r\d{2,}\.inputs\.json$"
 )
 _U2_FRENCH_DS = re.compile(
     r"^datasets/kenneth-french/(?P<dataset>[^/]+)/v\d+/snapshot_(?P<asof>\d{8})\.r\d{2,}\.inputs\.json$"
+)
+_U2_FED_H15_DS = re.compile(
+    r"^datasets/fed-h15/(?P<dataset>[^/]+)/v\d+/snapshot_(?P<asof>\d{8})\.r\d{2,}\.inputs\.json$"
 )
 _GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 
@@ -398,6 +402,12 @@ def _u2_base_coverage(sizes: dict[str, int]) -> tuple[U2BaseCoverage, ...]:
             raw_counts[k] += 1
             tags[k].add(mf["asof"])
             continue
+        mh = _U2_FED_H15_RAW.match(key)
+        if mh:
+            k = ("fed-h15", mh["dataset"])
+            raw_counts[k] += 1
+            tags[k].add(mh["asof"])
+            continue
         mdt = _U2_TREASURY_DS.match(key)
         if mdt:
             built_buckets[("us-treasury", mdt["dataset"])].add(mdt["year"])
@@ -405,6 +415,10 @@ def _u2_base_coverage(sizes: dict[str, int]) -> tuple[U2BaseCoverage, ...]:
         mdf = _U2_FRENCH_DS.match(key)
         if mdf:
             built_buckets[("kenneth-french", mdf["dataset"])].add(mdf["asof"])
+            continue
+        mdh = _U2_FED_H15_DS.match(key)
+        if mdh:
+            built_buckets[("fed-h15", mdh["dataset"])].add(mdh["asof"])
 
     keys = sorted(set(raw_counts) | set(built_buckets))
     out: list[U2BaseCoverage] = []
@@ -515,7 +529,7 @@ def format_inventory(inv: BucketInventory) -> str:
             f"最新提交 {g.latest_tip_time or '未知'}{stale}{date_info}"
         )
 
-    lines.append("\n[4] U2 零成本基础源（财政部 / Kenneth French）")
+    lines.append("\n[4] U2 零成本基础源（财政部 / Kenneth French / 美联储 H.15）")
     if not inv.u2_base:
         lines.append("  （尚未同步）")
     for u in inv.u2_base:

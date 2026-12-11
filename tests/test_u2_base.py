@@ -408,6 +408,181 @@ def test_cli_sync_u2_base_dry_run_and_build_empty(
     out = capsys.readouterr().out
     assert "[us-treasury] 计划同步 6 个对象" in out
     assert "[kenneth-french] 计划同步 5 个对象" in out
+    assert "[fed-h15] 计划同步 1 个对象" in out
 
     rc2 = cli.main(["data", "build-u2-base", "--local", str(tmp_path), "--source", "all"])
     assert rc2 == 0
+
+
+def _sample_fed_h15_csv(body_lines: list[str]) -> bytes:
+    header = [
+        '"Series Description","Market yield 3M CMT","Market yield 10Y CMT"',
+        "Unit:,Percent:_Per_Year,Percent:_Per_Year",
+        "Multiplier:,1,1",
+        "Currency:,NA,NA",
+        "Unique Identifier:,H15/H15/RIFLGFCM03_N.B,H15/H15/RIFLGFCY10_N.B",
+        "Time Period,RIFLGFCM03_N.B,RIFLGFCY10_N.B",
+    ]
+    return ("\n".join(header + body_lines) + "\n").encode("utf-8")
+
+
+def test_parse_fed_h15_csv_metadata_lag_and_validation() -> None:
+    raw = _sample_fed_h15_csv(
+        [
+            "1962-01-02,ND,4.06",
+            "1979-10-05,ND,9.62",  # Friday -> Monday pub -> Tuesday 00:00Z
+            "2015-12-29,0.23,2.32",  # Tue -> Wed pub -> 2015-12-31 00:00Z (in exploration)
+            "2015-12-30,0.21,2.31",  # Wed -> Thu pub -> 2016-01-01 00:00Z (outside)
+            "2015-12-31,0.16,2.27",  # Thu -> 2016-01-02 00:00Z (outside exploration)
+            "2015-12-29,0.230,2.320",  # Identical duplicate -> deduped cleanly
+        ]
+    )
+    df = u2_base.parse_fed_h15_csv(raw)
+    assert df.columns == ["date", "series", "value", "knowable_time"]
+    # 1962-01-02 (1) + 1979-10-05 (1) + 2015-12-29 (2) + 2015-12-30 (2) + 2015-12-31 (2) = 8 rows.
+    assert df.height == 8
+
+    row_62 = df.filter((pl.col("date") == date(1962, 1, 2)) & (pl.col("series") == "10 Yr"))
+    assert row_62["value"].item() == pytest.approx(0.0406, abs=1e-12)
+    assert row_62["knowable_time"].item() == datetime(1962, 1, 4, 0, 0, tzinfo=UTC)
+
+    row_fri = df.filter((pl.col("date") == date(1979, 10, 5)) & (pl.col("series") == "10 Yr"))
+    assert row_fri["knowable_time"].item() == datetime(1979, 10, 9, 0, 0, tzinfo=UTC)
+
+    # Boundary: 2015-12-29 <= 2015-12-31T23:59:59Z, while 2015-12-30 & 12-31 are >= 2016-01-01.
+    exp_limit = datetime(2015, 12, 31, 23, 59, 59, tzinfo=UTC)
+    kt_29 = df.filter((pl.col("date") == date(2015, 12, 29)) & (pl.col("series") == "10 Yr"))[
+        "knowable_time"
+    ].item()
+    kt_30 = df.filter((pl.col("date") == date(2015, 12, 30)) & (pl.col("series") == "10 Yr"))[
+        "knowable_time"
+    ].item()
+    kt_31 = df.filter((pl.col("date") == date(2015, 12, 31)) & (pl.col("series") == "10 Yr"))[
+        "knowable_time"
+    ].item()
+    assert kt_29 <= exp_limit
+    assert kt_30 > exp_limit
+    assert kt_31 > exp_limit
+
+    # Forward date >= 2026-12-01 takes max(rule_time, fetched_at) and fails closed if missing.
+    fwd_raw = _sample_fed_h15_csv(["2026-12-09,4.25,4.15"])
+    seen = datetime(2026, 12, 11, 8, 5, tzinfo=UTC)
+    df_fwd = u2_base.parse_fed_h15_csv(fwd_raw, fetched_at=seen, require_forward_seen=True)
+    assert df_fwd["knowable_time"].unique().to_list() == [seen]
+    with pytest.raises(ValueError, match="缺少清单抓取时间"):
+        u2_base.parse_fed_h15_csv(fwd_raw, fetched_at=None, require_forward_seen=True)
+
+    # Validation failures: missing header, unit/mult, bad unit/mult, missing 10 Yr, conflict.
+    with pytest.raises(ValueError, match="Time Period"):
+        u2_base.parse_fed_h15_csv(b"<html>403 Forbidden</html>")
+    with pytest.raises(ValueError, match="Unit 或 Multiplier"):
+        u2_base.parse_fed_h15_csv(b"Time Period,RIFLGFCY10_N.B\n1962-01-02,4.06\n")
+    with pytest.raises(ValueError, match="单位异常"):
+        u2_base.parse_fed_h15_csv(
+            b"Unit:,Basis_Points\nMultiplier:,1\nTime Period,RIFLGFCY10_N.B\n1962-01-02,406\n"
+        )
+    with pytest.raises(ValueError, match="乘数异常"):
+        u2_base.parse_fed_h15_csv(
+            b"Unit:,Percent:_Per_Year\nMultiplier:,100\n"
+            b"Time Period,RIFLGFCY10_N.B\n1962-01-02,4.06\n"
+        )
+    with pytest.raises(ValueError, match=r"RIFLGFCY10_N\.B"):
+        u2_base.parse_fed_h15_csv(
+            b"Unit:,Percent:_Per_Year\nMultiplier:,1\nTime Period,RIFLGFCM03_N.B\n1982-01-04,11.5\n"
+        )
+    conflict_raw = _sample_fed_h15_csv(["1962-01-02,ND,4.06", "1962-01-02,ND,4.25"])
+    with pytest.raises(ValueError, match="冲突值"):
+        u2_base.parse_fed_h15_csv(conflict_raw)
+
+
+def test_sync_and_build_fed_h15_append_only_dedup_and_user_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = storage.LocalStore(tmp_path)
+    t1 = datetime(2026, 12, 11, 8, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 12, 8, 0, tzinfo=UTC)
+    t3 = datetime(2026, 12, 13, 8, 0, tzinfo=UTC)
+
+    # Bad HTML response and empty-row CSV must be rejected BEFORE putting anything into store.
+    bad = u2_base.sync_fed_h15(REPO, store, fetch=lambda _u: b"<html>403</html>", now=t1)
+    assert bad.written == [] and len(bad.failed) == 1
+    assert store.keys("raw/fed-h15/") == []
+
+    empty_csv = _sample_fed_h15_csv(["1962-01-02,ND,ND"])
+    bad_empty = u2_base.sync_fed_h15(REPO, store, fetch=lambda _u: empty_csv, now=t1)
+    assert bad_empty.written == [] and len(bad_empty.failed) == 1
+
+    # Valid sync -> writes raw CSV + manifest; unchanged re-sync on t2 skips via SHA-256.
+    csv_v1 = _sample_fed_h15_csv(["1962-01-02,ND,4.06", "2026-12-09,4.25,4.15"])
+    r1 = u2_base.sync_fed_h15(REPO, store, fetch=lambda _u: csv_v1, now=t1)
+    assert r1.written == ["raw/fed-h15/h15-cmt-daily/20261211_H15_CMT_daily.csv"]
+    assert r1.manifest is not None and not r1.failed
+
+    r2 = u2_base.sync_fed_h15(REPO, store, fetch=lambda _u: csv_v1, now=t2)
+    assert r2.written == [] and r2.skipped_unchanged == 1
+
+    # Updated CSV on t3 writes new dated file; room cap blocks oversized write cleanly.
+    csv_v2 = _sample_fed_h15_csv(
+        ["1962-01-02,ND,4.06", "2026-12-09,4.25,4.15", "2026-12-10,4.24,4.18"]
+    )
+    r_cap = u2_base.sync_fed_h15(REPO, store, fetch=lambda _u: csv_v2, now=t3, room=10)
+    assert len(r_cap.capped) == 1 and r_cap.written == []
+
+    r3 = u2_base.sync_fed_h15(REPO, store, fetch=lambda _u: csv_v2, now=t3)
+    assert r3.written == ["raw/fed-h15/h15-cmt-daily/20261213_H15_CMT_daily.csv"]
+
+    # Build Parquet tables -> snapshot_20261211.r01 & snapshot_20261213.r01; idempotent rerun.
+    rc = cli.main(["data", "build-u2-base", "--local", str(tmp_path), "--source", "fed-h15"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "[fed-h15] 新建分块 2 个" in out
+    pq_key = "datasets/fed-h15/h15-cmt-daily/v1/snapshot_20261213.r01.parquet"
+    assert store.exists(pq_key)
+    assert store.exists(pq_key.removesuffix(".parquet") + ".sha256.json")
+    assert store.exists(pq_key.removesuffix(".parquet") + ".inputs.json")
+    df = pl.read_parquet(io.BytesIO(store.get(pq_key)))
+    assert df.height == 5
+    fwd_kt = df.filter((pl.col("date") == date(2026, 12, 10)) & (pl.col("series") == "10 Yr"))[
+        "knowable_time"
+    ].item()
+    assert fwd_kt == t3
+
+    rep_again = u2_base.build_fed_h15(store)
+    assert rep_again.parts == 0 and not rep_again.failed
+
+    # Forward raw snapshot lacking manifest fetched_at MUST fail closed on build.
+    store.put("raw/fed-h15/h15-cmt-daily/20261215_H15_CMT_daily.csv", csv_v2)
+    rep_fail = u2_base.build_fed_h15(store)
+    assert rep_fail.parts == 0
+    assert any("缺少清单抓取时间" in err for err in rep_fail.failed)
+
+    # Verify fed_http_get sends explicit User-Agent header (avoiding federalreserve.gov 403).
+    captured: list[object] = []
+
+    class _FakeResp:
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b"ok"
+
+    def _fake_urlopen(req: object, timeout: float = 60) -> _FakeResp:
+        captured.append((req, timeout))
+        return _FakeResp()
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    assert u2_base.fed_http_get("https://www.federalreserve.gov/test.csv") == b"ok"
+    req_obj, _ = captured[0]
+    assert req_obj.get_header("User-agent") == u2_base.FED_H15_USER_AGENT
+
+
+def test_u2_base_sync_workflow_includes_fed_h15() -> None:
+    wf = (REPO / ".github/workflows/u2-base-sync.yml").read_text(encoding="utf-8")
+    assert "- fed-h15" in wf
+    assert 'cron: "47 2 * * 3"' in wf
+    assert 'elif [ "$SCHEDULE" = "47 2 * * 3" ]; then' in wf
+    assert 'src="fed-h15"' in wf
+    assert "all|us-treasury|kenneth-french|fed-h15)" in wf

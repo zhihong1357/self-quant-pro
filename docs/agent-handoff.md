@@ -2,6 +2,33 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-11（PR #60，决策 0055，0 美元 U2 美联储 DDP H.15 1962+ 接入与 1962–2015 滞胀股债双杀压测 `T-0010`）· Antigravity · 将 U2 股债压测前推 31 年至 1962 年，直面 20 年债熊与 1970s 高通胀股债双杀
+
+**进展**
+- **PR #58（决策 0054，N15 + N16 + 先演练后登记）已获模型 B 第 37 轮签字并由所有者合并进 `main`（`a7a9e84d190b854d12a8313c7259a650cefc0ccc`）**；G5 结算前置工程全部清零，东京区 `815d69d` 影子作业继续零干预推进 30 天计时（2026-12-08 至 2027-01-06）。
+- **本 PR #60（分支 `antigravity/u2-fed-h15-stagflation-stress`，新增 [决策 0055](decisions/0055-u2-fed-h15-1962-stagflation-stress.md) 并按规则 5 写明冻结文件 `.github/workflows/u2-base-sync.yml`，零改动任何已合并决策、`config/`、`STAGE`、`src/sqp/shadow/` 或运行依赖）落地 4 项交付**：
+  1. **公有领域美联储 DDP H.15 数据源接入（`registry/sources/fed-h15.toml`、`src/sqp/data/u2_base.py`、`src/sqp/data/inventory.py`、`src/sqp/cli.py`、`.github/workflows/u2-base-sync.yml`、`docs/compliance.md`）**：
+     - 实测发现 `federalreserve.gov` 拦截 Python 默认 `User-Agent`（HTTP 403），`fed_http_get` 改用 `User-Agent: self-quant-pro/1.0` 并附 429/5xx/网络重试，实测完整拉取并解析 147,806 行（10 Yr 回溯至 `1962-01-02` 共 16,219 天，3 Mo 回溯至 `1981-09-01` 共 11,317 天）；
+     - `parse_fed_h15_csv` 强制校验 `Time Period` 表头、`Unit: Percent:_Per_Year`、`Multiplier: 1`、`RIFLGFCY10_N.B` 存在与重复冲突拦截；`knowable_time` 按 T+1 营业日发布滞后保守取发布日后下一个 UTC 零点（确保 `2015-12-30/31` 不进入探索段），前向段（`>= 2026-12-01`）强制 `max(规则时间, fetched_at)` 且缺清单时间失败即停；
+     - `sync-u2-base`、`build-u2-base`、`data inventory` 与 `.github/workflows/u2-base-sync.yml`（新增手动选项与每周三 UTC 02:47 定时同步）全部接入 `fed-h15`。
+  2. **时点边界、沙箱白名单与防烧卡就绪检查（`src/sqp/data/pit.py`、`src/sqp/research/ipc.py`、`src/sqp/research/run.py`）**：
+     - `pit.py` 与 `ipc.py` 仅允许研究宇宙 `U2` 读取 `fed-h15/<dataset>`（支持 `@YYYYMMDD` 快照钉死），`U1` 跨宇宙读取记拒绝账本并抛 `AccessRefused`；
+     - `pit.snapshot_datasets_ready` 仅查元数据（不读 Parquet 行）校验快照数据集 `.parquet` / `.sha256.json` / `.inputs.json` 完整落盘；`run._preflight_readiness` 在写 `started.json` 之前对非盲复现试验卡也校验可选 `params.required_snapshot_datasets`，确保定时 `trial.yml` 若在 `u2-base-sync --source fed-h15` 之前触发绝不烧毁 `T-0010`。
+  3. **零自由参数 1962–2015 滞胀与股债双杀压测研究及试验卡 `T-0010`（`src/sqp/research/studies/u2_stagflation_stress.py`、`registry/ledger/trials.jsonl`）**：
+     - 严格仅读 U2 探索段（`knowable_time <= 2015-12-31T23:59:59Z`，绝不触碰 2016–2023 确认段与 2024+ 金库段），`verdict = None`，全量指标标注 `proxy_only_not_real_etf = True`；
+     - 逐字沿用 `T-0009` Track S 参数与决策 0044 统一模型，输出：① 1990–2015 H.15 与财政部 10 Yr 重叠一致性核对；② 1962–2015 全段与 8 个客观历史体制（1962–1981 利率单边上行、1968–1982 滞胀、1973–1974 石油危机、1979–1982 沃尔克加息、1982–1999 去通胀牛市、2000–2009 科网与金融危机、2010–2015 量化宽松）下统一模型/股票单槽/10 年美债单槽 vs 60/40/纯股/纯债及平均仓位；③ 1962–2015 KF RF、1982–2015 H.15 3M CMT 与 1993–2015 官方冻结财政部 3M CMT 三口径无风险利率稳健性核对；④ 54 年 0%/30% 税 × 三闲置现金 × 1x/2x 成本容量曲线（并列常规 2.5% 派息与滞胀高息 6.0% 派息上限压测）。
+  4. **回归单测（`tests/test_u2_base.py`、`tests/test_inventory.py`、`tests/test_g4_step2_studies.py`）**：
+     - 覆盖 `fed-h15` 解析/单位与乘数拦截/节假日与前向 `knowable_time`/去重同步/只增构建/`User-Agent` 请求头/CLI/存储盘点、PIT `U2` 放行与 `U1` 跨宇宙拒绝、`run.py` `required_snapshot_datasets` 缺档未烧卡保护，以及 `u2_stagflation_stress` 在真实子进程 `strict` 隔离沙箱下的端到端 1962–2016 防窥视压测回归。
+
+**踩到的坑**
+- `federalreserve.gov` 会对 Python 默认 `urllib` `User-Agent` 返回 HTTP 403；显式设置 `User-Agent: self-quant-pro/1.0` 即可稳定返回 200。
+
+**下一步**
+- 将 **第 38 轮极小复审包（`review_package_b38_pr60_u2_fed_h15.md`）** 交模型 B 核验签字；
+- 签字后所有者用 **`Create a merge commit`** 合并 PR #60（继续**不要**触碰东京区 `815d69d` 影子作业）；
+- 合并后所有者在 GitHub Actions 依次手动触发：① `u2-base-sync`（`source = fed-h15`）→ ② `trial`（`trial = T-0010`），并将私有桶生成的 `derived/trials/T-0010/{report.md,result.json}` 发回来分析；
+- G5 运营日程不变：① **2026-12-24（马来西亚 14:00 后）** 跑 `g5-settlement`（`mode=rehearsal`、`start_date=2026-12-08`、`end_date=2026-12-23`、`expected_commit=a55be1dbd1eaf1565bb4534a60d40a864f7ce6e9`）→ ② 12-31 前单行 PR 登记 `g5_settlement_commit` → ③ 2027-01-05 确认 `data-sync` 绿勾 → ④ 2027-01-07/08 第一阶段正式结算并留存两份截图。
+
 ## 2026-12-10（PR #58 更新至 `main@a55be1d`，决策 0054，整合 N15 + N16 + 先演练后登记）· Antigravity · 工作流按历史版本检出、机检 30 天连续性与唯一部署版本 `815d69d`，彻底清零 G5 结算前全部工程项
 
 **进展**

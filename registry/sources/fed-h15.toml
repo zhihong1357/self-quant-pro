@@ -1,0 +1,30 @@
+# 数据源登记：美联储理事会 H.15 每日恒定期限国债收益率（决策 0055）。
+# 官方公有领域（Public Domain）数据源，零费用、零 API 密钥、零退订删除陷阱（较 FRED 条款干净）。
+# 提供自 1962-01-02 起连续的 1Y/3Y/5Y/10Y 日频名义恒定期限美债收益率，用于弥补美国财政部
+# 1990 年以前缺口，支持 U2 在 1968–1982 高通胀滞胀与沃尔克加息股债双杀体制下的零成本压力测试。
+
+id = "fed-h15"
+name = "美联储理事会 H.15 每日恒定期限国债收益率（Federal Reserve Board DDP H.15）"
+site = "https://www.federalreserve.gov/releases/h15/"
+raw_prefix = "raw/fed-h15/"
+
+[terms]
+license = "美国联邦政府公开数据（Public Domain，公有领域，federalreserve.gov/disclaimer.htm）"
+checked = 2026-12-11
+research = "允许：公有领域数据，可不经许可复制、长期保存并用于研究与软件系统（不受 FRED 禁用条款约束）"
+publish_derived = "不在本仓库发布：按本系统统一口径，派生数值仍放私有存储桶（决策 0011）"
+live_trading = "允许：公有领域数据，可用于宏观利率状态与长历史压测参照"
+where = "GitHub Actions（美国服务器）与任意区域均可直接 HTTPS 下载，无需账号与密钥（须携带规范 User-Agent）"
+see = "docs/compliance.md"
+
+[publication]
+schedule = "每个美国营业日美东时间约 16:15 发布前一营业日数据（T+1 营业日滞后）；1Y/3Y/5Y/10Y 覆盖 1962-01-02 至今，3M 覆盖 1981-09-01 至今"
+revisions = "单次全量 CSV 快照包含 6 行元信息表头（含 Unit: Percent:_Per_Year 与 Multiplier: 1），缺失值标为 ND 或空；原始层按抓取日期保存完整 CSV 与 SHA-256 快照"
+
+[[datasets]]
+id = "h15-cmt-daily"
+kind = "csv-snapshot"
+file = "H15_CMT_daily.csv"
+url = "https://www.federalreserve.gov/datadownload/Output.aspx?rel=H15&series=bf17364827e38702b42a58cf8eaa3f78&lastobs=&from=&to=&filetype=csv&label=include&layout=seriescolumn"
+coverage = "1962-01-02 至今，1M/3M/6M/1Y/2Y/3Y/5Y/7Y/10Y/20Y/30Y 恒定期限名义美债收益率（其中 1Y/3Y/5Y/10Y 自 1962 起连续）"
+knowable = "前一营业日数据于次一营业日美东 16:15 公布；保守记为公布日之后次个 UTC 零点（前向段 >= 2026-12-01 取规则时间与实际抓取时间 fetched_at 的较大值）"
