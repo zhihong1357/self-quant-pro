@@ -50,6 +50,7 @@ READABLE_STATUSES = frozenset({"registered", "confirmed"})  # as in sqp.data.pit
 HYPOTHESIS = re.compile(r"^H-\d{4}$")
 STUDY = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 TRIAL_ID = re.compile(r"^T-\d{4,}$")
+HEX40 = re.compile(r"^[0-9a-f]{40}$")
 DECISION_PATH = re.compile(r"^docs/decisions/\d{4}-[a-z0-9-]+\.md$")
 KEYS = frozenset({"type", "hypothesis", "study", "segment", "params", "note"})
 OPTIONAL = frozenset(
@@ -157,19 +158,41 @@ def _universe(read: Callable[[str], str | None], universe: str) -> dict | None:
 
 
 def approval_problems(approvals: str) -> list[str]:
-    """Ledger-wide rules for vault records in registry/ledger/approvals.jsonl (decision 0031)."""
+    """Ledger-wide rules for vault and G5 pinned commit records in approvals.jsonl."""
     if not approvals.strip():
         return []
     if ledger.verify(approvals):
         return []  # chain issues are reported by ledger-chain
     found: list[str] = []
     by_trial: dict[str, int] = {}
+    pinned_by_key: dict[tuple[str, str], int] = {}
+    pinned_labels = {
+        "g5_settlement_commit": "唯一结算提交号",
+        "g5_deployed_commit": "唯一部署提交号",
+    }
     for line in approvals.splitlines():
         record = json.loads(line)
-        if not isinstance(record, dict) or record.get("type") != "vault":
+        if not isinstance(record, dict):
             continue
+        rec_type = record.get("type")
         seq = record.get("seq", 0)
         prefix = f"批准 #{seq}"
+        if rec_type in pinned_labels:
+            label = pinned_labels[rec_type]
+            univ = record.get("universe")
+            if not isinstance(univ, str) or not univ:
+                found.append(f"{prefix}：{rec_type} 缺少 universe")
+            elif (rec_type, univ) in pinned_by_key:
+                prev_seq = pinned_by_key[(rec_type, univ)]
+                found.append(f"{prefix}：研究宇宙 {univ} 已有{label}登记 #{prev_seq}，不能重复登记")
+            else:
+                pinned_by_key[(rec_type, univ)] = seq
+            commit = record.get("commit")
+            if not (isinstance(commit, str) and HEX40.match(commit)):
+                found.append(f"{prefix}：{rec_type} 的 commit 必须是 40 位小写十六进制")
+            continue
+        if rec_type != "vault":
+            continue
         if not isinstance(record.get("universe"), str) or not record["universe"]:
             found.append(f"{prefix}：缺少 universe")
         if not (

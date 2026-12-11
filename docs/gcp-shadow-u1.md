@@ -54,23 +54,27 @@
 
 ---
 
-## 演练与两阶段结算（不用写代码，决策 0052、0053）
+## 演练与两阶段结算（不用写代码，决策 0052、0053、0054）
 
-在 GitHub **Actions** 页面左侧选 **g5-settlement** → 右侧点 **Run workflow**（全程只在 `main` 分支运行，且开头会自动核对 `expected_commit` 必须等于当前 `main` 的 40 位提交号）：
+在 GitHub **Actions** 页面左侧选 **g5-settlement** → 右侧点 **Run workflow**（全程只在 `main` 分支运行，工作流会自动检出你填的历史提交号并机检它已合入 `main`、校验窗口内每个日历日恰好 1 条记录且全部来自东京部署版本 `815d69da1dc2b44c4c46f7cd02e6dfdf9fc81c40`；正式模式还会强制要求它与只增账本 `registry/ledger/approvals.jsonl` 登记的唯一 `g5_settlement_commit` 一致）：
 
-1. **第 15 天演练（建议 2026-12-22 至 2026-12-24，次日 UTC 06:00 / 马来西亚时间 14:00 后）**：
+- **本轮候选结算提交号（PR #59 合并提交，含 N1–N14 与非 ASCII 合约修复）**：`a55be1dbd1eaf1565bb4534a60d40a864f7ce6e9`（按“先演练、后登记”原则，12-24 演练全绿后再通过 1 行小 PR 写进只增账本；写进后第一、二阶段正式结算永远只填这同一个版本号）。
+
+1. **第 16 天演练（2026-12-24 马来西亚时间 14:00 / UTC 06:00 以后运行，避免 14 天边界假红叉）**：
    - `mode` 选 `rehearsal`（默认）
-   - `start_date` 填 `2026-12-08`，`end_date` 填 `2026-12-21`（或 `2026-12-23`）
-   - `expected_commit` 填当时 `main` 最新 40 位提交号（在仓库主页顶部提交记录点复制图标）
+   - `start_date` 填 `2026-12-08`，`end_date` 填 `2026-12-23`
+   - `expected_commit` 填 `a55be1dbd1eaf1565bb4534a60d40a864f7ce6e9`
    - `reconcile_start_date`、`reconcile_end_date` 留空（12 月月表此时尚未发布，自动跳过）
-   - 演练报告单独写入私有存储桶 `derived/shadow/u1-h0009/rehearsal/`，绝不混入正式结算报告，CLI 无失败返回退出码 `3`（不作正式结算）。
-2. **第一阶段临时结算（约 2027-01-07/08，先确认 2027-01-05 的 `data-sync` 是绿勾）**：
+   - 工作流会一并验证 N16（16 天每天 1 条且均为 `815d69d`）；演练报告单独写入私有存储桶 `derived/shadow/u1-h0009/rehearsal/`，绝不混入正式结算报告，CLI 无失败返回退出码 `3`（不作正式结算）。
+2. **演练通过后登记唯一结算提交号（2026-12-24 至 2026-12-31 之间）**：
+   - 确认演练全绿后，由代理开一个仅向 `registry/ledger/approvals.jsonl` 追加 `g5_settlement_commit = a55be1dbd1eaf1565bb4534a60d40a864f7ce6e9` 的 1 行小 PR，复核后以 `Create a merge commit` 合并进 `main`（登记前 `mode=formal` 会被工作流自动拒绝）。
+3. **第一阶段临时结算（约 2027-01-07/08，先确认 2027-01-05 的 `data-sync` 是绿勾）**：
    - `mode` 选 `formal`
    - `start_date` 填 `2026-12-08`，`end_date` 填 `2027-01-06`
    - `reconcile_start_date` 填 `2026-12-08`，`reconcile_end_date` 填 `2026-12-31`（对账 12 月的 4 个调仓日）
-   - `expected_commit` 填事先登记的 `main` 40 位提交号
-   - 临时结算仅供研究判断盘口成本，**此阶段不推进 `STAGE`、不做任何不可逆动作**。
-3. **第二阶段最终结算（2027 年 2 月初，1 月 Vision 月表入库后）**：
+   - `expected_commit` 填账本已登记的唯一提交号（预期为 `a55be1dbd1eaf1565bb4534a60d40a864f7ce6e9`）
+   - **约束力与留证铁律（决策 0054）**：首次 `formal` 运行即生效，如需重跑须先立决策，并记录页面上的运行编号；同时留存两份页面截图用于最终 G5 验收决策：① 谷歌云 Cloud Run `sqp-shadow-u1` 的执行记录页（12-08 至 01-06 每天一次成功，除首次部署外均为调度器触发）；② 谷歌云账单页（12 月花费在 10 美元以内）。临时结算仅供研究判断盘口成本，**此阶段不推进 `STAGE`、不做任何不可逆动作**。
+4. **第二阶段最终结算（2027 年 2 月初，1 月 Vision 月表入库后）**：
    - `mode` 选 `formal`，`start_date` 填 `2026-12-08`，`end_date` 填 `2027-01-06`
    - `reconcile_start_date` 填 `2026-12-08`，`reconcile_end_date` 填 `2027-01-07`（覆盖全部 5 个调仓日）
-   - `expected_commit` 填事先登记的 `main` 40 位提交号；全绿后方可形成 G5 正式验收决策。
+   - `expected_commit` 填同一个账本登记提交号；全绿后在 G5 验收决策中列出全部正式运行编号与两份截图证据方可正式验收。
