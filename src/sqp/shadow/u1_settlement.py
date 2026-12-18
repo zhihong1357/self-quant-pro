@@ -141,6 +141,7 @@ class SettlementAuditOutcome:
     failed_symbol_ratio: float = 0.0
     symbol_gate_passed: bool = True
     rehearsal: bool = False
+    excluded_non_trading_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -568,10 +569,13 @@ def audit_g5_bbo_settlement(
                     f"{norm_commit} 不一致（违反 N8 同一提交号原则）"
                 )
 
-    all_checks: list[sh.BboCrossCheck] = []
+    raw_checks: list[sh.BboCrossCheck] = []
     for o in sorted(resolved_outcomes, key=lambda x: x.day):
-        all_checks.extend(o.bbo_checks)
-        all_checks.extend(o.quote_bbo_checks)
+        raw_checks.extend(o.bbo_checks)
+        raw_checks.extend(o.quote_bbo_checks)
+
+    non_trading_checks = [c for c in raw_checks if c.status == "non_trading_delisted"]
+    all_checks = [c for c in raw_checks if c.status != "non_trading_delisted"]
 
     hard_errors = sum(1 for c in all_checks if c.status in ("invalid_bbo", "parse_error"))
     missing_archives = sum(1 for c in all_checks if c.status == "missing_agg_archive")
@@ -719,6 +723,16 @@ def audit_g5_bbo_settlement(
         "code_commit": norm_commit,
         "days_audited": len(resolved_outcomes),
         "total_snapshots": len(all_checks),
+        "excluded_non_trading_count": len(non_trading_checks),
+        "excluded_non_trading_snapshots": [
+            {
+                "day": c.day,
+                "symbol": c.symbol,
+                "source": c.source,
+                "detail": c.detail,
+            }
+            for c in non_trading_checks
+        ],
         "hard_error_count": hard_errors,
         "missing_archive_count": missing_archives,
         "min_coverage_rate": min_coverage_rate,
@@ -768,6 +782,7 @@ def audit_g5_bbo_settlement(
         failed_symbol_ratio=rounded(failed_sym_ratio) or 0.0,
         symbol_gate_passed=symbol_gate_passed,
         rehearsal=rehearsal,
+        excluded_non_trading_count=len(non_trading_checks),
     )
 
 
