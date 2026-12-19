@@ -20,23 +20,23 @@
 
 - **选项 A（不改代码）**：12-24 演练与 01-07 正式结算必因已下架合约的 `invalid_bbo` 假失败，无法完成有效成本核验。
 - **选项 B（直接忽略全部 `invalid_bbo` 或放宽硬错误容忍）**：**拒绝**——会打开严重造假与漏报漏洞，真实活跃合约的录制异常或接口故障会被静默放过。
-- **选项 C（本决定：双重客观证据 AND 门禁 + 单独状态 `non_trading_delisted`）**：仅当“哈希链锚定的 `shadow-exchange-info` 证明已非交易/已过交割时刻”**且**“外部独立 `data.binance.vision` 确认当日无归档或采样时刻及之后全天零成交”两重证据同时成立时，才标记为 `non_trading_delisted` 并从活跃 BBO 分母中排除；活跃合约继续保持 100% 零容忍。
+- **选项 C（本决定：三重防篡改门禁 + 单独状态 `non_trading_delisted`）**：仅当“全链日报哈希链完整”、“SHA-256 锚定的 `shadow-exchange-info` 存在明确正向非交易/已过交割时刻记录”**且**“外部独立 `data.binance.vision` 的 `bookDepth` 与 `aggTrades` 双端点均明确返回 HTTP 404”同时成立时，才标记为 `non_trading_delisted` 并从活跃 BBO 分母中排除；活跃合约继续保持 100% 零容忍。
 
 ## 决定
 
-### 1. 核验层新增状态 `non_trading_delisted` 与双重防篡改 AND 门禁（`src/sqp/shadow/u1_h0009.py`）
+### 1. 核验层新增状态 `non_trading_delisted` 与三重严格防篡改门禁（`src/sqp/shadow/u1_h0009.py`）
 
 - 为 `DepthCheckStatus` 与 `BboCheckStatus` 新增 `"non_trading_delisted"` 状态。
-- 任一合约仅在**同时满足**以下两项独立条件时，才允许标记为 `"non_trading_delisted"`：
-  1. **SHA-256 锚定的交易所非交易证据**：读取 `days/YYYY-MM-DD.json` 中 `input_manifests` 指向的 `raw/binance-api/um/shadow-exchange-info/*.jsonl.gz`，**失败即停校验其实际 SHA-256 与 `input_manifests` 完全一致**（缺失或校验和不符一律抛异常中止，绝不降级放行），解析 `/fapi/v1/exchangeInfo` 后确认该合约属于以下之一：`exchangeInfo` 中已移除、`status != "TRADING"`（如 `SETTLING`、`CLOSE`、`DELIVERING`）、或 `0 < deliveryDate <= as_of_ms`。仅当最小合成记录的 `input_manifests` 未包含 `shadow-exchange-info` 键时，才允许回退读取 `risk_controlled.risk_triggers` 中满足 `has_objective_exchange_evidence = true` 且带 `status_non_trading` 或 `delivery_date_reached = true` 的客观证据（**严禁将仍在交易的 `delivery_within_buffer` 纳入排除**）。
-  2. **外部独立 Binance Vision 确认（防东京端伪造，严守 fail-closed）**：
-     - **严格区分明确 HTTP 404 与临时网络/服务故障**：仅当请求 `data.binance.vision` 明确返回 `urllib.error.HTTPError(code=404)` 时，才视为“Vision 确认无当日归档”；任意 HTTP 5xx/429、连接超时（`TimeoutError`）、连接中断（`URLError`/`HTTPException`/`OSError`）一律视为未证实，**拒绝排除**并回退到原 `missing_vision_archive` / `missing_agg_archive` / `invalid_bbo` 路径。
-     - 对 `bookDepth` 深度核验：必须同时满足 `exchangeInfo` 非交易证据与 Vision 明确返回 HTTP 404；若 Vision 存在当日 `bookDepth` 归档或请求报临时错误则拒绝排除、照常核验。
-     - 对 `aggTrades` BBO 核验：必须同时满足 `exchangeInfo` 非交易证据，且满足以下二者之一：① Vision 明确返回 HTTP 404；② 对 Vision 返回的当日 `aggTrades` 归档执行**不提前截断的全日扫描**（`scan_to_end = True`），流式读取直至自然文件尾（`scanned_to_eof = True`）、零坏行（`malformed_rows == 0`）、有效成交行 `valid_rows > 0`，且全文件最后一笔有效成交时间满足 `day_start_ms <= max_seen_ts_ms < as_of_ms - max_win`（证明该归档属于 `day_str` 当日 UTC 且从 `as_of_ms - max_win` 直至归档文件尾无任何成交）。若 Vision 当日存在 `>= as_of_ms - max_win` 的任意有效成交、归档跨日/损坏（`valid_rows == 0` 或 `csv.Error`）、含坏行（`malformed_rows > 0`）或未读至文件尾（`scanned_to_eof = False`），**立即驳回排除申请**，回落到既有 `invalid_bbo` / `parse_error` / BBO 核验逻辑。
+- 任一合约仅在**同时满足**以下三项严格条件时，才允许标记为 `"non_trading_delisted"`：
+  1. **全链路日报哈希链前置校验（单日核验与结算审计一视同仁）**：`verify_shadow_day_against_vision` 在信任任何 `input_manifests`、`orderbook_depths`、`live_quotes` 或 `risk_triggers` 之前，**强制先调用 `load_shadow_history(store)` 校验完整影子历史 SHA-256 哈希链**（逐日校验 `prev_hash`、`hash` 及文件名与记录体 `day` 一致）；任一日报或前序链被篡改（即便同时伪造了匹配 SHA-256 的原始文件）一律立即抛异常中止。
+  2. **SHA-256 锚定的明确正向交易所非交易记录（拒绝“列表缺席”推定）**：读取 `days/YYYY-MM-DD.json` 中 `input_manifests` 指向的唯一 `raw/binance-api/um/shadow-exchange-info/*.jsonl.gz`，**失败即停校验实际 SHA-256 与清单完全一致**（多键、缺失、校验和不符、非 200 或空响应体一律抛异常中止）。解析 `/fapi/v1/exchangeInfo` 后，**必须在该响应中明确存在该合约记录**且带有正向非交易证据——`status != "TRADING"`（如 `SETTLING`、`CLOSE`、`DELIVERING`）或 `0 < deliveryDate <= as_of_ms`。**绝不将“合约在 `exchangeInfo` 中缺席”作为退市证据**（不完整列表保持 fail-closed 视作活跃合约）。仅当最小合成记录的 `input_manifests` 不含 `shadow-exchange-info` 键时，回退读取 `risk_controlled.risk_triggers` 中满足 `has_objective_exchange_evidence = true` 且带明确非交易状态（严禁 `MISSING_FROM_EXCHANGE_INFO` 与仍在交易的 `delivery_within_buffer`）或 `delivery_date_reached = true` 的记录。
+  3. **外部独立 Binance Vision 明确 HTTP 404 门禁（有归档即绝不排除，临时故障一律 fail-closed）**：
+     - **严格区分明确 HTTP 404 与临时网络/服务故障**：仅当请求 `data.binance.vision` 明确返回 `urllib.error.HTTPError(code=404)` 时，才认定该端点当日无公开归档；任意 HTTP 5xx/429、连接超时（`TimeoutError`）、连接中断（`IncompleteRead`/`URLError`/`HTTPException`/`OSError`）一律拒绝排除并回落原失败路径。
+     - **双端点互证，有归档即不排除**：无论调仓日还是非调仓日，必须**同时**确认 `bookDepth` 返回明确 HTTP 404 **且** `aggTrades` 返回明确 HTTP 404（非调仓日仅在候选非交易合约的 `aggTrades` 返回 404 时才追加探测 `bookDepth`，对全部活跃合约零额外请求）。只要任一公开归档存在（HTTP 200——无论当日成交稀疏、短时静默、半截、混日或损坏），**一律拒绝标记 `non_trading_delisted`**，强制按活跃合约走完整 `invalid_bbo` / `parse_error` / BBO 核验门禁；同时 `scan_agg_trades_exogenous` 保留 `csv.Error` 等异常的 fail-closed 拦截。
 
 ### 2. 信任边界与威胁模型（Threat Model）
 
-- **防护目标**：防止东京端录制进程故障、局部脚本失真或单一影子数据源被篡改时，将真实仍在交易的活跃合约伪装成“已下架”从而绕过 BBO 硬错误或覆盖率门禁；同时防止 Vision 网络超时/5xx 临时故障或损坏/截断归档被误当成“已证明无交易”。
+- **防护目标**：防止单日核验或结算审计信任被篡改的日报/清单；防止不完整 `exchangeInfo` 列表或低流动性短时无成交的活跃合约被误排除；防止东京端录制故障或单源伪造退市绕过 BBO 硬错误门禁；防止 Vision 网络超时/5xx 临时故障或损坏/混日归档被误当成“已证明无交易”。
 - **明确不承诺的边界**：`exchangeInfo`（币安实时接口）与 Binance Vision（币安公开历史归档站）虽是不同基础设施与发布通道，但均隶属 Binance 生态，并非两个相互独立的运营主体。本规则不承诺防范 Binance 两个数据系统同时发生整体异常、共同错误或协调性失真；若未来发生跨通道共同失真，应通过人工审计私有结算报告中的 `excluded_non_trading_snapshots` 清单与外部交易所公告复核。
 
 ### 3. 结算审计与 CLI 展示（`src/sqp/shadow/u1_settlement.py`、`src/sqp/cli.py`）

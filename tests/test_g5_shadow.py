@@ -46,6 +46,23 @@ def _make_zip_with_comment(filename: str, content: bytes, comment: bytes) -> byt
     return buf.getvalue()
 
 
+def _put_chained_shadow_day(store: LocalStore, rec: dict[str, object]) -> dict[str, object]:
+    """Write a daily shadow record with a real SHA-256 hash chained to the previous day."""
+    day_keys = sorted(k for k in store.keys(sh.SHADOW_DAYS_PREFIX) if sh._DAY_KEY.match(k))
+    prev_hash = sh.GENESIS_HASH
+    if day_keys:
+        prev_rec = json.loads(store.get(day_keys[-1]))
+        prev_hash = str(prev_rec["hash"])
+    body = {k: v for k, v in rec.items() if k != "hash"}
+    body["prev_hash"] = prev_hash
+    body["hash"] = sh.canonical_record_hash(body)
+    store.put(
+        f"{sh.SHADOW_DAYS_PREFIX}{body['day']}.json",
+        json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+    )
+    return body
+
+
 def test_h0009_rebalance_schedule_is_wednesdays_exact():
     # 2020-01-01 was a Wednesday; 2026-12-02 and 2026-12-09 are Wednesdays.
     assert sh.is_h0009_rebalance_day(date(2020, 1, 1))
@@ -931,11 +948,9 @@ def test_verify_depth_against_vision_numeric_1pct_consistency(tmp_path: Path, mo
 
     rec_info = {
         "day": "2026-12-09",
-        "hash": "d" * 64,
-        "prev_hash": sh.GENESIS_HASH,
         "orderbook_depths": {"OKUSDT": asdict(ok_snap), "THINUSDT": asdict(thin_snap)},
     }
-    store.put("derived/shadow/u1-h0009/days/2026-12-09.json", json.dumps(rec_info).encode())
+    _put_chained_shadow_day(store, rec_info)
     rc_info = cli.main(["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-09"])
     out_info = capsys.readouterr().out
     assert rc_info == 0
@@ -946,11 +961,9 @@ def test_verify_depth_against_vision_numeric_1pct_consistency(tmp_path: Path, mo
 
     rec_bad = {
         "day": "2026-12-10",
-        "hash": "e" * 64,
-        "prev_hash": "d" * 64,
         "orderbook_depths": {"LOWMISMATCHUSDT": asdict(low_snap)},
     }
-    store.put("derived/shadow/u1-h0009/days/2026-12-10.json", json.dumps(rec_bad).encode())
+    _put_chained_shadow_day(store, rec_bad)
     rc_bad = cli.main(["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-10"])
     out_bad = capsys.readouterr().out
     assert rc_bad == 1
@@ -1017,16 +1030,12 @@ def test_n6_btc_20level_adversarial_probe_and_empty_pass_exit_code_2(
     store = LocalStore(tmp_path)
 
     # Case 1: Normal BTC 20-level book -> bound_ok, CLI exit 0.
-    store.put(
-        "derived/shadow/u1-h0009/days/2026-12-09.json",
-        json.dumps(
-            {
-                "day": "2026-12-09",
-                "hash": "a" * 64,
-                "prev_hash": sh.GENESIS_HASH,
-                "orderbook_depths": {"BTCUSDT": asdict(btc_normal)},
-            }
-        ).encode(),
+    _put_chained_shadow_day(
+        store,
+        {
+            "day": "2026-12-09",
+            "orderbook_depths": {"BTCUSDT": asdict(btc_normal)},
+        },
     )
     # First run BEFORE Vision archives are published -> all missing -> CLI exit 2!
     monkeypatch.setattr(
@@ -1058,16 +1067,12 @@ def test_n6_btc_20level_adversarial_probe_and_empty_pass_exit_code_2(
     assert r01["bbo_checks"][0]["status"] == "ok"
 
     # Case 2: 1000x inflated BTC 20-level book (3.6B vs 150M = 24x) -> depth_mismatch, CLI exit 1!
-    store.put(
-        "derived/shadow/u1-h0009/days/2026-12-10.json",
-        json.dumps(
-            {
-                "day": "2026-12-10",
-                "hash": "b" * 64,
-                "prev_hash": "a" * 64,
-                "orderbook_depths": {"BTCUSDT": asdict(btc_1000x)},
-            }
-        ).encode(),
+    _put_chained_shadow_day(
+        store,
+        {
+            "day": "2026-12-10",
+            "orderbook_depths": {"BTCUSDT": asdict(btc_1000x)},
+        },
     )
     rc_inflated = cli.main(
         ["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-10"]
@@ -1081,8 +1086,6 @@ def test_n6_btc_20level_adversarial_probe_and_empty_pass_exit_code_2(
     # Case 3 (N7): levels_insufficient (missing ±1% fields / broken book) -> hard failure exit 1!
     legacy_rec = {
         "day": "2026-12-11",
-        "hash": "c" * 64,
-        "prev_hash": "b" * 64,
         "orderbook_depths": {
             "BTCUSDT": {
                 "symbol": "BTCUSDT",
@@ -1100,7 +1103,7 @@ def test_n6_btc_20level_adversarial_probe_and_empty_pass_exit_code_2(
             }
         },
     }
-    store.put("derived/shadow/u1-h0009/days/2026-12-11.json", json.dumps(legacy_rec).encode())
+    _put_chained_shadow_day(store, legacy_rec)
     rc_legacy = cli.main(
         ["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-11"]
     )
@@ -1111,11 +1114,9 @@ def test_n6_btc_20level_adversarial_probe_and_empty_pass_exit_code_2(
     # Case 4: Non-rebalance day (0 symbols) still exits 0!
     empty_rec = {
         "day": "2026-12-12",
-        "hash": "d" * 64,
-        "prev_hash": "c" * 64,
         "orderbook_depths": {},
     }
-    store.put("derived/shadow/u1-h0009/days/2026-12-12.json", json.dumps(empty_rec).encode())
+    _put_chained_shadow_day(store, empty_rec)
     rc_zero = cli.main(["shadow", "verify-depth", "--local", str(tmp_path), "--date", "2026-12-12"])
     assert rc_zero == 0
 
@@ -1253,20 +1254,16 @@ def test_r29_aggtrades_bbo_n7_partial_empty_and_n8_code_commit(tmp_path: Path, m
     monkeypatch.setattr(sh.vision, "http_get", _fetch_btc_only)
 
     # Day A: BTC ok, ETH missing, SOL crossed -> hard failure exit 1!
-    store.put(
-        "derived/shadow/u1-h0009/days/2026-12-09.json",
-        json.dumps(
-            {
-                "day": "2026-12-09",
-                "hash": "1" * 64,
-                "prev_hash": sh.GENESIS_HASH,
-                "orderbook_depths": {
-                    "BTCUSDT": asdict(btc_snap),
-                    "ETHUSDT": asdict(eth_snap),
-                    "SOLUSDT": asdict(sol_crossed),
-                },
-            }
-        ).encode(),
+    _put_chained_shadow_day(
+        store,
+        {
+            "day": "2026-12-09",
+            "orderbook_depths": {
+                "BTCUSDT": asdict(btc_snap),
+                "ETHUSDT": asdict(eth_snap),
+                "SOLUSDT": asdict(sol_crossed),
+            },
+        },
     )
     rc_a = cli.main(
         [
@@ -1285,19 +1282,15 @@ def test_r29_aggtrades_bbo_n7_partial_empty_and_n8_code_commit(tmp_path: Path, m
     assert "BBO无效 1" in out_a
 
     # Day B: BTC ok, ETH missing (NO crossed book) -> partial empty pass -> exit 2 (never 0!).
-    store.put(
-        "derived/shadow/u1-h0009/days/2026-12-10.json",
-        json.dumps(
-            {
-                "day": "2026-12-10",
-                "hash": "2" * 64,
-                "prev_hash": "1" * 64,
-                "orderbook_depths": {
-                    "BTCUSDT": asdict(btc_snap),
-                    "ETHUSDT": asdict(eth_snap),
-                },
-            }
-        ).encode(),
+    _put_chained_shadow_day(
+        store,
+        {
+            "day": "2026-12-10",
+            "orderbook_depths": {
+                "BTCUSDT": asdict(btc_snap),
+                "ETHUSDT": asdict(eth_snap),
+            },
+        },
     )
     rc_b = cli.main(
         [
@@ -1316,16 +1309,12 @@ def test_r29_aggtrades_bbo_n7_partial_empty_and_n8_code_commit(tmp_path: Path, m
     assert "缺公开归档 1" in out_b
 
     # 4. N8 code_commit + idempotent message + new commit writes .r01.json.
-    store.put(
-        "derived/shadow/u1-h0009/days/2026-12-11.json",
-        json.dumps(
-            {
-                "day": "2026-12-11",
-                "hash": "3" * 64,
-                "prev_hash": "2" * 64,
-                "orderbook_depths": {"BTCUSDT": asdict(btc_snap)},
-            }
-        ).encode(),
+    _put_chained_shadow_day(
+        store,
+        {
+            "day": "2026-12-11",
+            "orderbook_depths": {"BTCUSDT": asdict(btc_snap)},
+        },
     )
     sha_v1 = "1" * 40
     sha_v2 = "2" * 40
@@ -1411,8 +1400,6 @@ def test_shadow_cli_prints_zero_market_values(tmp_path: Path, monkeypatch, capsy
     store = LocalStore(tmp_path)
     day_rec = {
         "day": "2026-12-09",
-        "hash": "c" * 64,
-        "prev_hash": sh.GENESIS_HASH,
         "is_rebalance_day": True,
         "code_commit": SHA40,
         "mark_prices": {"AAAUSDT": 12345.6789},
@@ -1439,7 +1426,7 @@ def test_shadow_cli_prints_zero_market_values(tmp_path: Path, monkeypatch, capsy
         "frozen_t0006": {"weights": {"AAAUSDT": 0.5}},
         "risk_controlled": {"weights": {"AAAUSDT": 0.5}, "risk_triggers": []},
     }
-    store.put("derived/shadow/u1-h0009/days/2026-12-09.json", json.dumps(day_rec).encode())
+    _put_chained_shadow_day(store, day_rec)
     csv_zip = _make_zip_with_comment(
         "AAAUSDT-bookDepth-2026-12-09.csv",
         (
@@ -1641,17 +1628,13 @@ def test_n10_progressive_windows_daily_live_quotes_and_no_trades_exit_2(
     store = LocalStore(tmp_path)
 
     # Non-rebalance day with daily live_quotes only (0 depth snaps): ALT recovers via ±60s -> 0!
-    store.put(
-        "derived/shadow/u1-h0009/days/2026-12-10.json",
-        json.dumps(
-            {
-                "day": "2026-12-10",
-                "hash": "a" * 64,
-                "prev_hash": sh.GENESIS_HASH,
-                "orderbook_depths": {},
-                "live_quotes": {"ALTUSDT": asdict(alt_quote)},
-            }
-        ).encode(),
+    _put_chained_shadow_day(
+        store,
+        {
+            "day": "2026-12-10",
+            "orderbook_depths": {},
+            "live_quotes": {"ALTUSDT": asdict(alt_quote)},
+        },
     )
     rc_alt = cli.main(
         [
@@ -1679,17 +1662,13 @@ def test_n10_progressive_windows_daily_live_quotes_and_no_trades_exit_2(
     assert qchk["buy_tol_bps"] > 5.0 and qchk["sell_tol_bps"] > qchk["buy_tol_bps"]
 
     # Day with ALT (ok) + DEAD (no_trades_in_window even in ±60s) -> N10(3) MUST exit 2!
-    store.put(
-        "derived/shadow/u1-h0009/days/2026-12-11.json",
-        json.dumps(
-            {
-                "day": "2026-12-11",
-                "hash": "b" * 64,
-                "prev_hash": "a" * 64,
-                "orderbook_depths": {},
-                "live_quotes": {"ALTUSDT": asdict(alt_quote), "DEADUSDT": asdict(dead_quote)},
-            }
-        ).encode(),
+    _put_chained_shadow_day(
+        store,
+        {
+            "day": "2026-12-11",
+            "orderbook_depths": {},
+            "live_quotes": {"ALTUSDT": asdict(alt_quote), "DEADUSDT": asdict(dead_quote)},
+        },
     )
     rc_dead = cli.main(
         [
@@ -1722,17 +1701,13 @@ def test_n10_progressive_windows_daily_live_quotes_and_no_trades_exit_2(
         fetched_at=fetched_at,
         valid=True,
     )
-    store.put(
-        "derived/shadow/u1-h0009/days/2026-12-12.json",
-        json.dumps(
-            {
-                "day": "2026-12-12",
-                "hash": "c" * 64,
-                "prev_hash": "b" * 64,
-                "orderbook_depths": {},
-                "live_quotes": {"ALTUSDT": asdict(bad_quote)},
-            }
-        ).encode(),
+    _put_chained_shadow_day(
+        store,
+        {
+            "day": "2026-12-12",
+            "orderbook_depths": {},
+            "live_quotes": {"ALTUSDT": asdict(bad_quote)},
+        },
     )
     rc_bad = cli.main(
         [
@@ -2016,19 +1991,15 @@ def test_r30_nits_truncated_zlib_isolated_and_hex40_cli_reject(tmp_path: Path, m
         )
 
     store = LocalStore(tmp_path)
-    store.put(
-        "derived/shadow/u1-h0009/days/2026-12-09.json",
-        json.dumps(
-            {
-                "day": "2026-12-09",
-                "hash": "a" * 64,
-                "prev_hash": sh.GENESIS_HASH,
-                "orderbook_depths": {
-                    "BADZLIBUSDT": asdict(_mk_snap("BADZLIBUSDT")),
-                    "GOODUSDT": asdict(_mk_snap("GOODUSDT")),
-                },
-            }
-        ).encode(),
+    _put_chained_shadow_day(
+        store,
+        {
+            "day": "2026-12-09",
+            "orderbook_depths": {
+                "BADZLIBUSDT": asdict(_mk_snap("BADZLIBUSDT")),
+                "GOODUSDT": asdict(_mk_snap("GOODUSDT")),
+            },
+        },
     )
 
     def _fetch(url: str, **kw) -> bytes:
@@ -4108,18 +4079,13 @@ def test_vision_verify_percent_encodes_non_ascii_symbols_and_rejects_coding_erro
     )
 
     store = LocalStore(tmp_path)
-    store.put(
-        f"derived/shadow/u1-h0009/days/{day_str}.json",
-        json.dumps(
-            {
-                "day": day_str,
-                "hash": "c" * 64,
-                "prev_hash": sh.GENESIS_HASH,
-                "orderbook_depths": {cjk_sym: asdict(depth_snap)},
-                "live_quotes": {cjk_sym: asdict(live_quote)},
-            },
-            ensure_ascii=False,
-        ).encode("utf-8"),
+    _put_chained_shadow_day(
+        store,
+        {
+            "day": day_str,
+            "orderbook_depths": {cjk_sym: asdict(depth_snap)},
+            "live_quotes": {cjk_sym: asdict(live_quote)},
+        },
     )
 
     def _zip_csv(name: str, text: str) -> bytes:
@@ -4186,25 +4152,21 @@ def test_vision_verify_percent_encodes_non_ascii_symbols_and_rejects_coding_erro
 def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    """Decision 0057: double-proof `non_trading_delisted` exclusion requires BOTH
-    SHA-256-verified `shadow-exchange-info` non-trading proof AND independent exogenous
-    Binance Vision confirmation (no archive OR zero full-day trades at/after `as_of - max_win`).
-
-    Verifies:
-    - Real-world SETTLING/removed/intraday-delisted contracts (empty book, one-sided stale asks,
-      or stale two-sided residual quotes) cleanly become `non_trading_delisted`.
-    - `delivery_within_buffer` (still TRADING) is NEVER excluded.
-    - Tampered `exchangeInfo` claiming an actively trading contract (including one with faked
-      2-day-old `event_time_ms` and trades hours later on `day_str`) is SETTLING gets REJECTED.
-    - Tampered or missing raw `shadow-exchange-info` fails closed
-      (`ValueError` / `FileNotFoundError`).
-    - Corrupt Vision `aggTrades` archive fails closed (never exempted).
-    - `audit_g5_bbo_settlement` excludes `non_trading_delisted` from active denominators while
-      keeping zero tolerance on active `hard_errors` and failing on all-delisted empty audits.
-    - CLI `verify-depth` and `settle-audit` print `已下架跳过` counts with zero market values.
+    """Decision 0057 (incl. Round 42 P1/P2 hardening): strict triple-gate `non_trading_delisted`
+    exclusion requires:
+    1. Full daily shadow SHA-256 hash-chain verification (`load_shadow_history`) BEFORE trusting
+       `input_manifests` or snapshot payloads (even in standalone `verify-depth`).
+    2. Explicit positive non-trading record in SHA-256-verified `shadow-exchange-info`
+       (`status != "TRADING"` or `0 < deliveryDate <= as_of_ms`; NEVER absence from an
+       incomplete list, NEVER `MISSING_FROM_EXCHANGE_INFO`, NEVER `delivery_within_buffer`).
+    3. Explicit HTTP 404 from Binance Vision on BOTH `bookDepth` AND `aggTrades` uniformly
+       (ANY existing archive — quiet/illiquid, mixed-day, wrong-day, or corrupt — or ANY
+       transient 5xx/429/timeout/network error fails closed under full active BBO checks).
     """
     import gzip
     import hashlib
+    import http.client
+    import urllib.error
     from dataclasses import asdict
 
     from sqp import cli
@@ -4212,10 +4174,12 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
     from sqp.shadow import u1_settlement as settle
 
     day_str = "2026-12-16"
+    prev_day_str = "2026-12-15"
     fetched_at = "2026-12-16T00:05:31Z"
     as_of_ms = int(datetime(2026, 12, 16, 0, 5, 31, tzinfo=UTC).timestamp() * 1000)
     delist_past_ms = int(datetime(2026, 12, 14, 9, 0, 0, tzinfo=UTC).timestamp() * 1000)
-    intraday_delist_ms = int(datetime(2026, 12, 16, 0, 1, 0, tzinfo=UTC).timestamp() * 1000)
+    early_day_ms = int(datetime(2026, 12, 16, 0, 1, 0, tzinfo=UTC).timestamp() * 1000)
+    prev_day_ms = int(datetime(2026, 12, 15, 23, 55, 0, tzinfo=UTC).timestamp() * 1000)
     delist_future_ms = as_of_ms + 11 * 3_600_000  # 11h left -> still TRADING!
     perp_default_ms = 4_133_404_800_000
 
@@ -4224,6 +4188,9 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
         with zipfile.ZipFile(buf, "w") as zf:
             zf.writestr(name, text)
         return buf.getvalue()
+
+    def _http_err(url: str, code: int) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError(url, code, f"HTTP {code}", {}, None)  # type: ignore[arg-type]
 
     def _write_exchange_info(store: LocalStore, ex_key: str, symbols_rows: list[dict]) -> str:
         body = json.dumps({"symbols": symbols_rows}).encode("utf-8")
@@ -4276,9 +4243,34 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             fetched_at=fetched_at,
         )
 
-    # 1. Happy path: 1 active + 1 delivery_within_buffer (active!) + 5 genuinely delisted variants.
-    store = LocalStore(tmp_path / "happy")
     ex_key = f"{api.RAW_PREFIX}shadow-exchange-info/20261216T000531Z.jsonl.gz"
+    depth_csv_ok = (
+        "timestamp,percentage,depth,notional\n"
+        "2026-12-16 00:05:30,-1,500,49872.5\n"
+        "2026-12-16 00:05:30,1,500,50127.5\n"
+    )
+    agg_csv_ok = (
+        "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+        f"1,100.01,1.0,1,1,{as_of_ms},false\n"
+        f"2,99.99,1.0,2,2,{as_of_ms},true\n"
+    )
+    # Quiet/illiquid active contract: trades end >60s before as_of, clean EOF.
+    agg_csv_quiet = (
+        "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+        f"1,5.00,1.0,1,1,{early_day_ms - 10_000},false\n"
+        f"2,4.99,1.0,2,2,{early_day_ms},true\n"
+    )
+    # Mixed-day archive (Round 42 P2-1 repro): previous day trade + 1 early target-day trade.
+    agg_csv_mixed_day = (
+        "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+        f"1,5.00,1.0,1,1,{prev_day_ms},false\n"
+        f"2,4.99,1.0,2,2,{early_day_ms},true\n"
+    )
+
+    # 1. Happy path: 1 active + 1 delivery_within_buffer (still active!) + 3 explicitly SETTLING
+    #    delisted variants (empty book, one-sided stale asks, stale two-sided quotes), all with
+    #    BOTH Vision bookDepth & aggTrades explicitly returning HTTP 404.
+    store = LocalStore(tmp_path / "happy")
     ex_sha = _write_exchange_info(
         store,
         ex_key,
@@ -4318,14 +4310,6 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
                 "status": "SETTLING",
                 "deliveryDate": delist_past_ms,
             },
-            {
-                "symbol": "INTRAUSDT",
-                "contractType": "PERPETUAL",
-                "quoteAsset": "USDT",
-                "status": "SETTLING",
-                "deliveryDate": intraday_delist_ms,
-            },
-            # REMOVEDUSDT intentionally omitted from exchangeInfo!
         ],
     )
     depths = {
@@ -4342,53 +4326,25 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             ).encode(),
             fetched_at=fetched_at,
         ),
-        "INTRAUSDT": _empty_depth("INTRAUSDT", event_ms=intraday_delist_ms),
-        "REMOVEDUSDT": _empty_depth("REMOVEDUSDT", event_ms=delist_past_ms),
     }
     quotes = {
         "BTCUSDT": _live_quote("BTCUSDT"),
         "SOONUSDT": _live_quote("SOONUSDT"),
     }
-    rec_body: dict[str, object] = {
-        "schema_version": 1,
-        "day": day_str,
-        "as_of_utc": fetched_at,
-        "is_rebalance_day": True,
-        "code_commit": "8" * 40,
-        "prev_hash": sh.GENESIS_HASH,
-        "input_manifests": {ex_key: ex_sha},
-        "orderbook_depths": {k: asdict(v) for k, v in depths.items()},
-        "live_quotes": {k: asdict(v) for k, v in quotes.items()},
-        "risk_controlled": {"risk_triggers": []},
-    }
-    rec_body["hash"] = sh.canonical_record_hash(rec_body)
-    store.put(
-        f"derived/shadow/u1-h0009/days/{day_str}.json",
-        json.dumps(rec_body, sort_keys=True).encode("utf-8"),
+    _put_chained_shadow_day(
+        store,
+        {
+            "schema_version": 1,
+            "day": day_str,
+            "as_of_utc": fetched_at,
+            "is_rebalance_day": True,
+            "code_commit": "8" * 40,
+            "input_manifests": {ex_key: ex_sha},
+            "orderbook_depths": {k: asdict(v) for k, v in depths.items()},
+            "live_quotes": {k: asdict(v) for k, v in quotes.items()},
+            "risk_controlled": {"risk_triggers": []},
+        },
     )
-
-    depth_csv_ok = (
-        "timestamp,percentage,depth,notional\n"
-        "2026-12-16 00:05:30,-1,500,49872.5\n"
-        "2026-12-16 00:05:30,1,500,50127.5\n"
-    )
-    agg_csv_ok = (
-        "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
-        f"1,100.01,1.0,1,1,{as_of_ms},false\n"
-        f"2,99.99,1.0,2,2,{as_of_ms},true\n"
-    )
-    # Intraday delisted: trades end at 00:01:00Z, zero trades at/after as_of - 60s (00:04:31Z)!
-    agg_csv_intra = (
-        "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
-        f"1,5.00,1.0,1,1,{intraday_delist_ms - 10_000},false\n"
-        f"2,4.99,1.0,2,2,{intraday_delist_ms},true\n"
-    )
-
-    import http.client
-    import urllib.error
-
-    def _http_err(url: str, code: int) -> urllib.error.HTTPError:
-        return urllib.error.HTTPError(url, code, f"HTTP {code}", {}, None)  # type: ignore[arg-type]
 
     def _happy_fetch(url: str) -> bytes:
         for active in ("BTCUSDT", "SOONUSDT"):
@@ -4398,8 +4354,6 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
                 if "/aggTrades/" in url:
                     return _zip_csv(f"{active}-aggTrades-{day_str}.csv", agg_csv_ok)
                 raise _http_err(url, 404)
-        if "/INTRAUSDT/" in url and "/aggTrades/" in url:
-            return _zip_csv(f"INTRAUSDT-aggTrades-{day_str}.csv", agg_csv_intra)
         raise _http_err(url, 404)
 
     commit = "d" * 40
@@ -4415,8 +4369,6 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
         "GONE1USDT": "non_trading_delisted",
         "GONE2USDT": "non_trading_delisted",
         "STALE2SIDEUSDT": "non_trading_delisted",
-        "INTRAUSDT": "non_trading_delisted",
-        "REMOVEDUSDT": "non_trading_delisted",
     }
     assert bbo_by_sym == {
         "BTCUSDT": "ok",
@@ -4424,12 +4376,10 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
         "GONE1USDT": "non_trading_delisted",
         "GONE2USDT": "non_trading_delisted",
         "STALE2SIDEUSDT": "non_trading_delisted",
-        "INTRAUSDT": "non_trading_delisted",
-        "REMOVEDUSDT": "non_trading_delisted",
     }
     assert quote_by_sym == {"BTCUSDT": "ok", "SOONUSDT": "ok"}
 
-    # Verify CLI verify-depth returns 0 and prints 已下架跳过 5 with zero market numbers.
+    # Verify CLI verify-depth returns 0 and prints 已下架跳过 3 with zero market numbers.
     monkeypatch.setattr(sh.vision, "http_get", _happy_fetch)
     rc_cli = cli.main(
         [
@@ -4445,7 +4395,7 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
     )
     out_txt = capsys.readouterr().out
     assert rc_cli == 0
-    assert "已下架跳过 5" in out_txt
+    assert "已下架跳过 3" in out_txt
     assert "BBO无效 0" in out_txt
     assert "缺公开归档 0" in out_txt
     assert "99.99" not in out_txt and "100.01" not in out_txt
@@ -4465,31 +4415,32 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             }
         ],
     )
-    rec_soon = {
-        "day": day_str,
-        "as_of_utc": fetched_at,
-        "hash": "a" * 64,
-        "input_manifests": {ex_key: ex_sha_soon},
-        "orderbook_depths": {"SOONUSDT": asdict(_empty_depth("SOONUSDT", event_ms=as_of_ms))},
-        "live_quotes": {},
-        "risk_controlled": {
-            "risk_triggers": [
-                {
-                    "symbol": "SOONUSDT",
-                    "has_objective_exchange_evidence": True,
-                    "triggers": ["delivery_within_buffer"],
-                    "evidence": {
-                        "status_non_trading": None,
-                        "delivery_date_reached": False,
-                        "delisting_announcement_ref": (
-                            f"exchangeInfo.deliveryDate={delist_future_ms}"
-                        ),
-                    },
-                }
-            ]
+    _put_chained_shadow_day(
+        store_soon,
+        {
+            "day": day_str,
+            "as_of_utc": fetched_at,
+            "input_manifests": {ex_key: ex_sha_soon},
+            "orderbook_depths": {"SOONUSDT": asdict(_empty_depth("SOONUSDT", event_ms=as_of_ms))},
+            "live_quotes": {},
+            "risk_controlled": {
+                "risk_triggers": [
+                    {
+                        "symbol": "SOONUSDT",
+                        "has_objective_exchange_evidence": True,
+                        "triggers": ["delivery_within_buffer"],
+                        "evidence": {
+                            "status_non_trading": None,
+                            "delivery_date_reached": False,
+                            "delisting_announcement_ref": (
+                                f"exchangeInfo.deliveryDate={delist_future_ms}"
+                            ),
+                        },
+                    }
+                ]
+            },
         },
-    }
-    store_soon.put(f"derived/shadow/u1-h0009/days/{day_str}.json", json.dumps(rec_soon).encode())
+    )
     out_soon = sh.verify_shadow_day_against_vision(
         store_soon,
         day_str,
@@ -4499,8 +4450,98 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
     assert [c.status for c in out_soon.bbo_checks] == ["invalid_bbo"]
     assert [c.status for c in out_soon.depth_checks] == ["missing_vision_archive"]
 
-    # 3. Adversarial guard B: Tampered exchangeInfo marks LIVE BTCUSDT as SETTLING + fakes 2-day-old
-    #    event_time_ms, while Vision has a trade 12 hours later -> scan_to_end=True MUST reject!
+    # 3. Adversarial guard P1-A (Round 42 P1): Incomplete exchangeInfo omitting OMITTEDUSDT
+    #    (while containing BTCUSDT so parse_exchange_info accepts it!) MUST NEVER exempt
+    #    OMITTEDUSDT — neither with quiet aggTrades (>60s before as_of, clean EOF) NOR with 404!
+    store_incomplete = LocalStore(tmp_path / "incomplete_ex")
+    ex_sha_inc = _write_exchange_info(
+        store_incomplete,
+        ex_key,
+        [
+            {
+                "symbol": "BTCUSDT",
+                "contractType": "PERPETUAL",
+                "quoteAsset": "USDT",
+                "status": "TRADING",
+                "deliveryDate": perp_default_ms,
+            }
+            # OMITTEDUSDT deliberately absent from truncated/incomplete exchangeInfo!
+        ],
+    )
+    _put_chained_shadow_day(
+        store_incomplete,
+        {
+            "day": day_str,
+            "as_of_utc": fetched_at,
+            "input_manifests": {ex_key: ex_sha_inc},
+            "orderbook_depths": {
+                "OMITTEDUSDT": asdict(_empty_depth("OMITTEDUSDT", event_ms=as_of_ms))
+            },
+            "live_quotes": {},
+        },
+    )
+    out_inc_quiet = sh.verify_shadow_day_against_vision(
+        store_incomplete,
+        day_str,
+        fetch=lambda u: (
+            _zip_csv(f"OMITTEDUSDT-aggTrades-{day_str}.csv", agg_csv_quiet)
+            if "/aggTrades/" in u
+            else (_ for _ in ()).throw(_http_err(u, 404))
+        ),
+        code_commit=commit,
+    )
+    assert [c.status for c in out_inc_quiet.bbo_checks] == ["invalid_bbo"]
+    assert [c.status for c in out_inc_quiet.depth_checks] == ["missing_vision_archive"]
+
+    out_inc_404 = sh.verify_shadow_day_against_vision(
+        store_incomplete,
+        day_str,
+        fetch=lambda u: (_ for _ in ()).throw(_http_err(u, 404)),
+        code_commit=commit,
+    )
+    assert [c.status for c in out_inc_404.bbo_checks] == ["invalid_bbo"]
+    assert [c.status for c in out_inc_404.depth_checks] == ["missing_vision_archive"]
+
+    # Fallback risk_triggers carrying MISSING_FROM_EXCHANGE_INFO MUST also reject exemption!
+    store_missing_tr = LocalStore(tmp_path / "missing_tr")
+    _put_chained_shadow_day(
+        store_missing_tr,
+        {
+            "day": day_str,
+            "as_of_utc": fetched_at,
+            "input_manifests": {},
+            "orderbook_depths": {
+                "OMITTEDUSDT": asdict(_empty_depth("OMITTEDUSDT", event_ms=as_of_ms))
+            },
+            "live_quotes": {},
+            "risk_controlled": {
+                "risk_triggers": [
+                    {
+                        "symbol": "OMITTEDUSDT",
+                        "has_objective_exchange_evidence": True,
+                        "triggers": ["status_non_trading"],
+                        "evidence": {
+                            "status_non_trading": "MISSING_FROM_EXCHANGE_INFO",
+                            "delivery_date_reached": False,
+                        },
+                    }
+                ]
+            },
+        },
+    )
+    out_missing_tr = sh.verify_shadow_day_against_vision(
+        store_missing_tr,
+        day_str,
+        fetch=lambda u: (_ for _ in ()).throw(_http_err(u, 404)),
+        code_commit=commit,
+    )
+    assert [c.status for c in out_missing_tr.bbo_checks] == ["invalid_bbo"]
+    assert [c.status for c in out_missing_tr.depth_checks] == ["missing_vision_archive"]
+
+    # 4. Adversarial guard P1-B & P2-1 (Round 42 P1 + P2): Even with explicit SETTLING in
+    #    exchangeInfo, ANY existing Vision archive (late trades, quiet illiquid trades,
+    #    mixed-day prev+early archive, wrong-day archive, corrupt ZIP, malformed CSV, or
+    #    asymmetric bookDepth=200/aggTrades=404) MUST fail closed (NEVER non_trading_delisted)!
     store_tamper = LocalStore(tmp_path / "tamper")
     ex_sha_t = _write_exchange_info(
         store_tamper,
@@ -4515,36 +4556,122 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             }
         ],
     )
-    rec_t = {
+    rec_t_body: dict[str, object] = {
         "day": day_str,
         "as_of_utc": fetched_at,
-        "hash": "b" * 64,
         "input_manifests": {ex_key: ex_sha_t},
         "orderbook_depths": {"BTCUSDT": asdict(_empty_depth("BTCUSDT", event_ms=delist_past_ms))},
         "live_quotes": {},
     }
-    store_tamper.put(f"derived/shadow/u1-h0009/days/{day_str}.json", json.dumps(rec_t).encode())
-    late_trade_ms = as_of_ms + 12 * 3_600_000  # 12 hours later, far past normal early_stop_ms!
+    _put_chained_shadow_day(store_tamper, rec_t_body)
+
+    late_trade_ms = as_of_ms + 12 * 3_600_000
     agg_csv_late = (
         "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
         f"1,100.00,1.0,1,1,{as_of_ms - 180_000},false\n"
         f"2,100.05,1.0,2,2,{late_trade_ms},true\n"
     )
-
-    def _tamper_fetch(url: str) -> bytes:
-        if "/bookDepth/" in url:
-            return _zip_csv(f"BTCUSDT-bookDepth-{day_str}.csv", depth_csv_ok)
-        if "/aggTrades/" in url:
-            return _zip_csv(f"BTCUSDT-aggTrades-{day_str}.csv", agg_csv_late)
-        raise _http_err(url, 404)
-
-    out_tamper = sh.verify_shadow_day_against_vision(
-        store_tamper, day_str, fetch=_tamper_fetch, code_commit=commit
+    agg_csv_prev_day = (
+        "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+        f"1,5.00,1.0,1,1,{delist_past_ms},false\n"
     )
-    assert [c.status for c in out_tamper.bbo_checks] == ["invalid_bbo"]
-    assert [c.status for c in out_tamper.depth_checks] == ["levels_insufficient"]
+    agg_csv_malformed = (
+        "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+        f"1,5.00,1.0,1,1,{early_day_ms},false\n"
+        "2,5.01,TRUNCATED_ROW\n"
+    )
 
-    # 4. Adversarial guard C (Round 42 §2.2/C5): Transient non-404 errors (HTTP 503, 429, Timeout,
+    # 4a. Both bookDepth & late aggTrades exist -> fail closed.
+    out_late = sh.verify_shadow_day_against_vision(
+        store_tamper,
+        day_str,
+        fetch=lambda u: (
+            _zip_csv(f"BTCUSDT-bookDepth-{day_str}.csv", depth_csv_ok)
+            if "/bookDepth/" in u
+            else (
+                _zip_csv(f"BTCUSDT-aggTrades-{day_str}.csv", agg_csv_late)
+                if "/aggTrades/" in u
+                else (_ for _ in ()).throw(_http_err(u, 404))
+            )
+        ),
+        code_commit=commit,
+    )
+    assert [c.status for c in out_late.bbo_checks] == ["invalid_bbo"]
+    assert [c.status for c in out_late.depth_checks] == ["levels_insufficient"]
+
+    # 4b. bookDepth=404 but aggTrades exists (quiet, mixed-day, wrong-day, corrupt, malformed)
+    #     -> BOTH depth_checks AND bbo_checks MUST reject exemption!
+    for agg_blob in (
+        _zip_csv(f"BTCUSDT-aggTrades-{day_str}.csv", agg_csv_quiet),
+        _zip_csv(f"BTCUSDT-aggTrades-{day_str}.csv", agg_csv_mixed_day),
+        _zip_csv(f"BTCUSDT-aggTrades-{day_str}.csv", agg_csv_prev_day),
+        _zip_csv(f"BTCUSDT-aggTrades-{day_str}.csv", agg_csv_malformed),
+        b"PK\x03\x04corrupt",
+    ):
+        out_agg_exists = sh.verify_shadow_day_against_vision(
+            store_tamper,
+            day_str,
+            fetch=lambda u, blob=agg_blob: (
+                blob if "/aggTrades/" in u else (_ for _ in ()).throw(_http_err(u, 404))
+            ),
+            code_commit=commit,
+        )
+        assert [c.status for c in out_agg_exists.bbo_checks] == ["invalid_bbo"]
+        assert [c.status for c in out_agg_exists.depth_checks] == ["missing_vision_archive"]
+
+    # 4c. Asymmetric Vision: bookDepth=200 while aggTrades=404 -> NEITHER becomes delisted!
+    out_asym = sh.verify_shadow_day_against_vision(
+        store_tamper,
+        day_str,
+        fetch=lambda u: (
+            _zip_csv(f"BTCUSDT-bookDepth-{day_str}.csv", depth_csv_ok)
+            if "/bookDepth/" in u
+            else (_ for _ in ()).throw(_http_err(u, 404))
+        ),
+        code_commit=commit,
+    )
+    assert [c.status for c in out_asym.bbo_checks] == ["invalid_bbo"]
+    assert [c.status for c in out_asym.depth_checks] == ["levels_insufficient"]
+
+    # 4d. Non-rebalance day (`live_quotes` only, `depth_snap is None`): explicit SETTLING +
+    #     aggTrades=404 MUST still probe bookDepth; if bookDepth returns HTTP 200, refuse exemption!
+    store_nonreb = LocalStore(tmp_path / "nonreb_asym")
+    ex_sha_nr = _write_exchange_info(
+        store_nonreb,
+        ex_key,
+        [
+            {
+                "symbol": "BTCUSDT",
+                "contractType": "PERPETUAL",
+                "quoteAsset": "USDT",
+                "status": "SETTLING",
+                "deliveryDate": delist_past_ms,
+            }
+        ],
+    )
+    _put_chained_shadow_day(
+        store_nonreb,
+        {
+            "day": day_str,
+            "as_of_utc": fetched_at,
+            "input_manifests": {ex_key: ex_sha_nr},
+            "orderbook_depths": {},
+            "live_quotes": {"BTCUSDT": asdict(_live_quote("BTCUSDT"))},
+        },
+    )
+    out_nr_200 = sh.verify_shadow_day_against_vision(
+        store_nonreb,
+        day_str,
+        fetch=lambda u: (
+            _zip_csv(f"BTCUSDT-bookDepth-{day_str}.csv", depth_csv_ok)
+            if "/bookDepth/" in u
+            else (_ for _ in ()).throw(_http_err(u, 404))
+        ),
+        code_commit=commit,
+    )
+    assert [c.status for c in out_nr_200.quote_bbo_checks] == ["missing_agg_archive"]
+
+    # 5. Adversarial guard C (Round 41 §2.2/C5): Transient non-404 errors (HTTP 503, 429, Timeout,
     #    IncompleteRead, generic OSError) MUST NEVER be treated as confirmed Vision 404!
     for transient_exc in (
         _http_err("https://data.binance.vision/x", 503),
@@ -4575,78 +4702,125 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
         {"BTCUSDT": None},
         day_str=day_str,
         non_trading_reasons={"BTCUSDT": "status=SETTLING"},
-        as_of_ms=as_of_ms,
     )
     assert [c.status for c in direct_bbo] == ["invalid_bbo"]
 
-    # 4b. Adversarial guard C2 (Round 42 §2.3/C4): Corrupt ZIP, malformed/truncated CSV row,
-    #     incomplete scan (`scanned_to_eof=False`), or wrong-day aggTrades MUST reject exemption!
-    out_corrupt = sh.verify_shadow_day_against_vision(
-        store_tamper,
-        day_str,
-        fetch=lambda u: (
-            b"PK\x03\x04corrupt" if "/aggTrades/" in u else (_ for _ in ()).throw(_http_err(u, 404))
-        ),
-        code_commit=commit,
+    # 6. Adversarial guard D (Round 42 P2-2 + C1): Standalone `verify-depth` MUST verify the full
+    #    shadow daily hash chain BEFORE trusting `input_manifests`, AND verify raw exchangeInfo
+    #    existence & SHA-256!
+    store_chain = LocalStore(tmp_path / "chain_tamper")
+    ex_key_prev = f"{api.RAW_PREFIX}shadow-exchange-info/20261215T000531Z.jsonl.gz"
+    ex_sha_prev = _write_exchange_info(
+        store_chain,
+        ex_key_prev,
+        [
+            {
+                "symbol": "BTCUSDT",
+                "contractType": "PERPETUAL",
+                "quoteAsset": "USDT",
+                "status": "TRADING",
+                "deliveryDate": perp_default_ms,
+            }
+        ],
     )
-    assert [c.status for c in out_corrupt.bbo_checks] == ["invalid_bbo"]
+    _put_chained_shadow_day(
+        store_chain,
+        {
+            "day": prev_day_str,
+            "as_of_utc": "2026-12-15T00:05:31Z",
+            "input_manifests": {ex_key_prev: ex_sha_prev},
+            "orderbook_depths": {},
+            "live_quotes": {},
+        },
+    )
+    ex_sha_legit = _write_exchange_info(
+        store_chain,
+        ex_key,
+        [
+            {
+                "symbol": "BTCUSDT",
+                "contractType": "PERPETUAL",
+                "quoteAsset": "USDT",
+                "status": "TRADING",
+                "deliveryDate": perp_default_ms,
+            }
+        ],
+    )
+    legit_day2 = _put_chained_shadow_day(
+        store_chain,
+        {
+            "day": day_str,
+            "as_of_utc": fetched_at,
+            "input_manifests": {ex_key: ex_sha_legit},
+            "orderbook_depths": {"BTCUSDT": asdict(_empty_depth("BTCUSDT", event_ms=as_of_ms))},
+            "live_quotes": {},
+        },
+    )
+    # 6a. Forge raw exchangeInfo claiming SETTLING + update manifest in day2.json to match forged
+    #     SHA while retaining old `hash` -> standalone verify-depth MUST raise ValueError & exit 1!
+    forged_ex_key = f"{api.RAW_PREFIX}shadow-exchange-info/20261216T000532Z.jsonl.gz"
+    forged_sha = _write_exchange_info(
+        store_chain,
+        forged_ex_key,
+        [
+            {
+                "symbol": "BTCUSDT",
+                "contractType": "PERPETUAL",
+                "quoteAsset": "USDT",
+                "status": "SETTLING",
+                "deliveryDate": delist_past_ms,
+            }
+        ],
+    )
+    day2_path = tmp_path / "chain_tamper" / f"derived/shadow/u1-h0009/days/{day_str}.json"
+    day1_path = tmp_path / "chain_tamper" / f"derived/shadow/u1-h0009/days/{prev_day_str}.json"
+    tampered_day2 = dict(legit_day2, input_manifests={forged_ex_key: forged_sha})
+    day2_path.write_bytes(json.dumps(tampered_day2, sort_keys=True).encode("utf-8"))
+    with pytest.raises(ValueError, match="哈希不符"):
+        sh.verify_shadow_day_against_vision(
+            store_chain,
+            day_str,
+            fetch=lambda u: (_ for _ in ()).throw(_http_err(u, 404)),
+            code_commit=commit,
+        )
+    rc_tampered_cli = cli.main(
+        [
+            "shadow",
+            "verify-depth",
+            "--local",
+            str(tmp_path / "chain_tamper"),
+            "--date",
+            day_str,
+            "--code-commit",
+            commit,
+        ]
+    )
+    assert rc_tampered_cli == 1
+    capsys.readouterr()
 
-    agg_csv_malformed = (
-        "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
-        f"1,5.00,1.0,1,1,{intraday_delist_ms},false\n"
-        "2,5.01,TRUNCATED_ROW\n"
-    )
-    out_malformed = sh.verify_shadow_day_against_vision(
-        store_tamper,
-        day_str,
-        fetch=lambda u: (
-            _zip_csv(f"BTCUSDT-aggTrades-{day_str}.csv", agg_csv_malformed)
-            if "/aggTrades/" in u
-            else (_ for _ in ()).throw(_http_err(u, 404))
-        ),
-        code_commit=commit,
-    )
-    assert [c.status for c in out_malformed.bbo_checks] == ["invalid_bbo"]
+    # 6b. Restore valid day2, but rewrite predecessor day1 (even with recomputed day1 hash) ->
+    #     breaks day2.prev_hash -> verify-depth on day2 MUST raise ValueError!
+    day2_path.write_bytes(json.dumps(legit_day2, sort_keys=True).encode("utf-8"))
+    tampered_day1_body = {
+        "day": prev_day_str,
+        "as_of_utc": "2026-12-15T00:05:31Z",
+        "prev_hash": sh.GENESIS_HASH,
+        "input_manifests": {ex_key_prev: ex_sha_prev},
+        "orderbook_depths": {},
+        "live_quotes": {},
+        "note": "tampered_predecessor",
+    }
+    tampered_day1 = dict(tampered_day1_body, hash=sh.canonical_record_hash(tampered_day1_body))
+    day1_path.write_bytes(json.dumps(tampered_day1, sort_keys=True).encode("utf-8"))
+    with pytest.raises(ValueError, match="哈希链断裂"):
+        sh.verify_shadow_day_against_vision(
+            store_chain,
+            day_str,
+            fetch=lambda u: (_ for _ in ()).throw(_http_err(u, 404)),
+            code_commit=commit,
+        )
 
-    # Pre-scanned early-stopped result (`scanned_to_eof=False`) MUST reject exemption!
-    early_scan = sh.AggScanResult(
-        valid_rows=2,
-        window_rows=[],
-        tick_size=0.01,
-        ref_price=5.0,
-        agg_sigma_1s_bps=1.0,
-        max_seen_ts_ms=intraday_delist_ms,
-        scanned_to_eof=False,
-        malformed_rows=0,
-    )
-    direct_early = sh.verify_bbo_against_agg_trades(
-        {"BTCUSDT": _empty_depth("BTCUSDT", event_ms=intraday_delist_ms)},
-        {"BTCUSDT": b""},
-        day_str=day_str,
-        pre_scanned_by_symbol={"BTCUSDT": early_scan},
-        non_trading_reasons={"BTCUSDT": "status=SETTLING"},
-        as_of_ms=as_of_ms,
-    )
-    assert [c.status for c in direct_early] == ["invalid_bbo"]
-
-    # Wrong-day aggTrades (`max_seen_ts_ms < day_start_ms`) MUST reject exemption!
-    agg_csv_prev_day = (
-        "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
-        f"1,5.00,1.0,1,1,{delist_past_ms},false\n"
-    )
-    out_prev_day = sh.verify_shadow_day_against_vision(
-        store_tamper,
-        day_str,
-        fetch=lambda u: (
-            _zip_csv(f"BTCUSDT-aggTrades-{day_str}.csv", agg_csv_prev_day)
-            if "/aggTrades/" in u
-            else (_ for _ in ()).throw(_http_err(u, 404))
-        ),
-        code_commit=commit,
-    )
-    assert [c.status for c in out_prev_day.bbo_checks] == ["invalid_bbo"]
-
-    # 5. Adversarial guard D: Tampered SHA-256 or missing raw shadow-exchange-info fails closed!
+    # 6c. Valid chained record whose raw shadow-exchange-info has mismatched SHA or is missing!
     store_bad_sha = LocalStore(tmp_path / "bad_sha")
     _write_exchange_info(
         store_bad_sha,
@@ -4661,23 +4835,20 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             }
         ],
     )
-    rec_bad_sha = dict(rec_t, input_manifests={ex_key: "0" * 64})
-    store_bad_sha.put(
-        f"derived/shadow/u1-h0009/days/{day_str}.json", json.dumps(rec_bad_sha).encode()
-    )
+    _put_chained_shadow_day(store_bad_sha, dict(rec_t_body, input_manifests={ex_key: "0" * 64}))
     with pytest.raises(ValueError, match="校验和不符"):
         sh.verify_shadow_day_against_vision(
             store_bad_sha, day_str, fetch=_happy_fetch, code_commit=commit
         )
 
     store_missing_ex = LocalStore(tmp_path / "missing_ex")
-    store_missing_ex.put(f"derived/shadow/u1-h0009/days/{day_str}.json", json.dumps(rec_t).encode())
+    _put_chained_shadow_day(store_missing_ex, rec_t_body)
     with pytest.raises(FileNotFoundError, match="原始 exchangeInfo 缺失"):
         sh.verify_shadow_day_against_vision(
             store_missing_ex, day_str, fetch=_happy_fetch, code_commit=commit
         )
 
-    # 6. Settlement audit excludes `non_trading_delisted`, keeps active hard_errors=0 strict, and
+    # 7. Settlement audit excludes `non_trading_delisted`, keeps active hard_errors=0 strict, and
     #    fails closed when zero active snapshots remain.
     def _ok_check(sym: str, day_s: str, src: str) -> sh.BboCrossCheck:
         return sh.BboCrossCheck(
@@ -4704,7 +4875,7 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
         )
 
     delisted_bbo = [c for c in outcome.bbo_checks if c.status == "non_trading_delisted"]
-    assert len(delisted_bbo) == 5
+    assert len(delisted_bbo) == 3
     outcomes_16: list[sh.ShadowVerifyOutcome] = []
     for i in range(16):
         d_s = f"2026-12-{8 + i:02d}"
@@ -4737,11 +4908,11 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
     assert audit_res.passed is True
     assert audit_res.hard_error_count == 0
     assert audit_res.missing_archive_count == 0
-    assert audit_res.excluded_non_trading_count == 5
+    assert audit_res.excluded_non_trading_count == 3
     assert audit_res.total_snapshots == 16 * 6
     saved_report = json.loads(audit_store.get(audit_res.out_key))
-    assert saved_report["excluded_non_trading_count"] == 5
-    assert len(saved_report["excluded_non_trading_snapshots"]) == 5
+    assert saved_report["excluded_non_trading_count"] == 3
+    assert len(saved_report["excluded_non_trading_snapshots"]) == 3
 
     # Active invalid_bbo alongside non_trading_delisted MUST still fail with hard_errors:1!
     bad_active = sh.BboCrossCheck(
@@ -4788,7 +4959,7 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
     assert bad_audit.passed is False
     assert bad_audit.hard_error_count == 1
     assert "hard_errors:1" in bad_audit.fail_reasons
-    assert bad_audit.excluded_non_trading_count == 5
+    assert bad_audit.excluded_non_trading_count == 3
 
     # All-delisted audit MUST still fail with zero_bbo_snapshots!
     empty_audit = settle.audit_g5_bbo_settlement(
@@ -4811,7 +4982,7 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
     )
     assert empty_audit.passed is False
     assert "zero_bbo_snapshots" in empty_audit.fail_reasons
-    assert empty_audit.excluded_non_trading_count == 5
+    assert empty_audit.excluded_non_trading_count == 3
 
     # All-delisted CLI verify-depth MUST return 2 (incomplete), never 0!
     store_all_del = LocalStore(tmp_path / "all_del")
@@ -4828,17 +4999,18 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             }
         ],
     )
-    rec_ad = {
-        "day": day_str,
-        "as_of_utc": fetched_at,
-        "hash": "e" * 64,
-        "input_manifests": {ex_key: ex_sha_ad},
-        "orderbook_depths": {
-            "GONE1USDT": asdict(_empty_depth("GONE1USDT", event_ms=delist_past_ms))
+    _put_chained_shadow_day(
+        store_all_del,
+        {
+            "day": day_str,
+            "as_of_utc": fetched_at,
+            "input_manifests": {ex_key: ex_sha_ad},
+            "orderbook_depths": {
+                "GONE1USDT": asdict(_empty_depth("GONE1USDT", event_ms=delist_past_ms))
+            },
+            "live_quotes": {},
         },
-        "live_quotes": {},
-    }
-    store_all_del.put(f"derived/shadow/u1-h0009/days/{day_str}.json", json.dumps(rec_ad).encode())
+    )
     rc_all_del = cli.main(
         [
             "shadow",
@@ -4873,5 +5045,5 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
     )
     settle_out = capsys.readouterr().out
     assert rc_settle == 3
-    assert "已下架跳过 5" in settle_out
+    assert "已下架跳过 3" in settle_out
     assert "99.99" not in settle_out and "100.01" not in settle_out
