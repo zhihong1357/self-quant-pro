@@ -262,6 +262,19 @@ BboCheckStatus = Literal[
     "non_trading_delisted",
 ]
 
+# Official Binance USDS-M Futures terminal/non-trading contract statuses
+# (Binance Developer Docs `ContractStatus` enum, verified 2026-12-19).
+# Explicitly excludes active/pre-trade/temporary-halt statuses (`TRADING`, `PENDING_TRADING`,
+# `PRE_DELIVERING`, `PRE_SETTLE`, `TRADING_HALT`, `TRADING_CANCEL_ONLY`) as well as missing,
+# `None`, blank, `UNKNOWN`, `MISSING_FROM_EXCHANGE_INFO`, and any unrecognized enum values.
+NON_TRADING_DELISTED_STATUSES: frozenset[str] = frozenset(
+    {"DELIVERING", "DELIVERED", "SETTLING", "CLOSE"}
+)
+
+# Minimum plausible Unix epoch millisecond for a real Binance Futures deliveryDate (2017-07-14 UTC;
+# Binance Futures launched in 2019-09). Rejects bogus 0/1/True or seconds-unit timestamps.
+MIN_DELIVERY_EPOCH_MS: int = 1_500_000_000_000
+
 
 @dataclass(frozen=True)
 class BboCrossCheck:
@@ -2807,20 +2820,21 @@ def _resolve_non_trading_exchange_reasons(
     as_of_ms: int,
 ) -> dict[str, str]:
     """Identify symbols with EXPLICIT positive non-trading/delisted status at `as_of_ms`
-    from SHA-256-anchored raw `shadow-exchange-info` (Decision 0057 / Round 42 P1).
+    from SHA-256-anchored raw `shadow-exchange-info` (Decision 0057 / Round 42 & 43 P1).
 
     - Whenever `input_manifests` references a `shadow-exchange-info/*.jsonl.gz` object, that raw
-      object MUST exist in `store` and match its manifest SHA-256 verbatim (fail-closed).
-    - Mere absence from `exchangeInfo` (`info is None`, or `MISSING_FROM_EXCHANGE_INFO` in
-      fallback `risk_triggers`) is NEVER accepted because a truncated/incomplete contract list
-      cannot prove delisting; only explicit positive exchange status (`status != "TRADING"`,
-      e.g. `SETTLING`/`CLOSE`/`DELIVERING`) or `0 < deliveryDate <= as_of_ms` qualifies.
+      object MUST exist in `store`, match its manifest SHA-256 verbatim, contain a single HTTP 200
+      `/fapi/v1/exchangeInfo` record, and parse cleanly (fail-closed).
+    - Mere absence from `exchangeInfo` (`info is None`), missing/`null`/blank/`UNKNOWN`/arbitrary
+      statuses, or pre-trade/temporary-halt statuses are NEVER accepted; ONLY an explicit status
+      in `NON_TRADING_DELISTED_STATUSES` (`DELIVERING`, `DELIVERED`, `SETTLING`, `CLOSE`) OR a
+      valid expired `deliveryDate` (`MIN_DELIVERY_EPOCH_MS <= deliveryDate <= as_of_ms`) qualifies.
     - Only when `input_manifests` has no `shadow-exchange-info` entry (e.g. minimal synthetic
-      records), falls back to objective `risk_controlled.risk_triggers` carrying an explicit
-      non-trading status (`!= "MISSING_FROM_EXCHANGE_INFO"`) or `delivery_date_reached=True`
-      (NEVER `delivery_within_buffer`).
+      records), falls back to objective `risk_controlled.risk_triggers` using the exact same
+      `NON_TRADING_DELISTED_STATUSES` allowlist or `delivery_date_reached is True` (NEVER
+      `MISSING_FROM_EXCHANGE_INFO`, `UNKNOWN`, arbitrary strings, or `delivery_within_buffer`).
     - This function alone NEVER exempts any symbol: callers MUST also pass the independent
-      exogenous Binance Vision explicit HTTP 404 confirmation gate.
+      exogenous Binance Vision explicit dual-endpoint HTTP 404 confirmation gate.
     """
     symbol_set = set(symbols)
     if not symbol_set:
@@ -2853,11 +2867,15 @@ def _resolve_non_trading_exchange_reasons(
             )
         raw_text = gzip.decompress(raw_gz).decode("utf-8")
         lines = [ln for ln in raw_text.splitlines() if ln.strip()]
-        if not lines:
-            raise ValueError(f"shadow-exchange-info 内容为空：{ex_key}")
+        if len(lines) != 1:
+            raise ValueError(f"shadow-exchange-info 应为单行记录，实际 {len(lines)} 行：{ex_key}")
         entry = json.loads(lines[0])
-        if entry.get("status") != 200:
-            raise ValueError(f"shadow-exchange-info 响应状态非 200：{ex_key}")
+        if (
+            not isinstance(entry, dict)
+            or entry.get("status") != 200
+            or entry.get("path") != "/fapi/v1/exchangeInfo"
+        ):
+            raise ValueError(f"shadow-exchange-info 记录路径或状态异常：{ex_key}")
         if "body" in entry:
             body = str(entry["body"]).encode("utf-8")
         elif "body_hex" in entry:
@@ -2872,9 +2890,14 @@ def _resolve_non_trading_exchange_reasons(
                 # list completeness or contract delisting.
                 continue
             tags: list[str] = []
-            if info.status != "TRADING":
+            # Fail closed (Round 43 P1): ONLY exact official Binance USDS-M terminal statuses
+            # qualify; missing/null/blank/UNKNOWN/pre-trade/halt/unrecognized values stay active.
+            if info.status in NON_TRADING_DELISTED_STATUSES:
                 tags.append(f"status={info.status}")
-            if info.delivery_date_ms is not None and 0 < info.delivery_date_ms <= as_of_ms:
+            if (
+                info.delivery_date_ms is not None
+                and MIN_DELIVERY_EPOCH_MS <= info.delivery_date_ms <= as_of_ms
+            ):
                 tags.append("delivery_reached")
             if tags:
                 reasons[sym] = "；".join(tags)
@@ -2885,7 +2908,10 @@ def _resolve_non_trading_exchange_reasons(
         triggers = rc.get("risk_triggers") or []
         if isinstance(triggers, list):
             for tr in triggers:
-                if not isinstance(tr, dict) or not tr.get("has_objective_exchange_evidence"):
+                if (
+                    not isinstance(tr, dict)
+                    or tr.get("has_objective_exchange_evidence") is not True
+                ):
                     continue
                 sym = str(tr.get("symbol", ""))
                 if sym not in symbol_set:
@@ -2895,11 +2921,7 @@ def _resolve_non_trading_exchange_reasons(
                     continue
                 tags = []
                 st = ev.get("status_non_trading")
-                if (
-                    isinstance(st, str)
-                    and st.strip()
-                    and st.strip() != "MISSING_FROM_EXCHANGE_INFO"
-                ):
+                if isinstance(st, str) and st.strip() in NON_TRADING_DELISTED_STATUSES:
                     tags.append(f"status={st.strip()}")
                 if ev.get("delivery_date_reached") is True:
                     tags.append("delivery_reached")

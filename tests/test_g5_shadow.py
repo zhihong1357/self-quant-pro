@@ -4152,13 +4152,15 @@ def test_vision_verify_percent_encodes_non_ascii_symbols_and_rejects_coding_erro
 def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    """Decision 0057 (incl. Round 42 P1/P2 hardening): strict triple-gate `non_trading_delisted`
+    """Decision 0057 (incl. Round 42 & 43 hardening): strict triple-gate `non_trading_delisted`
     exclusion requires:
     1. Full daily shadow SHA-256 hash-chain verification (`load_shadow_history`) BEFORE trusting
        `input_manifests` or snapshot payloads (even in standalone `verify-depth`).
     2. Explicit positive non-trading record in SHA-256-verified `shadow-exchange-info`
-       (`status != "TRADING"` or `0 < deliveryDate <= as_of_ms`; NEVER absence from an
-       incomplete list, NEVER `MISSING_FROM_EXCHANGE_INFO`, NEVER `delivery_within_buffer`).
+       (`status in NON_TRADING_DELISTED_STATUSES` or
+       `MIN_DELIVERY_EPOCH_MS <= deliveryDate <= as_of_ms`; NEVER absence from an incomplete
+       list, NEVER missing/`null`/blank/`UNKNOWN`/pre-trade/halt/arbitrary statuses, NEVER
+       `MISSING_FROM_EXCHANGE_INFO`, NEVER `delivery_within_buffer`).
     3. Explicit HTTP 404 from Binance Vision on BOTH `bookDepth` AND `aggTrades` uniformly
        (ANY existing archive — quiet/illiquid, mixed-day, wrong-day, or corrupt — or ANY
        transient 5xx/429/timeout/network error fails closed under full active BBO checks).
@@ -4537,6 +4539,234 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
     )
     assert [c.status for c in out_missing_tr.bbo_checks] == ["invalid_bbo"]
     assert [c.status for c in out_missing_tr.depth_checks] == ["missing_vision_archive"]
+
+    # 3b. Adversarial guard P1-C (Round 43 P1): Missing, null, empty, blank, UNKNOWN, pre-trade,
+    #     temporary-halt, or arbitrary unrecognized statuses (and bogus deliveryDate=1) MUST NEVER
+    #     exempt under dual-endpoint HTTP 404 — in EITHER exchangeInfo OR fallback risk_triggers!
+    #     Conversely, ALL 4 official NON_TRADING_DELISTED_STATUSES and valid expired deliveryDate
+    #     cleanly qualify under dual-endpoint HTTP 404.
+    assert set(sh.NON_TRADING_DELISTED_STATUSES) == {
+        "DELIVERING",
+        "DELIVERED",
+        "SETTLING",
+        "CLOSE",
+    }
+    bad_ex_rows: list[dict[str, object]] = [
+        {"symbol": "MISSSTATUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT"},
+        {
+            "symbol": "NULLSTATUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": None,
+            "deliveryDate": perp_default_ms,
+        },
+        {
+            "symbol": "EMPTYSTATUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": "",
+            "deliveryDate": perp_default_ms,
+        },
+        {
+            "symbol": "BLANKSTATUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": "   ",
+            "deliveryDate": perp_default_ms,
+        },
+        {
+            "symbol": "UNKSTATUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": "UNKNOWN",
+            "deliveryDate": perp_default_ms,
+        },
+        {
+            "symbol": "FOOSTATUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": "WEIRD_UNRECOGNIZED",
+            "deliveryDate": perp_default_ms,
+        },
+        {
+            "symbol": "PREDELIVUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": "PRE_DELIVERING",
+            "deliveryDate": perp_default_ms,
+        },
+        {
+            "symbol": "PRESETTLEUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": "PRE_SETTLE",
+            "deliveryDate": perp_default_ms,
+        },
+        {
+            "symbol": "PENDINGUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": "PENDING_TRADING",
+            "deliveryDate": perp_default_ms,
+        },
+        {
+            "symbol": "HALTUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": "TRADING_HALT",
+            "deliveryDate": perp_default_ms,
+        },
+        {
+            "symbol": "CANCELONLYUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": "TRADING_CANCEL_ONLY",
+            "deliveryDate": perp_default_ms,
+        },
+        {
+            "symbol": "BOGUSDELIVUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": "TRADING",
+            "deliveryDate": 1,
+        },
+    ]
+    good_ex_rows: list[dict[str, object]] = [
+        {
+            "symbol": "OKDELIVINGUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": "DELIVERING",
+            "deliveryDate": perp_default_ms,
+        },
+        {
+            "symbol": "OKDELIVEDUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": "DELIVERED",
+            "deliveryDate": perp_default_ms,
+        },
+        {
+            "symbol": "OKSETTLINGUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": "SETTLING",
+            "deliveryDate": perp_default_ms,
+        },
+        {
+            "symbol": "OKCLOSEUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": "CLOSE",
+            "deliveryDate": perp_default_ms,
+        },
+        # Missing status + valid expired deliveryDate (>= MIN_DELIVERY_EPOCH_MS, <= as_of_ms)
+        # still qualifies as independent positive delisting evidence!
+        {
+            "symbol": "OKEXPDELIVUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "deliveryDate": delist_past_ms,
+        },
+    ]
+    store_stat = LocalStore(tmp_path / "status_allowlist")
+    all_stat_rows = bad_ex_rows + good_ex_rows
+    ex_sha_stat = _write_exchange_info(store_stat, ex_key, all_stat_rows)
+    _put_chained_shadow_day(
+        store_stat,
+        {
+            "day": day_str,
+            "as_of_utc": fetched_at,
+            "input_manifests": {ex_key: ex_sha_stat},
+            "orderbook_depths": {
+                str(r["symbol"]): asdict(_empty_depth(str(r["symbol"]), event_ms=as_of_ms))
+                for r in all_stat_rows
+            },
+            "live_quotes": {},
+        },
+    )
+    out_stat = sh.verify_shadow_day_against_vision(
+        store_stat,
+        day_str,
+        fetch=lambda u: (_ for _ in ()).throw(_http_err(u, 404)),
+        code_commit=commit,
+    )
+    bad_syms = {str(r["symbol"]) for r in bad_ex_rows}
+    good_syms = {str(r["symbol"]) for r in good_ex_rows}
+    assert {c.symbol: c.status for c in out_stat.bbo_checks} == {
+        **{s: "invalid_bbo" for s in bad_syms},
+        **{s: "non_trading_delisted" for s in good_syms},
+    }
+    assert {c.symbol: c.status for c in out_stat.depth_checks} == {
+        **{s: "missing_vision_archive" for s in bad_syms},
+        **{s: "non_trading_delisted" for s in good_syms},
+    }
+
+    # Same allowlist check on fallback `risk_triggers` (when input_manifests has no exchangeInfo)!
+    fb_bad_cases: list[tuple[str, object]] = [
+        ("FBNULLUSDT", None),
+        ("FBEMPTYUSDT", ""),
+        ("FBBLANKUSDT", "   "),
+        ("FBUNKUSDT", "UNKNOWN"),
+        ("FBMISSUSDT", "MISSING_FROM_EXCHANGE_INFO"),
+        ("FBTRADINGUSDT", "TRADING"),
+        ("FBPREDELIVUSDT", "PRE_DELIVERING"),
+        ("FBHALTUSDT", "TRADING_HALT"),
+        ("FBFOOUSDT", "ARBITRARY_ENUM"),
+    ]
+    store_fb = LocalStore(tmp_path / "fallback_allowlist")
+    fb_triggers: list[dict[str, object]] = [
+        {
+            "symbol": sym,
+            "has_objective_exchange_evidence": True,
+            "triggers": ["status_non_trading"],
+            "evidence": {"status_non_trading": st_val, "delivery_date_reached": False},
+        }
+        for sym, st_val in fb_bad_cases
+    ] + [
+        {
+            "symbol": "FBCLOSEUSDT",
+            "has_objective_exchange_evidence": True,
+            "triggers": ["status_non_trading"],
+            "evidence": {"status_non_trading": "CLOSE", "delivery_date_reached": False},
+        },
+        {
+            "symbol": "FBDELIVREACHEDUSDT",
+            "has_objective_exchange_evidence": True,
+            "triggers": ["delivery_date_reached"],
+            "evidence": {"status_non_trading": "UNKNOWN", "delivery_date_reached": True},
+        },
+    ]
+    fb_all_syms = [sym for sym, _ in fb_bad_cases] + ["FBCLOSEUSDT", "FBDELIVREACHEDUSDT"]
+    _put_chained_shadow_day(
+        store_fb,
+        {
+            "day": day_str,
+            "as_of_utc": fetched_at,
+            "input_manifests": {},
+            "orderbook_depths": {
+                s: asdict(_empty_depth(s, event_ms=as_of_ms)) for s in fb_all_syms
+            },
+            "live_quotes": {},
+            "risk_controlled": {"risk_triggers": fb_triggers},
+        },
+    )
+    out_fb = sh.verify_shadow_day_against_vision(
+        store_fb,
+        day_str,
+        fetch=lambda u: (_ for _ in ()).throw(_http_err(u, 404)),
+        code_commit=commit,
+    )
+    assert {c.symbol: c.status for c in out_fb.bbo_checks} == {
+        **{sym: "invalid_bbo" for sym, _ in fb_bad_cases},
+        "FBCLOSEUSDT": "non_trading_delisted",
+        "FBDELIVREACHEDUSDT": "non_trading_delisted",
+    }
+    assert {c.symbol: c.status for c in out_fb.depth_checks} == {
+        **{sym: "missing_vision_archive" for sym, _ in fb_bad_cases},
+        "FBCLOSEUSDT": "non_trading_delisted",
+        "FBDELIVREACHEDUSDT": "non_trading_delisted",
+    }
 
     # 4. Adversarial guard P1-B & P2-1 (Round 42 P1 + P2): Even with explicit SETTLING in
     #    exchangeInfo, ANY existing Vision archive (late trades, quiet illiquid trades,
