@@ -263,16 +263,29 @@ BboCheckStatus = Literal[
 ]
 
 # Official Binance USDS-M Futures terminal/non-trading contract statuses
-# (Binance Developer Docs `ContractStatus` enum, verified 2026-12-19).
-# Explicitly excludes active/pre-trade/temporary-halt statuses (`TRADING`, `PENDING_TRADING`,
-# `PRE_DELIVERING`, `PRE_SETTLE`, `TRADING_HALT`, `TRADING_CANCEL_ONLY`) as well as missing,
-# `None`, blank, `UNKNOWN`, `MISSING_FROM_EXCHANGE_INFO`, and any unrecognized enum values.
+# (https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/common-definition,
+# page last modified 2026-12-09, verified 2026-12-19).
+# Explicitly excludes all non-terminal/active/pre-trade/temporary-halt statuses as well as
+# missing, `None`, blank, `UNKNOWN`, `MISSING_FROM_EXCHANGE_INFO`, and any unrecognized values.
 NON_TRADING_DELISTED_STATUSES: frozenset[str] = frozenset(
     {"DELIVERING", "DELIVERED", "SETTLING", "CLOSE"}
 )
 
-# Minimum plausible Unix epoch millisecond for a real Binance Futures deliveryDate (2017-07-14 UTC;
-# Binance Futures launched in 2019-09). Rejects bogus 0/1/True or seconds-unit timestamps.
+# Non-terminal / active / pre-trade / temporary-halt contract statuses that contradict an
+# expired deliveryDate claim (fail-closed when status and deliveryDate disagree).
+NON_TERMINAL_CONTRACT_STATUSES: frozenset[str] = frozenset(
+    {
+        "PENDING_TRADING",
+        "TRADING",
+        "PRE_DELIVERING",
+        "PRE_SETTLE",
+        "TRADING_HALT",
+        "TRADING_CANCEL_ONLY",
+    }
+)
+
+# Minimum plausible Unix epoch millisecond for a real Binance Futures onboardDate/deliveryDate
+# (2017-07-14 UTC; Binance Futures launched in 2019-09). Rejects 0/1/True or seconds-unit values.
 MIN_DELIVERY_EPOCH_MS: int = 1_500_000_000_000
 
 
@@ -388,21 +401,32 @@ def verify_shadow_chain(records: list[dict[str, object]]) -> None:
 # --- Public API payload parsers ----------------------------------------------
 
 
+def _strict_int_ms(value: object) -> int | None:
+    """Accept strictly native JSON integers (rejecting booleans, floats, strings, None)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def parse_exchange_info(body: bytes) -> dict[str, ContractStatus]:
     """Parse `/fapi/v1/exchangeInfo` into USDT-margined perpetual contract statuses."""
     payload = json.loads(body)
+    if not isinstance(payload, dict) or not isinstance(payload.get("symbols"), list):
+        raise ValueError("exchangeInfo 格式异常：缺少 symbols 列表")
     out: dict[str, ContractStatus] = {}
-    for row in payload.get("symbols", []):
+    for row in payload["symbols"]:
+        if not isinstance(row, dict):
+            continue
         if row.get("contractType") != "PERPETUAL" or row.get("quoteAsset") != "USDT":
             continue
         sym = str(row["symbol"])
-        delivery = row.get("deliveryDate")
-        onboard = row.get("onboardDate")
+        if sym in out:
+            raise ValueError(f"exchangeInfo 中存在重复永续合约：{sym}")
+        raw_status = row.get("status")
+        status = raw_status if isinstance(raw_status, str) else "UNKNOWN"
         out[sym] = ContractStatus(
             symbol=sym,
-            status=str(row.get("status", "UNKNOWN")),
-            delivery_date_ms=int(delivery) if delivery is not None else None,
-            onboard_date_ms=int(onboard) if onboard is not None else None,
+            status=status,
+            delivery_date_ms=_strict_int_ms(row.get("deliveryDate")),
+            onboard_date_ms=_strict_int_ms(row.get("onboardDate")),
         )
     if not out:
         raise ValueError("exchangeInfo 中未解析到任何 USDT 永续合约")
@@ -2812,6 +2836,26 @@ def _record_as_of_ms(record: dict[str, object], day_str: str) -> int:
     return int(datetime.fromisoformat(f"{day_str}T00:05:00+00:00").timestamp() * 1000)
 
 
+def has_valid_expired_delivery(info: ContractStatus, *, as_of_ms: int) -> bool:
+    """True only when raw `exchangeInfo` proves an expired delivery timestamp consistent with
+    both `onboardDate` and `status` (Decision 0057 / Round 44 P2).
+
+    - Both `onboard_date_ms` and `delivery_date_ms` must be strict non-bool integer milliseconds.
+    - Must satisfy `MIN_DELIVERY_EPOCH_MS <= onboard_date_ms < delivery_date_ms <= as_of_ms`.
+    - Must NOT contradict any known non-terminal status (`NON_TERMINAL_CONTRACT_STATUSES`).
+    """
+    delivery = info.delivery_date_ms
+    onboard = info.onboard_date_ms
+    return (
+        isinstance(delivery, int)
+        and not isinstance(delivery, bool)
+        and isinstance(onboard, int)
+        and not isinstance(onboard, bool)
+        and MIN_DELIVERY_EPOCH_MS <= onboard < delivery <= as_of_ms
+        and info.status not in NON_TERMINAL_CONTRACT_STATUSES
+    )
+
+
 def _resolve_non_trading_exchange_reasons(
     store: Store,
     record: dict[str, object],
@@ -2820,19 +2864,18 @@ def _resolve_non_trading_exchange_reasons(
     as_of_ms: int,
 ) -> dict[str, str]:
     """Identify symbols with EXPLICIT positive non-trading/delisted status at `as_of_ms`
-    from SHA-256-anchored raw `shadow-exchange-info` (Decision 0057 / Round 42 & 43 P1).
+    strictly from SHA-256-anchored raw `shadow-exchange-info` (Decision 0057 / Rounds 42–44).
 
-    - Whenever `input_manifests` references a `shadow-exchange-info/*.jsonl.gz` object, that raw
-      object MUST exist in `store`, match its manifest SHA-256 verbatim, contain a single HTTP 200
-      `/fapi/v1/exchangeInfo` record, and parse cleanly (fail-closed).
+    - Every real Tokyo daily shadow record unconditionally anchors `shadow-exchange-info/*.jsonl.gz`
+      in `input_manifests`. When no such manifest entry exists (e.g., minimal synthetic fixtures),
+      returns `{}` fail-closed rather than trusting unverified `risk_triggers` booleans.
+    - Whenever `input_manifests` references `shadow-exchange-info/*.jsonl.gz`, that raw object
+      MUST be unique, exist in `store`, match its manifest SHA-256 verbatim, contain a single
+      HTTP 200 `/fapi/v1/exchangeInfo` record, and parse cleanly without duplicate symbols.
     - Mere absence from `exchangeInfo` (`info is None`), missing/`null`/blank/`UNKNOWN`/arbitrary
-      statuses, or pre-trade/temporary-halt statuses are NEVER accepted; ONLY an explicit status
-      in `NON_TRADING_DELISTED_STATUSES` (`DELIVERING`, `DELIVERED`, `SETTLING`, `CLOSE`) OR a
-      valid expired `deliveryDate` (`MIN_DELIVERY_EPOCH_MS <= deliveryDate <= as_of_ms`) qualifies.
-    - Only when `input_manifests` has no `shadow-exchange-info` entry (e.g. minimal synthetic
-      records), falls back to objective `risk_controlled.risk_triggers` using the exact same
-      `NON_TRADING_DELISTED_STATUSES` allowlist or `delivery_date_reached is True` (NEVER
-      `MISSING_FROM_EXCHANGE_INFO`, `UNKNOWN`, arbitrary strings, or `delivery_within_buffer`).
+      statuses, or non-terminal statuses are NEVER accepted on status alone; ONLY an explicit
+      status in `NON_TRADING_DELISTED_STATUSES` (`DELIVERING`, `DELIVERED`, `SETTLING`, `CLOSE`)
+      OR `has_valid_expired_delivery(info, as_of_ms=as_of_ms)` qualifies.
     - This function alone NEVER exempts any symbol: callers MUST also pass the independent
       exogenous Binance Vision explicit dual-endpoint HTTP 404 confirmation gate.
     """
@@ -2849,84 +2892,57 @@ def _resolve_non_trading_exchange_reasons(
             and k.startswith(f"{api.RAW_PREFIX}shadow-exchange-info/")
             and k.endswith(".jsonl.gz")
         )
-
+    if not ex_keys:
+        # Fail closed (Round 44 P2): never trust unverified `risk_triggers` booleans without
+        # SHA-256-anchored raw `shadow-exchange-info` timestamps & statuses.
+        return {}
+    if len(ex_keys) > 1:
+        raise ValueError(f"影子记录包含多个 shadow-exchange-info 清单键：{ex_keys}")
+    ex_key = ex_keys[0]
+    expected_sha = str(manifests[ex_key]).strip()  # type: ignore[index]
+    if not store.exists(ex_key):
+        raise FileNotFoundError(f"影子记录引用的原始 exchangeInfo 缺失：{ex_key}")
+    raw_gz = store.get(ex_key)
+    actual_sha = hashlib.sha256(raw_gz).hexdigest()
+    if actual_sha != expected_sha:
+        raise ValueError(
+            f"shadow-exchange-info 校验和不符：{ex_key}"
+            f"（清单 {expected_sha[:12]} != 实际 {actual_sha[:12]}）"
+        )
+    raw_text = gzip.decompress(raw_gz).decode("utf-8")
+    lines = [ln for ln in raw_text.splitlines() if ln.strip()]
+    if len(lines) != 1:
+        raise ValueError(f"shadow-exchange-info 应为单行记录，实际 {len(lines)} 行：{ex_key}")
+    entry = json.loads(lines[0])
+    if (
+        not isinstance(entry, dict)
+        or entry.get("status") != 200
+        or entry.get("path") != "/fapi/v1/exchangeInfo"
+    ):
+        raise ValueError(f"shadow-exchange-info 记录路径或状态异常：{ex_key}")
+    if "body" in entry:
+        body = str(entry["body"]).encode("utf-8")
+    elif "body_hex" in entry:
+        body = bytes.fromhex(str(entry["body_hex"]))
+    else:
+        raise ValueError(f"shadow-exchange-info 缺少响应体：{ex_key}")
+    contracts = parse_exchange_info(body)
     reasons: dict[str, str] = {}
-    if ex_keys:
-        if len(ex_keys) > 1:
-            raise ValueError(f"影子记录包含多个 shadow-exchange-info 清单键：{ex_keys}")
-        ex_key = ex_keys[0]
-        expected_sha = str(manifests[ex_key]).strip()  # type: ignore[index]
-        if not store.exists(ex_key):
-            raise FileNotFoundError(f"影子记录引用的原始 exchangeInfo 缺失：{ex_key}")
-        raw_gz = store.get(ex_key)
-        actual_sha = hashlib.sha256(raw_gz).hexdigest()
-        if actual_sha != expected_sha:
-            raise ValueError(
-                f"shadow-exchange-info 校验和不符：{ex_key}"
-                f"（清单 {expected_sha[:12]} != 实际 {actual_sha[:12]}）"
-            )
-        raw_text = gzip.decompress(raw_gz).decode("utf-8")
-        lines = [ln for ln in raw_text.splitlines() if ln.strip()]
-        if len(lines) != 1:
-            raise ValueError(f"shadow-exchange-info 应为单行记录，实际 {len(lines)} 行：{ex_key}")
-        entry = json.loads(lines[0])
-        if (
-            not isinstance(entry, dict)
-            or entry.get("status") != 200
-            or entry.get("path") != "/fapi/v1/exchangeInfo"
-        ):
-            raise ValueError(f"shadow-exchange-info 记录路径或状态异常：{ex_key}")
-        if "body" in entry:
-            body = str(entry["body"]).encode("utf-8")
-        elif "body_hex" in entry:
-            body = bytes.fromhex(str(entry["body_hex"]))
-        else:
-            raise ValueError(f"shadow-exchange-info 缺少响应体：{ex_key}")
-        contracts = parse_exchange_info(body)
-        for sym in sorted(symbol_set):
-            info = contracts.get(sym)
-            if info is None:
-                # Fail closed (Round 42 P1): absence from an exchangeInfo payload does not prove
-                # list completeness or contract delisting.
-                continue
-            tags: list[str] = []
-            # Fail closed (Round 43 P1): ONLY exact official Binance USDS-M terminal statuses
-            # qualify; missing/null/blank/UNKNOWN/pre-trade/halt/unrecognized values stay active.
-            if info.status in NON_TRADING_DELISTED_STATUSES:
-                tags.append(f"status={info.status}")
-            if (
-                info.delivery_date_ms is not None
-                and MIN_DELIVERY_EPOCH_MS <= info.delivery_date_ms <= as_of_ms
-            ):
-                tags.append("delivery_reached")
-            if tags:
-                reasons[sym] = "；".join(tags)
-        return reasons
-
-    rc = record.get("risk_controlled")
-    if isinstance(rc, dict):
-        triggers = rc.get("risk_triggers") or []
-        if isinstance(triggers, list):
-            for tr in triggers:
-                if (
-                    not isinstance(tr, dict)
-                    or tr.get("has_objective_exchange_evidence") is not True
-                ):
-                    continue
-                sym = str(tr.get("symbol", ""))
-                if sym not in symbol_set:
-                    continue
-                ev = tr.get("evidence")
-                if not isinstance(ev, dict):
-                    continue
-                tags = []
-                st = ev.get("status_non_trading")
-                if isinstance(st, str) and st.strip() in NON_TRADING_DELISTED_STATUSES:
-                    tags.append(f"status={st.strip()}")
-                if ev.get("delivery_date_reached") is True:
-                    tags.append("delivery_reached")
-                if tags:
-                    reasons[sym] = "；".join(tags)
+    for sym in sorted(symbol_set):
+        info = contracts.get(sym)
+        if info is None:
+            # Fail closed (Round 42 P1): absence from an exchangeInfo payload does not prove
+            # list completeness or contract delisting.
+            continue
+        tags: list[str] = []
+        # Fail closed (Rounds 43–44): ONLY exact official Binance USDS-M terminal statuses OR
+        # strictly consistent expired `onboardDate < deliveryDate <= as_of_ms` qualify.
+        if info.status in NON_TRADING_DELISTED_STATUSES:
+            tags.append(f"status={info.status}")
+        if has_valid_expired_delivery(info, as_of_ms=as_of_ms):
+            tags.append("delivery_reached")
+        if tags:
+            reasons[sym] = "；".join(tags)
     return reasons
 
 

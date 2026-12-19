@@ -4152,15 +4152,14 @@ def test_vision_verify_percent_encodes_non_ascii_symbols_and_rejects_coding_erro
 def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    """Decision 0057 (incl. Round 42 & 43 hardening): strict triple-gate `non_trading_delisted`
+    """Decision 0057 (incl. Rounds 42–44 hardening): strict triple-gate `non_trading_delisted`
     exclusion requires:
     1. Full daily shadow SHA-256 hash-chain verification (`load_shadow_history`) BEFORE trusting
        `input_manifests` or snapshot payloads (even in standalone `verify-depth`).
-    2. Explicit positive non-trading record in SHA-256-verified `shadow-exchange-info`
-       (`status in NON_TRADING_DELISTED_STATUSES` or
-       `MIN_DELIVERY_EPOCH_MS <= deliveryDate <= as_of_ms`; NEVER absence from an incomplete
-       list, NEVER missing/`null`/blank/`UNKNOWN`/pre-trade/halt/arbitrary statuses, NEVER
-       `MISSING_FROM_EXCHANGE_INFO`, NEVER `delivery_within_buffer`).
+    2. Explicit positive non-trading record strictly from SHA-256-anchored `shadow-exchange-info`
+       (`status in NON_TRADING_DELISTED_STATUSES` or `has_valid_expired_delivery` enforcing
+       strict integer ms `MIN_DELIVERY_EPOCH_MS <= onboardDate < deliveryDate <= as_of_ms`
+       with no non-terminal status contradiction; ZERO unverified `risk_triggers` fallback).
     3. Explicit HTTP 404 from Binance Vision on BOTH `bookDepth` AND `aggTrades` uniformly
        (ANY existing archive — quiet/illiquid, mixed-day, wrong-day, or corrupt — or ANY
        transient 5xx/429/timeout/network error fails closed under full active BBO checks).
@@ -4540,17 +4539,22 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
     assert [c.status for c in out_missing_tr.bbo_checks] == ["invalid_bbo"]
     assert [c.status for c in out_missing_tr.depth_checks] == ["missing_vision_archive"]
 
-    # 3b. Adversarial guard P1-C (Round 43 P1): Missing, null, empty, blank, UNKNOWN, pre-trade,
-    #     temporary-halt, or arbitrary unrecognized statuses (and bogus deliveryDate=1) MUST NEVER
-    #     exempt under dual-endpoint HTTP 404 — in EITHER exchangeInfo OR fallback risk_triggers!
-    #     Conversely, ALL 4 official NON_TRADING_DELISTED_STATUSES and valid expired deliveryDate
-    #     cleanly qualify under dual-endpoint HTTP 404.
+    # 3b. Adversarial guard P1-C & P2-3 (Rounds 43–44):
+    #     - Missing/null/empty/blank/UNKNOWN/non-terminal/unrecognized statuses NEVER exempt.
+    #     - Expired `deliveryDate` MUST satisfy strict int ms
+    #       `MIN_DELIVERY_EPOCH_MS <= onboardDate < deliveryDate <= as_of_ms` AND NOT contradict
+    #       any known non-terminal status (`NON_TERMINAL_CONTRACT_STATUSES`).
+    #     - Missing/invalid `onboardDate`, `deliveryDate <= onboardDate`, seconds/bool/float/str
+    #       timestamps, and duplicate perpetual symbols all fail closed.
+    #     - Without SHA-256-anchored `shadow-exchange-info` in `input_manifests`, unverified
+    #       `risk_triggers` booleans NEVER grant exemption.
     assert set(sh.NON_TRADING_DELISTED_STATUSES) == {
         "DELIVERING",
         "DELIVERED",
         "SETTLING",
         "CLOSE",
     }
+    onboard_past_ms = int(datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC).timestamp() * 1000)
     bad_ex_rows: list[dict[str, object]] = [
         {"symbol": "MISSSTATUSDT", "contractType": "PERPETUAL", "quoteAsset": "USDT"},
         {
@@ -4558,6 +4562,7 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             "contractType": "PERPETUAL",
             "quoteAsset": "USDT",
             "status": None,
+            "onboardDate": onboard_past_ms,
             "deliveryDate": perp_default_ms,
         },
         {
@@ -4565,6 +4570,7 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             "contractType": "PERPETUAL",
             "quoteAsset": "USDT",
             "status": "",
+            "onboardDate": onboard_past_ms,
             "deliveryDate": perp_default_ms,
         },
         {
@@ -4572,6 +4578,7 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             "contractType": "PERPETUAL",
             "quoteAsset": "USDT",
             "status": "   ",
+            "onboardDate": onboard_past_ms,
             "deliveryDate": perp_default_ms,
         },
         {
@@ -4579,6 +4586,7 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             "contractType": "PERPETUAL",
             "quoteAsset": "USDT",
             "status": "UNKNOWN",
+            "onboardDate": onboard_past_ms,
             "deliveryDate": perp_default_ms,
         },
         {
@@ -4586,41 +4594,7 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             "contractType": "PERPETUAL",
             "quoteAsset": "USDT",
             "status": "WEIRD_UNRECOGNIZED",
-            "deliveryDate": perp_default_ms,
-        },
-        {
-            "symbol": "PREDELIVUSDT",
-            "contractType": "PERPETUAL",
-            "quoteAsset": "USDT",
-            "status": "PRE_DELIVERING",
-            "deliveryDate": perp_default_ms,
-        },
-        {
-            "symbol": "PRESETTLEUSDT",
-            "contractType": "PERPETUAL",
-            "quoteAsset": "USDT",
-            "status": "PRE_SETTLE",
-            "deliveryDate": perp_default_ms,
-        },
-        {
-            "symbol": "PENDINGUSDT",
-            "contractType": "PERPETUAL",
-            "quoteAsset": "USDT",
-            "status": "PENDING_TRADING",
-            "deliveryDate": perp_default_ms,
-        },
-        {
-            "symbol": "HALTUSDT",
-            "contractType": "PERPETUAL",
-            "quoteAsset": "USDT",
-            "status": "TRADING_HALT",
-            "deliveryDate": perp_default_ms,
-        },
-        {
-            "symbol": "CANCELONLYUSDT",
-            "contractType": "PERPETUAL",
-            "quoteAsset": "USDT",
-            "status": "TRADING_CANCEL_ONLY",
+            "onboardDate": onboard_past_ms,
             "deliveryDate": perp_default_ms,
         },
         {
@@ -4628,8 +4602,102 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             "contractType": "PERPETUAL",
             "quoteAsset": "USDT",
             "status": "TRADING",
+            "onboardDate": onboard_past_ms,
             "deliveryDate": 1,
         },
+        # Round 44 P2: deliveryDate < onboardDate (both with TRADING and missing status)
+        {
+            "symbol": "DELIVBEFOREONBUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "status": "TRADING",
+            "onboardDate": 1_700_000_000_000,
+            "deliveryDate": 1_600_000_000_000,
+        },
+        {
+            "symbol": "DELIVBEFOREONBUNKUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "onboardDate": 1_700_000_000_000,
+            "deliveryDate": 1_600_000_000_000,
+        },
+        # Round 44 P2: deliveryDate == onboardDate
+        {
+            "symbol": "DELIVEQONBUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "onboardDate": delist_past_ms,
+            "deliveryDate": delist_past_ms,
+        },
+        # Round 44 P2: missing / invalid onboardDate with expired deliveryDate
+        {
+            "symbol": "NOONBUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "deliveryDate": delist_past_ms,
+        },
+        {
+            "symbol": "SECONBUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "onboardDate": 1_700_000_000,
+            "deliveryDate": delist_past_ms,
+        },
+        {
+            "symbol": "BOOLONBUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "onboardDate": True,
+            "deliveryDate": delist_past_ms,
+        },
+        {
+            "symbol": "FLOATONBUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "onboardDate": float(onboard_past_ms),
+            "deliveryDate": delist_past_ms,
+        },
+        # Round 44 P2: seconds / bool / float / string deliveryDate with valid onboardDate
+        {
+            "symbol": "SECDELIVUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "onboardDate": onboard_past_ms,
+            "deliveryDate": 1_700_000_000,
+        },
+        {
+            "symbol": "BOOLDELIVUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "onboardDate": onboard_past_ms,
+            "deliveryDate": True,
+        },
+        {
+            "symbol": "FLOATDELIVUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "onboardDate": onboard_past_ms,
+            "deliveryDate": float(delist_past_ms),
+        },
+        {
+            "symbol": "STRDELIVUSDT",
+            "contractType": "PERPETUAL",
+            "quoteAsset": "USDT",
+            "onboardDate": onboard_past_ms,
+            "deliveryDate": str(delist_past_ms),
+        },
+        # Round 44 P2: ALL known non-terminal statuses contradicting valid expired deliveryDate
+        *[
+            {
+                "symbol": f"CONFLICT{idx}USDT",
+                "contractType": "PERPETUAL",
+                "quoteAsset": "USDT",
+                "status": st_name,
+                "onboardDate": onboard_past_ms,
+                "deliveryDate": delist_past_ms,
+            }
+            for idx, st_name in enumerate(sorted(sh.NON_TERMINAL_CONTRACT_STATUSES))
+        ],
     ]
     good_ex_rows: list[dict[str, object]] = [
         {
@@ -4637,6 +4705,7 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             "contractType": "PERPETUAL",
             "quoteAsset": "USDT",
             "status": "DELIVERING",
+            "onboardDate": onboard_past_ms,
             "deliveryDate": perp_default_ms,
         },
         {
@@ -4644,6 +4713,7 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             "contractType": "PERPETUAL",
             "quoteAsset": "USDT",
             "status": "DELIVERED",
+            "onboardDate": onboard_past_ms,
             "deliveryDate": perp_default_ms,
         },
         {
@@ -4651,6 +4721,7 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             "contractType": "PERPETUAL",
             "quoteAsset": "USDT",
             "status": "SETTLING",
+            "onboardDate": onboard_past_ms,
             "deliveryDate": perp_default_ms,
         },
         {
@@ -4658,14 +4729,16 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             "contractType": "PERPETUAL",
             "quoteAsset": "USDT",
             "status": "CLOSE",
+            "onboardDate": onboard_past_ms,
             "deliveryDate": perp_default_ms,
         },
-        # Missing status + valid expired deliveryDate (>= MIN_DELIVERY_EPOCH_MS, <= as_of_ms)
+        # Missing status + valid strict integer ms onboardDate < deliveryDate <= as_of_ms
         # still qualifies as independent positive delisting evidence!
         {
             "symbol": "OKEXPDELIVUSDT",
             "contractType": "PERPETUAL",
             "quoteAsset": "USDT",
+            "onboardDate": onboard_past_ms,
             "deliveryDate": delist_past_ms,
         },
     ]
@@ -4702,42 +4775,47 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
         **{s: "non_trading_delisted" for s in good_syms},
     }
 
-    # Same allowlist check on fallback `risk_triggers` (when input_manifests has no exchangeInfo)!
-    fb_bad_cases: list[tuple[str, object]] = [
-        ("FBNULLUSDT", None),
-        ("FBEMPTYUSDT", ""),
-        ("FBBLANKUSDT", "   "),
-        ("FBUNKUSDT", "UNKNOWN"),
-        ("FBMISSUSDT", "MISSING_FROM_EXCHANGE_INFO"),
-        ("FBTRADINGUSDT", "TRADING"),
-        ("FBPREDELIVUSDT", "PRE_DELIVERING"),
-        ("FBHALTUSDT", "TRADING_HALT"),
-        ("FBFOOUSDT", "ARBITRARY_ENUM"),
+    # Duplicate perpetual symbol in exchangeInfo MUST raise ValueError (fail-closed)!
+    dup_body = json.dumps(
+        {
+            "symbols": [
+                {
+                    "symbol": "BTCUSDT",
+                    "contractType": "PERPETUAL",
+                    "quoteAsset": "USDT",
+                    "status": "TRADING",
+                },
+                {
+                    "symbol": "BTCUSDT",
+                    "contractType": "PERPETUAL",
+                    "quoteAsset": "USDT",
+                    "status": "SETTLING",
+                },
+            ]
+        }
+    ).encode("utf-8")
+    with pytest.raises(ValueError, match="重复永续合约"):
+        sh.parse_exchange_info(dup_body)
+
+    # Without SHA-256-anchored `shadow-exchange-info` in `input_manifests`, NO `risk_triggers`
+    # entry (not even status_non_trading="CLOSE" or delivery_date_reached=True) may exempt!
+    fb_cases: list[tuple[str, object, bool]] = [
+        ("FBNULLUSDT", None, False),
+        ("FBUNKUSDT", "UNKNOWN", False),
+        ("FBMISSUSDT", "MISSING_FROM_EXCHANGE_INFO", False),
+        ("FBCLOSEUSDT", "CLOSE", False),
+        ("FBDELIVREACHEDUSDT", "UNKNOWN", True),
     ]
-    store_fb = LocalStore(tmp_path / "fallback_allowlist")
+    store_fb = LocalStore(tmp_path / "no_exinfo_no_fallback")
     fb_triggers: list[dict[str, object]] = [
         {
             "symbol": sym,
             "has_objective_exchange_evidence": True,
             "triggers": ["status_non_trading"],
-            "evidence": {"status_non_trading": st_val, "delivery_date_reached": False},
+            "evidence": {"status_non_trading": st_val, "delivery_date_reached": reached},
         }
-        for sym, st_val in fb_bad_cases
-    ] + [
-        {
-            "symbol": "FBCLOSEUSDT",
-            "has_objective_exchange_evidence": True,
-            "triggers": ["status_non_trading"],
-            "evidence": {"status_non_trading": "CLOSE", "delivery_date_reached": False},
-        },
-        {
-            "symbol": "FBDELIVREACHEDUSDT",
-            "has_objective_exchange_evidence": True,
-            "triggers": ["delivery_date_reached"],
-            "evidence": {"status_non_trading": "UNKNOWN", "delivery_date_reached": True},
-        },
+        for sym, st_val, reached in fb_cases
     ]
-    fb_all_syms = [sym for sym, _ in fb_bad_cases] + ["FBCLOSEUSDT", "FBDELIVREACHEDUSDT"]
     _put_chained_shadow_day(
         store_fb,
         {
@@ -4745,7 +4823,7 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             "as_of_utc": fetched_at,
             "input_manifests": {},
             "orderbook_depths": {
-                s: asdict(_empty_depth(s, event_ms=as_of_ms)) for s in fb_all_syms
+                sym: asdict(_empty_depth(sym, event_ms=as_of_ms)) for sym, _, _ in fb_cases
             },
             "live_quotes": {},
             "risk_controlled": {"risk_triggers": fb_triggers},
@@ -4758,14 +4836,10 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
         code_commit=commit,
     )
     assert {c.symbol: c.status for c in out_fb.bbo_checks} == {
-        **{sym: "invalid_bbo" for sym, _ in fb_bad_cases},
-        "FBCLOSEUSDT": "non_trading_delisted",
-        "FBDELIVREACHEDUSDT": "non_trading_delisted",
+        sym: "invalid_bbo" for sym, _, _ in fb_cases
     }
     assert {c.symbol: c.status for c in out_fb.depth_checks} == {
-        **{sym: "missing_vision_archive" for sym, _ in fb_bad_cases},
-        "FBCLOSEUSDT": "non_trading_delisted",
-        "FBDELIVREACHEDUSDT": "non_trading_delisted",
+        sym: "missing_vision_archive" for sym, _, _ in fb_cases
     }
 
     # 4. Adversarial guard P1-B & P2-1 (Round 42 P1 + P2): Even with explicit SETTLING in
