@@ -13,15 +13,15 @@
   1. **核验层双重客观排除与防篡改 AND 门禁（`src/sqp/shadow/u1_h0009.py`）**：
      - `DepthCheckStatus` 与 `BboCheckStatus` 新增 `"non_trading_delisted"`；
      - `_resolve_non_trading_exchange_reasons` 从 `input_manifests` 定位原始 `shadow-exchange-info/*.jsonl.gz`，**失败即停校验 SHA-256**，仅在合约已从 `exchangeInfo` 移除、`status != "TRADING"` 或 `0 < deliveryDate <= as_of_ms` 时认定非交易（`delivery_within_buffer` 仍在交易，绝不排除）；
-     - 独立外部 Binance Vision 确认门禁：`bookDepth` 须无当日归档；`aggTrades` 须无当日归档，或经**全日不截断扫描**（`scan_to_end=True`，`AggScanResult.max_seen_ts_ms`）确认全天最后一笔成交严格早于 `as_of_ms - max_win`。若 Vision 当日存在任意采样后成交或归档损坏（`valid_rows == 0`），立即驳回排除申请并回落到原硬错误判定，杜绝东京端伪造下架掩盖活跃合约异常。
+     - 独立外部 Binance Vision 确认门禁（含第 42 轮独立复审加固）：严格区分明确 `HTTP 404`（`_is_vision_confirmed_404`）与 5xx/429/超时/断网等临时故障（临时故障一律 fail-closed 拒排除）；`bookDepth` 须明确返回 HTTP 404；`aggTrades` 须明确返回 HTTP 404，或经**全日不截断扫描至自然 EOF**（`scan_to_end=True`、`scanned_to_eof=True`、`malformed_rows == 0`、`valid_rows > 0`、`csv.Error` 拦截）且 `day_start_ms <= max_seen_ts_ms < as_of_ms - max_win` 确认采样时刻及之后至文件尾无任何成交。决策 0057 同步明示威胁模型与双 Binance 源信任边界。
   2. **结算审计与 CLI 展示（`src/sqp/shadow/u1_settlement.py`、`src/sqp/cli.py`）**：
      - `audit_g5_bbo_settlement` 将双重验证的 `non_trading_delisted` 剥离出活跃 `hard_errors` / `missing_archives` / 分组与单合约分母，活跃合约继续维持 100% 零容忍与 `zero_bbo_snapshots` 拦截；私有报告 JSON 显式留存 `excluded_non_trading_count` 与 `excluded_non_trading_snapshots`；
      - `verify-depth` 与 `settle-audit` CLI 仅打印整数计数 `已下架跳过 N`（严守规则 3 零行情数值），且全下架无活跃通过样本的 `verify-depth` 仍返回退出码 `2`。
   3. **操作文档更新（`docs/gcp-shadow-u1.md`）**：按“先演练、后登记”将 12-24 演练候选 `expected_commit` 更新为本 PR 合并进 `main` 后的合并提交号；`g5_settlement_commit` 仍暂不登记。
-  4. **回归与对抗测试（`tests/test_g5_shadow.py`）**：覆盖 `SETTLING` 空盘口/单侧残留/双侧过期残留/彻底移除/当日早间下架正常跳过、`delivery_within_buffer` 必拒排除、伪造 `SETTLING` + 2 日前时间戳 + 12 小时后真实成交被 `scan_to_end` 拦截、损坏 Vision 归档拒排除、`shadow-exchange-info` 缺文件与 SHA-256 篡改失败即停、`audit_g5_bbo_settlement` 活跃硬错误仍拦截与全下架 `zero_bbo_snapshots` 拦截，以及 CLI 退出码与零行情输出。
+  4. **回归与对抗测试（`tests/test_g5_shadow.py`）**：覆盖 `SETTLING` 空盘口/单侧残留/双侧过期残留/彻底移除/当日早间下架正常跳过、`delivery_within_buffer` 必拒排除、HTTP 503 / `TimeoutError` / `IncompleteRead` / 通用 `OSError` 非 404 临时故障必拒排除、含坏行 CSV（`malformed_rows > 0`）/ 未读至 EOF（`scanned_to_eof=False`）/ 跨日前一日归档（`< day_start_ms`）必拒排除、伪造 `SETTLING` + 2 日前时间戳 + 12 小时后真实成交被 `scan_to_end` 拦截、损坏 Vision 归档拒排除、`shadow-exchange-info` 缺文件与 SHA-256 篡改失败即停、`audit_g5_bbo_settlement` 活跃硬错误仍拦截与全下架 `zero_bbo_snapshots` 拦截，以及 CLI 退出码与零行情输出。
 
 **下一步**
-- 将 **第 41 轮极小复审包（`review_package_b41_pr62_non_trading_delisted.md`）** 交模型 B 独立复审签字；
+- 将 **第 42 轮代码级完整 Diff 复审包（`review_package_b42_pr62_full_diff_c1_c10.md`，含完整 `git diff` 与 C1–C10 逐项定位）** 交独立复审模型完成最终代码级签字；
 - 签字后所有者以 **`Create a merge commit`** 合并 PR #62（继续**不要**触碰东京区 `815d69d` 影子作业）；
 - 合并后可选对 `2026-12-16` 重跑一次 `shadow-depth-verify` 实证 `BBO无效 0`、`缺公开归档 0`、`已下架跳过 2`；
 - 按既定运营日程推进：

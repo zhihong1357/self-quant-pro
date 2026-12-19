@@ -4384,6 +4384,12 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
         f"2,4.99,1.0,2,2,{intraday_delist_ms},true\n"
     )
 
+    import http.client
+    import urllib.error
+
+    def _http_err(url: str, code: int) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError(url, code, f"HTTP {code}", {}, None)  # type: ignore[arg-type]
+
     def _happy_fetch(url: str) -> bytes:
         for active in ("BTCUSDT", "SOONUSDT"):
             if f"/{active}/" in url:
@@ -4391,10 +4397,10 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
                     return _zip_csv(f"{active}-bookDepth-{day_str}.csv", depth_csv_ok)
                 if "/aggTrades/" in url:
                     return _zip_csv(f"{active}-aggTrades-{day_str}.csv", agg_csv_ok)
-                raise OSError("404 k1m")
+                raise _http_err(url, 404)
         if "/INTRAUSDT/" in url and "/aggTrades/" in url:
             return _zip_csv(f"INTRAUSDT-aggTrades-{day_str}.csv", agg_csv_intra)
-        raise OSError("404 delisted")
+        raise _http_err(url, 404)
 
     commit = "d" * 40
     outcome = sh.verify_shadow_day_against_vision(
@@ -4487,7 +4493,7 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
     out_soon = sh.verify_shadow_day_against_vision(
         store_soon,
         day_str,
-        fetch=lambda _u: (_ for _ in ()).throw(OSError("404")),
+        fetch=lambda u: (_ for _ in ()).throw(_http_err(u, 404)),
         code_commit=commit,
     )
     assert [c.status for c in out_soon.bbo_checks] == ["invalid_bbo"]
@@ -4530,7 +4536,7 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
             return _zip_csv(f"BTCUSDT-bookDepth-{day_str}.csv", depth_csv_ok)
         if "/aggTrades/" in url:
             return _zip_csv(f"BTCUSDT-aggTrades-{day_str}.csv", agg_csv_late)
-        raise OSError("404")
+        raise _http_err(url, 404)
 
     out_tamper = sh.verify_shadow_day_against_vision(
         store_tamper, day_str, fetch=_tamper_fetch, code_commit=commit
@@ -4538,16 +4544,107 @@ def test_decision_0057_non_trading_delisted_double_proof_and_adversarial_guards(
     assert [c.status for c in out_tamper.bbo_checks] == ["invalid_bbo"]
     assert [c.status for c in out_tamper.depth_checks] == ["levels_insufficient"]
 
-    # 4. Adversarial guard C: Corrupt Vision aggTrades ZIP on SETTLING contract MUST NOT exempt!
+    # 4. Adversarial guard C (Round 42 §2.2/C5): Transient non-404 errors (HTTP 503, 429, Timeout,
+    #    IncompleteRead, generic OSError) MUST NEVER be treated as confirmed Vision 404!
+    for transient_exc in (
+        _http_err("https://data.binance.vision/x", 503),
+        _http_err("https://data.binance.vision/x", 429),
+        TimeoutError("read timed out"),
+        http.client.IncompleteRead(b"partial"),
+        OSError("connection reset"),
+    ):
+        out_transient = sh.verify_shadow_day_against_vision(
+            store_tamper,
+            day_str,
+            fetch=lambda _u, exc=transient_exc: (_ for _ in ()).throw(exc),
+            code_commit=commit,
+        )
+        assert [c.status for c in out_transient.depth_checks] == ["missing_vision_archive"]
+        assert [c.status for c in out_transient.bbo_checks] == ["invalid_bbo"]
+
+    # Direct calls without `confirmed_404_symbols` must default fail-closed!
+    direct_depth = sh.verify_depth_against_vision(
+        {"BTCUSDT": _empty_depth("BTCUSDT", event_ms=delist_past_ms)},
+        {"BTCUSDT": None},
+        day_str=day_str,
+        non_trading_reasons={"BTCUSDT": "status=SETTLING"},
+    )
+    assert [c.status for c in direct_depth] == ["missing_vision_archive"]
+    direct_bbo = sh.verify_bbo_against_agg_trades(
+        {"BTCUSDT": _empty_depth("BTCUSDT", event_ms=delist_past_ms)},
+        {"BTCUSDT": None},
+        day_str=day_str,
+        non_trading_reasons={"BTCUSDT": "status=SETTLING"},
+        as_of_ms=as_of_ms,
+    )
+    assert [c.status for c in direct_bbo] == ["invalid_bbo"]
+
+    # 4b. Adversarial guard C2 (Round 42 §2.3/C4): Corrupt ZIP, malformed/truncated CSV row,
+    #     incomplete scan (`scanned_to_eof=False`), or wrong-day aggTrades MUST reject exemption!
     out_corrupt = sh.verify_shadow_day_against_vision(
         store_tamper,
         day_str,
         fetch=lambda u: (
-            b"PK\x03\x04corrupt" if "/aggTrades/" in u else (_ for _ in ()).throw(OSError("404"))
+            b"PK\x03\x04corrupt" if "/aggTrades/" in u else (_ for _ in ()).throw(_http_err(u, 404))
         ),
         code_commit=commit,
     )
     assert [c.status for c in out_corrupt.bbo_checks] == ["invalid_bbo"]
+
+    agg_csv_malformed = (
+        "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+        f"1,5.00,1.0,1,1,{intraday_delist_ms},false\n"
+        "2,5.01,TRUNCATED_ROW\n"
+    )
+    out_malformed = sh.verify_shadow_day_against_vision(
+        store_tamper,
+        day_str,
+        fetch=lambda u: (
+            _zip_csv(f"BTCUSDT-aggTrades-{day_str}.csv", agg_csv_malformed)
+            if "/aggTrades/" in u
+            else (_ for _ in ()).throw(_http_err(u, 404))
+        ),
+        code_commit=commit,
+    )
+    assert [c.status for c in out_malformed.bbo_checks] == ["invalid_bbo"]
+
+    # Pre-scanned early-stopped result (`scanned_to_eof=False`) MUST reject exemption!
+    early_scan = sh.AggScanResult(
+        valid_rows=2,
+        window_rows=[],
+        tick_size=0.01,
+        ref_price=5.0,
+        agg_sigma_1s_bps=1.0,
+        max_seen_ts_ms=intraday_delist_ms,
+        scanned_to_eof=False,
+        malformed_rows=0,
+    )
+    direct_early = sh.verify_bbo_against_agg_trades(
+        {"BTCUSDT": _empty_depth("BTCUSDT", event_ms=intraday_delist_ms)},
+        {"BTCUSDT": b""},
+        day_str=day_str,
+        pre_scanned_by_symbol={"BTCUSDT": early_scan},
+        non_trading_reasons={"BTCUSDT": "status=SETTLING"},
+        as_of_ms=as_of_ms,
+    )
+    assert [c.status for c in direct_early] == ["invalid_bbo"]
+
+    # Wrong-day aggTrades (`max_seen_ts_ms < day_start_ms`) MUST reject exemption!
+    agg_csv_prev_day = (
+        "agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker\n"
+        f"1,5.00,1.0,1,1,{delist_past_ms},false\n"
+    )
+    out_prev_day = sh.verify_shadow_day_against_vision(
+        store_tamper,
+        day_str,
+        fetch=lambda u: (
+            _zip_csv(f"BTCUSDT-aggTrades-{day_str}.csv", agg_csv_prev_day)
+            if "/aggTrades/" in u
+            else (_ for _ in ()).throw(_http_err(u, 404))
+        ),
+        code_commit=commit,
+    )
+    assert [c.status for c in out_prev_day.bbo_checks] == ["invalid_bbo"]
 
     # 5. Adversarial guard D: Tampered SHA-256 or missing raw shadow-exchange-info fails closed!
     store_bad_sha = LocalStore(tmp_path / "bad_sha")

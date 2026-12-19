@@ -29,11 +29,17 @@
 - 为 `DepthCheckStatus` 与 `BboCheckStatus` 新增 `"non_trading_delisted"` 状态。
 - 任一合约仅在**同时满足**以下两项独立条件时，才允许标记为 `"non_trading_delisted"`：
   1. **SHA-256 锚定的交易所非交易证据**：读取 `days/YYYY-MM-DD.json` 中 `input_manifests` 指向的 `raw/binance-api/um/shadow-exchange-info/*.jsonl.gz`，**失败即停校验其实际 SHA-256 与 `input_manifests` 完全一致**（缺失或校验和不符一律抛异常中止，绝不降级放行），解析 `/fapi/v1/exchangeInfo` 后确认该合约属于以下之一：`exchangeInfo` 中已移除、`status != "TRADING"`（如 `SETTLING`、`CLOSE`、`DELIVERING`）、或 `0 < deliveryDate <= as_of_ms`。仅当最小合成记录的 `input_manifests` 未包含 `shadow-exchange-info` 键时，才允许回退读取 `risk_controlled.risk_triggers` 中满足 `has_objective_exchange_evidence = true` 且带 `status_non_trading` 或 `delivery_date_reached = true` 的客观证据（**严禁将仍在交易的 `delivery_within_buffer` 纳入排除**）。
-  2. **外部独立 Binance Vision 确认（防东京端伪造）**：
-     - 对 `bookDepth` 深度核验：独立请求 `data.binance.vision` 当日 `bookDepth` 必须确认无归档（HTTP 404/不可达）；若 Vision 存在当日 `bookDepth` 归档则拒绝排除、照常核验。
-     - 对 `aggTrades` BBO 核验：独立请求 `data.binance.vision` 当日 `aggTrades` 必须确认**无归档**，或对有效归档（`valid_rows > 0`）执行**不提前截断的全日扫描**（`scan_to_end = True`）后确认全天最后一笔成交时间严格早于 `as_of_ms - max_win`。若 Vision 当日存在 `>= as_of_ms - max_win` 的任意真实成交，或归档损坏（`valid_rows == 0`），**立即驳回排除申请**，回落到既有 `invalid_bbo` / `parse_error` / BBO 核验逻辑（活跃合约绝不可能被伪装成已下架）。
+  2. **外部独立 Binance Vision 确认（防东京端伪造，严守 fail-closed）**：
+     - **严格区分明确 HTTP 404 与临时网络/服务故障**：仅当请求 `data.binance.vision` 明确返回 `urllib.error.HTTPError(code=404)` 时，才视为“Vision 确认无当日归档”；任意 HTTP 5xx/429、连接超时（`TimeoutError`）、连接中断（`URLError`/`HTTPException`/`OSError`）一律视为未证实，**拒绝排除**并回退到原 `missing_vision_archive` / `missing_agg_archive` / `invalid_bbo` 路径。
+     - 对 `bookDepth` 深度核验：必须同时满足 `exchangeInfo` 非交易证据与 Vision 明确返回 HTTP 404；若 Vision 存在当日 `bookDepth` 归档或请求报临时错误则拒绝排除、照常核验。
+     - 对 `aggTrades` BBO 核验：必须同时满足 `exchangeInfo` 非交易证据，且满足以下二者之一：① Vision 明确返回 HTTP 404；② 对 Vision 返回的当日 `aggTrades` 归档执行**不提前截断的全日扫描**（`scan_to_end = True`），流式读取直至自然文件尾（`scanned_to_eof = True`）、零坏行（`malformed_rows == 0`）、有效成交行 `valid_rows > 0`，且全文件最后一笔有效成交时间满足 `day_start_ms <= max_seen_ts_ms < as_of_ms - max_win`（证明该归档属于 `day_str` 当日 UTC 且从 `as_of_ms - max_win` 直至归档文件尾无任何成交）。若 Vision 当日存在 `>= as_of_ms - max_win` 的任意有效成交、归档跨日/损坏（`valid_rows == 0` 或 `csv.Error`）、含坏行（`malformed_rows > 0`）或未读至文件尾（`scanned_to_eof = False`），**立即驳回排除申请**，回落到既有 `invalid_bbo` / `parse_error` / BBO 核验逻辑。
 
-### 2. 结算审计与 CLI 展示（`src/sqp/shadow/u1_settlement.py`、`src/sqp/cli.py`）
+### 2. 信任边界与威胁模型（Threat Model）
+
+- **防护目标**：防止东京端录制进程故障、局部脚本失真或单一影子数据源被篡改时，将真实仍在交易的活跃合约伪装成“已下架”从而绕过 BBO 硬错误或覆盖率门禁；同时防止 Vision 网络超时/5xx 临时故障或损坏/截断归档被误当成“已证明无交易”。
+- **明确不承诺的边界**：`exchangeInfo`（币安实时接口）与 Binance Vision（币安公开历史归档站）虽是不同基础设施与发布通道，但均隶属 Binance 生态，并非两个相互独立的运营主体。本规则不承诺防范 Binance 两个数据系统同时发生整体异常、共同错误或协调性失真；若未来发生跨通道共同失真，应通过人工审计私有结算报告中的 `excluded_non_trading_snapshots` 清单与外部交易所公告复核。
+
+### 3. 结算审计与 CLI 展示（`src/sqp/shadow/u1_settlement.py`、`src/sqp/cli.py`）
 
 - `audit_g5_bbo_settlement` 将 `status == "non_trading_delisted"` 的快照单独剥离：
   - 不计入活跃合约的 `hard_errors`、`missing_archives`、三分位/端点分组覆盖率与偏差分母及单合约检验；
@@ -42,7 +48,7 @@
   - 公开 CLI 与 GitHub Actions 日志严格遵守规则 3，仅输出整数计数 `已下架跳过 N`，零行情数值。
 - `sqp shadow verify-depth` 同步打印各段 `已下架跳过 N`，并仅对活跃合约应用零通过不完整检查（若当日全部合约均为已下架、零活跃通过样本仍返回退出码 `2`，防止空过）。
 
-### 3. 更新 G5 候选结算提交号（继续遵循“先演练、后登记”）
+### 4. 更新 G5 候选结算提交号（继续遵循“先演练、后登记”）
 
 - 本 PR 合并进 `main` 后的合并提交号取代原 PR #59 的 `a55be1d...`，成为 2026-12-24 演练的候选结算提交号（`expected_commit`）。
 - 严格维持 [决策 0054](0054-g5-n15-pinned-settlement-commit-and-ledger-registration.md) 纪律：本 PR **不向 `registry/ledger/approvals.jsonl` 写入 `g5_settlement_commit`**，仍须待 2026-12-24 真实 16 天演练（`2026-12-08` 至 `2026-12-23`）全绿后，再开 1 行小 PR 正式登记。
