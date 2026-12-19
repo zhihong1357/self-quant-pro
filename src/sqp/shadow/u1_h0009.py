@@ -47,6 +47,7 @@ import io
 import json
 import math
 import re
+import urllib.error
 import urllib.parse
 import zipfile
 import zlib
@@ -227,6 +228,7 @@ DepthCheckStatus = Literal[
     "stale_timestamp",
     "missing_vision_archive",
     "parse_error",
+    "non_trading_delisted",
 ]
 
 
@@ -257,7 +259,34 @@ BboCheckStatus = Literal[
     "invalid_bbo",
     "missing_agg_archive",
     "parse_error",
+    "non_trading_delisted",
 ]
+
+# Official Binance USDS-M Futures terminal/non-trading contract statuses
+# (https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/common-definition,
+# page last modified 2026-12-09, verified 2026-12-19).
+# Explicitly excludes all non-terminal/active/pre-trade/temporary-halt statuses as well as
+# missing, `None`, blank, `UNKNOWN`, `MISSING_FROM_EXCHANGE_INFO`, and any unrecognized values.
+NON_TRADING_DELISTED_STATUSES: frozenset[str] = frozenset(
+    {"DELIVERING", "DELIVERED", "SETTLING", "CLOSE"}
+)
+
+# Non-terminal / active / pre-trade / temporary-halt contract statuses that contradict an
+# expired deliveryDate claim (fail-closed when status and deliveryDate disagree).
+NON_TERMINAL_CONTRACT_STATUSES: frozenset[str] = frozenset(
+    {
+        "PENDING_TRADING",
+        "TRADING",
+        "PRE_DELIVERING",
+        "PRE_SETTLE",
+        "TRADING_HALT",
+        "TRADING_CANCEL_ONLY",
+    }
+)
+
+# Minimum plausible Unix epoch millisecond for a real Binance Futures onboardDate/deliveryDate
+# (2017-07-14 UTC; Binance Futures launched in 2019-09). Rejects 0/1/True or seconds-unit values.
+MIN_DELIVERY_EPOCH_MS: int = 1_500_000_000_000
 
 
 @dataclass(frozen=True)
@@ -372,21 +401,32 @@ def verify_shadow_chain(records: list[dict[str, object]]) -> None:
 # --- Public API payload parsers ----------------------------------------------
 
 
+def _strict_int_ms(value: object) -> int | None:
+    """Accept strictly native JSON integers (rejecting booleans, floats, strings, None)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def parse_exchange_info(body: bytes) -> dict[str, ContractStatus]:
     """Parse `/fapi/v1/exchangeInfo` into USDT-margined perpetual contract statuses."""
     payload = json.loads(body)
+    if not isinstance(payload, dict) or not isinstance(payload.get("symbols"), list):
+        raise ValueError("exchangeInfo 格式异常：缺少 symbols 列表")
     out: dict[str, ContractStatus] = {}
-    for row in payload.get("symbols", []):
+    for row in payload["symbols"]:
+        if not isinstance(row, dict):
+            continue
         if row.get("contractType") != "PERPETUAL" or row.get("quoteAsset") != "USDT":
             continue
         sym = str(row["symbol"])
-        delivery = row.get("deliveryDate")
-        onboard = row.get("onboardDate")
+        if sym in out:
+            raise ValueError(f"exchangeInfo 中存在重复永续合约：{sym}")
+        raw_status = row.get("status")
+        status = raw_status if isinstance(raw_status, str) else "UNKNOWN"
         out[sym] = ContractStatus(
             symbol=sym,
-            status=str(row.get("status", "UNKNOWN")),
-            delivery_date_ms=int(delivery) if delivery is not None else None,
-            onboard_date_ms=int(onboard) if onboard is not None else None,
+            status=status,
+            delivery_date_ms=_strict_int_ms(row.get("deliveryDate")),
+            onboard_date_ms=_strict_int_ms(row.get("onboardDate")),
         )
     if not out:
         raise ValueError("exchangeInfo 中未解析到任何 USDT 永续合约")
@@ -1860,11 +1900,13 @@ def verify_depth_against_vision(
     max_time_gap_minutes: float = 15.0,
     min_depth_ratio: float = DEPTH_RATIO_MIN,
     max_depth_ratio: float = DEPTH_RATIO_MAX,
+    non_trading_reasons: dict[str, str] | None = None,
+    confirmed_404_symbols: set[str] | frozenset[str] | None = None,
 ) -> list[DepthCrossCheck]:
     """Cross-verify Tokyo live top-20 depth against Binance Vision daily `bookDepth` CSVs.
 
     Checks both timestamp alignment (`<= max_time_gap_minutes`) and cumulative `±1%`
-    orderbook depth consistency (Decision 0048, Decision 0049 / N6, Decision 0050):
+    orderbook depth consistency (Decision 0048, Decision 0049 / N6, Decision 0050, Decision 0057):
     - When both sides cover `±1%` (`covers_bid_1pct` and `covers_ask_1pct`), both
       `tokyo / vision` ratios must lie in `[min_depth_ratio, max_depth_ratio]` (default
       `[0.5, 2.0]`) to be `ok`; otherwise status is `depth_mismatch`.
@@ -1881,13 +1923,45 @@ def verify_depth_against_vision(
       verified by `verify_bbo_against_agg_trades` (N6(c)).
     - Snapshots missing `bid_depth_1pct_usd` / `ask_depth_1pct_usd` (crossed or empty books,
       or pre-B2 records) yield `levels_insufficient` (hard failure exit 1 under N7).
+    - Double-proof delisting exclusion (Decision 0057): ONLY when a symbol is proven
+      non-trading/delisted via `non_trading_reasons` AND Binance Vision explicitly returns
+      HTTP 404 for `bookDepth` on `day_str` (`csv_bytes is None` and
+      `sym in confirmed_404_symbols`), status is `non_trading_delisted`. Transient
+      network/5xx/timeout errors fail closed as `missing_vision_archive`.
     """
+    nt_map = non_trading_reasons or {}
+    confirmed_404 = confirmed_404_symbols or frozenset()
     results: list[DepthCrossCheck] = []
     for sym in sorted(tokyo_depths):
         snap = tokyo_depths[sym]
         target_ts = datetime.fromisoformat(snap.fetched_at.replace("Z", "+00:00"))
         csv_bytes = vision_csv_by_symbol.get(sym)
         if csv_bytes is None:
+            nt_reason = nt_map.get(sym)
+            if nt_reason is not None and sym in confirmed_404:
+                results.append(
+                    DepthCrossCheck(
+                        symbol=sym,
+                        day=day_str,
+                        tokyo_fetched_at=snap.fetched_at,
+                        vision_nearest_ts=None,
+                        time_gap_minutes=None,
+                        tokyo_bid_depth_usd=snap.bid_depth_usd,
+                        tokyo_ask_depth_usd=snap.ask_depth_usd,
+                        tokyo_bid_1pct_depth_usd=snap.bid_depth_1pct_usd,
+                        tokyo_ask_1pct_depth_usd=snap.ask_depth_1pct_usd,
+                        vision_bid_1pct_notional_usd=None,
+                        vision_ask_1pct_notional_usd=None,
+                        bid_1pct_ratio=None,
+                        ask_1pct_ratio=None,
+                        status="non_trading_delisted",
+                        detail=(
+                            f"合约已非交易/下架（{nt_reason}），且 Binance Vision 明确返回 "
+                            "HTTP 404 无当日 bookDepth 归档，跳过深度核验"
+                        ),
+                    )
+                )
+                continue
             results.append(
                 DepthCrossCheck(
                     symbol=sym,
@@ -2179,8 +2253,8 @@ def scan_agg_trades_exogenous(
     - Collects all trades in `[min_center_ms - max_window_ms, max_center_ms + max_window_ms]`.
     - Stops early past `max_center_ms + max_window_ms + 60_000`.
     - Extracts strictly exogenous `tick_size`, `ref_price`, and fallback `agg_sigma_1s_bps`.
-    - Catches corrupt/truncated ZIP/zlib streams (`BadZipFile`, `zlib.error`, `EOFError`)
-      fail-closed as `valid_rows == 0` so a corrupt file never aborts sibling symbols.
+    - Catches corrupt/truncated ZIP/zlib/CSV streams (`BadZipFile`, `zlib.error`, `EOFError`,
+      `csv.Error`) fail-closed as `valid_rows == 0` so a corrupt file never aborts sibling symbols.
     """
     if not raw_bytes:
         return AggScanResult(0, [], None, None, None)
@@ -2256,7 +2330,7 @@ def scan_agg_trades_exogenous(
                 io.BytesIO(raw_bytes), encoding="utf-8", errors="replace"
             ) as txt_fp:
                 _scan(txt_fp)
-    except (zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError):
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError, csv.Error):
         return AggScanResult(0, [], None, None, None)
 
     ref_price = (
@@ -2354,10 +2428,12 @@ def verify_bbo_against_agg_trades(
     sigma_1s_by_symbol: dict[str, float | None] | None = None,
     source: Literal["orderbook_depth", "live_quote"] = "orderbook_depth",
     pre_scanned_by_symbol: dict[str, AggScanResult] | None = None,
+    non_trading_reasons: dict[str, str] | None = None,
+    confirmed_404_symbols: set[str] | frozenset[str] | None = None,
 ) -> list[BboCrossCheck]:
     """Cross-verify Tokyo `(best_bid, best_ask)` against Binance Vision daily `aggTrades`.
 
-    Upgraded under Decision 0051 (N9 + N10):
+    Upgraded under Decision 0051 (N9 + N10) and Decision 0057:
     - **Progressive window expansion (N10)**: defaults to `±2s -> ±10s -> ±60s`, expanding only
       when one or both sides lack trades in the narrower window. Passing an explicit `window_ms`
       restricts the check to that single radius.
@@ -2365,26 +2441,36 @@ def verify_bbo_against_agg_trades(
       uses `max(2 * tick_bps, 4 * sigma_1s_bps * sqrt(max(|Δt|, 0.05)))`, where `tick_bps` and
       `sigma_1s_bps` come strictly from public Vision data (`1m klines` -> `aggTrades` -> 0.5 bps
       fallback) and NEVER from the Tokyo snapshot under test.
-    - **Invalid/crossed Tokyo BBO** is checked FIRST so a broken recording never hides behind a
-      missing Vision archive.
+    - **Strict HTTP 404 delisting exclusion (Decision 0057)**: ONLY when a symbol has explicit
+      positive non-trading exchangeInfo proof (`non_trading_reasons`) AND Binance Vision
+      explicitly confirms archive absence via HTTP 404 (`raw_agg is None`, no `pre_scanned`,
+      and `sym in confirmed_404_symbols`), status is `non_trading_delisted`. Whenever an
+      `aggTrades` archive exists (even if temporarily quiet/illiquid, partial, or mixed-day)
+      or any transient 5xx/429/timeout/network error occurs, the symbol stays active under
+      full `invalid_bbo` / `parse_error` / BBO verification (fail-closed).
+    - **Invalid/crossed Tokyo BBO** is checked FIRST for all active contracts so a broken
+      recording never hides behind a missing Vision archive.
     """
     win_seq = _resolve_agg_windows(window_ms, windows_ms)
     max_win = win_seq[-1]
     sigma_map = sigma_1s_by_symbol or {}
     prescanned = pre_scanned_by_symbol or {}
+    nt_map = non_trading_reasons or {}
+    confirmed_404 = confirmed_404_symbols or frozenset()
     results: list[BboCrossCheck] = []
 
     for sym in sorted(tokyo_depths):
         snap = tokyo_depths[sym]
+        fetched_ms = int(
+            datetime.fromisoformat(snap.fetched_at.replace("Z", "+00:00")).timestamp() * 1000
+        )
         if snap.event_time_ms is not None and snap.event_time_ms > 0:
             anchor_ms = snap.event_time_ms
             anchor_src: Literal["event_time_ms", "quote_time_ms", "fetched_at"] = (
                 "quote_time_ms" if source == "live_quote" else "event_time_ms"
             )
         else:
-            anchor_ms = int(
-                datetime.fromisoformat(snap.fetched_at.replace("Z", "+00:00")).timestamp() * 1000
-            )
+            anchor_ms = fetched_ms
             anchor_src = "fetched_at"
 
         base_tol_report = (
@@ -2397,6 +2483,45 @@ def verify_bbo_against_agg_trades(
         base_sigma_src: Literal["vision_1m_klines", "agg_trades", "fallback", "fixed"] = (
             "fixed" if tolerance_bps is not None else "fallback"
         )
+
+        raw_agg = agg_bytes_by_symbol.get(sym)
+        precomputed_scan: AggScanResult | None = prescanned.get(sym)
+        nt_reason = nt_map.get(sym)
+        if (
+            nt_reason is not None
+            and raw_agg is None
+            and precomputed_scan is None
+            and sym in confirmed_404
+        ):
+            results.append(
+                BboCrossCheck(
+                    symbol=sym,
+                    day=day_str,
+                    anchor_time_ms=anchor_ms,
+                    anchor_source=anchor_src,
+                    window_ms=max_win,
+                    tolerance_bps=rounded(base_tol_report) or base_tol_report,
+                    tokyo_best_bid=snap.best_bid,
+                    tokyo_best_ask=snap.best_ask,
+                    tokyo_top_half_spread_bps=snap.top_half_spread_bps,
+                    nearest_buy_price=None,
+                    nearest_buy_gap_ms=None,
+                    buy_vs_ask_bps=None,
+                    nearest_sell_price=None,
+                    nearest_sell_gap_ms=None,
+                    sell_vs_bid_bps=None,
+                    agg_implied_half_spread_bps=None,
+                    window_trade_count=0,
+                    status="non_trading_delisted",
+                    detail=(
+                        f"合约已非交易/下架（{nt_reason}），"
+                        "且 Binance Vision 明确返回 HTTP 404 无当日公开归档，不计入有效 BBO 样本"
+                    ),
+                    source=source,
+                    sigma_source=base_sigma_src,
+                )
+            )
+            continue
 
         if (
             snap.best_bid is None
@@ -2433,8 +2558,7 @@ def verify_bbo_against_agg_trades(
             )
             continue
 
-        raw_agg = agg_bytes_by_symbol.get(sym)
-        if raw_agg is None and sym not in prescanned:
+        if raw_agg is None and precomputed_scan is None:
             results.append(
                 BboCrossCheck(
                     symbol=sym,
@@ -2463,8 +2587,8 @@ def verify_bbo_against_agg_trades(
             continue
 
         scan = (
-            prescanned[sym]
-            if sym in prescanned
+            precomputed_scan
+            if precomputed_scan is not None
             else scan_agg_trades_exogenous(
                 raw_agg or b"",
                 min_center_ms=anchor_ms,
@@ -2686,15 +2810,140 @@ def _count_bbo_statuses(checks: list[BboCrossCheck], prefix: str) -> dict[str, i
             1 for c in checks if c.status == "missing_agg_archive"
         ),
         f"{prefix}_parse_error_count": sum(1 for c in checks if c.status == "parse_error"),
+        f"{prefix}_non_trading_delisted_count": sum(
+            1 for c in checks if c.status == "non_trading_delisted"
+        ),
     }
 
 
 _VISION_FETCH_ERRORS = (OSError, http.client.HTTPException)
 
 
+def _is_vision_confirmed_404(exc: BaseException) -> bool:
+    """Only explicit HTTP 404 proves Vision archive absence; 5xx/429/timeouts fail closed."""
+    return isinstance(exc, urllib.error.HTTPError) and exc.code == 404
+
+
 def _vision_url(template: str, *, symbol: str, day: str) -> str:
     """Percent-encode UTF-8 symbol names (e.g., CJK perpetuals) in Binance Vision URLs."""
     return template.format(symbol=urllib.parse.quote(symbol, safe=""), day=day)
+
+
+def _record_as_of_ms(record: dict[str, object], day_str: str) -> int:
+    raw = record.get("as_of_utc")
+    if isinstance(raw, str) and raw.strip():
+        return int(datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp() * 1000)
+    return int(datetime.fromisoformat(f"{day_str}T00:05:00+00:00").timestamp() * 1000)
+
+
+def has_valid_expired_delivery(info: ContractStatus, *, as_of_ms: int) -> bool:
+    """True only when raw `exchangeInfo` proves an expired delivery timestamp consistent with
+    both `onboardDate` and `status` (Decision 0057 / Round 44 P2).
+
+    - Both `onboard_date_ms` and `delivery_date_ms` must be strict non-bool integer milliseconds.
+    - Must satisfy `MIN_DELIVERY_EPOCH_MS <= onboard_date_ms < delivery_date_ms <= as_of_ms`.
+    - Must NOT contradict any known non-terminal status (`NON_TERMINAL_CONTRACT_STATUSES`).
+    """
+    delivery = info.delivery_date_ms
+    onboard = info.onboard_date_ms
+    return (
+        isinstance(delivery, int)
+        and not isinstance(delivery, bool)
+        and isinstance(onboard, int)
+        and not isinstance(onboard, bool)
+        and MIN_DELIVERY_EPOCH_MS <= onboard < delivery <= as_of_ms
+        and info.status not in NON_TERMINAL_CONTRACT_STATUSES
+    )
+
+
+def _resolve_non_trading_exchange_reasons(
+    store: Store,
+    record: dict[str, object],
+    symbols: list[str],
+    *,
+    as_of_ms: int,
+) -> dict[str, str]:
+    """Identify symbols with EXPLICIT positive non-trading/delisted status at `as_of_ms`
+    strictly from SHA-256-anchored raw `shadow-exchange-info` (Decision 0057 / Rounds 42–44).
+
+    - Every real Tokyo daily shadow record unconditionally anchors `shadow-exchange-info/*.jsonl.gz`
+      in `input_manifests`. When no such manifest entry exists (e.g., minimal synthetic fixtures),
+      returns `{}` fail-closed rather than trusting unverified `risk_triggers` booleans.
+    - Whenever `input_manifests` references `shadow-exchange-info/*.jsonl.gz`, that raw object
+      MUST be unique, exist in `store`, match its manifest SHA-256 verbatim, contain a single
+      HTTP 200 `/fapi/v1/exchangeInfo` record, and parse cleanly without duplicate symbols.
+    - Mere absence from `exchangeInfo` (`info is None`), missing/`null`/blank/`UNKNOWN`/arbitrary
+      statuses, or non-terminal statuses are NEVER accepted on status alone; ONLY an explicit
+      status in `NON_TRADING_DELISTED_STATUSES` (`DELIVERING`, `DELIVERED`, `SETTLING`, `CLOSE`)
+      OR `has_valid_expired_delivery(info, as_of_ms=as_of_ms)` qualifies.
+    - This function alone NEVER exempts any symbol: callers MUST also pass the independent
+      exogenous Binance Vision explicit dual-endpoint HTTP 404 confirmation gate.
+    """
+    symbol_set = set(symbols)
+    if not symbol_set:
+        return {}
+    manifests = record.get("input_manifests")
+    ex_keys: list[str] = []
+    if isinstance(manifests, dict):
+        ex_keys = sorted(
+            k
+            for k in manifests
+            if isinstance(k, str)
+            and k.startswith(f"{api.RAW_PREFIX}shadow-exchange-info/")
+            and k.endswith(".jsonl.gz")
+        )
+    if not ex_keys:
+        # Fail closed (Round 44 P2): never trust unverified `risk_triggers` booleans without
+        # SHA-256-anchored raw `shadow-exchange-info` timestamps & statuses.
+        return {}
+    if len(ex_keys) > 1:
+        raise ValueError(f"影子记录包含多个 shadow-exchange-info 清单键：{ex_keys}")
+    ex_key = ex_keys[0]
+    expected_sha = str(manifests[ex_key]).strip()  # type: ignore[index]
+    if not store.exists(ex_key):
+        raise FileNotFoundError(f"影子记录引用的原始 exchangeInfo 缺失：{ex_key}")
+    raw_gz = store.get(ex_key)
+    actual_sha = hashlib.sha256(raw_gz).hexdigest()
+    if actual_sha != expected_sha:
+        raise ValueError(
+            f"shadow-exchange-info 校验和不符：{ex_key}"
+            f"（清单 {expected_sha[:12]} != 实际 {actual_sha[:12]}）"
+        )
+    raw_text = gzip.decompress(raw_gz).decode("utf-8")
+    lines = [ln for ln in raw_text.splitlines() if ln.strip()]
+    if len(lines) != 1:
+        raise ValueError(f"shadow-exchange-info 应为单行记录，实际 {len(lines)} 行：{ex_key}")
+    entry = json.loads(lines[0])
+    if (
+        not isinstance(entry, dict)
+        or entry.get("status") != 200
+        or entry.get("path") != "/fapi/v1/exchangeInfo"
+    ):
+        raise ValueError(f"shadow-exchange-info 记录路径或状态异常：{ex_key}")
+    if "body" in entry:
+        body = str(entry["body"]).encode("utf-8")
+    elif "body_hex" in entry:
+        body = bytes.fromhex(str(entry["body_hex"]))
+    else:
+        raise ValueError(f"shadow-exchange-info 缺少响应体：{ex_key}")
+    contracts = parse_exchange_info(body)
+    reasons: dict[str, str] = {}
+    for sym in sorted(symbol_set):
+        info = contracts.get(sym)
+        if info is None:
+            # Fail closed (Round 42 P1): absence from an exchangeInfo payload does not prove
+            # list completeness or contract delisting.
+            continue
+        tags: list[str] = []
+        # Fail closed (Rounds 43–44): ONLY exact official Binance USDS-M terminal statuses OR
+        # strictly consistent expired `onboardDate < deliveryDate <= as_of_ms` qualify.
+        if info.status in NON_TRADING_DELISTED_STATUSES:
+            tags.append(f"status={info.status}")
+        if has_valid_expired_delivery(info, as_of_ms=as_of_ms):
+            tags.append("delivery_reached")
+        if tags:
+            reasons[sym] = "；".join(tags)
+    return reasons
 
 
 def verify_shadow_day_against_vision(
@@ -2724,7 +2973,17 @@ def verify_shadow_day_against_vision(
     record_key = f"{SHADOW_DAYS_PREFIX}{day_str}.json"
     if not store.exists(record_key):
         raise FileNotFoundError(f"找不到 {day_str} 的影子记录：{record_key}")
-    record = json.loads(store.get(record_key))
+    # Verify the full daily shadow SHA-256 hash chain BEFORE trusting `input_manifests`,
+    # `orderbook_depths`, `live_quotes`, or `risk_triggers` (Decision 0057 / Round 42 P2).
+    history = load_shadow_history(store)
+    by_day = {str(r["day"]): r for r in history}
+    if day_str not in by_day:
+        raise ValueError(f"影子记录文件名与内部 day 字段不符：{record_key}")
+    record = by_day[day_str]
+    raw_target = json.loads(store.get(record_key))
+    if raw_target.get("day") != day_str or raw_target.get("hash") != record["hash"]:
+        raise ValueError(f"影子记录内容与哈希链目标日不符：{record_key}")
+
     raw_depths = record.get("orderbook_depths", {}) or {}
     tokyo_depths = {sym: DepthSnapshot(**vals) for sym, vals in raw_depths.items()}
     raw_quotes = record.get("live_quotes", {}) or {}
@@ -2739,17 +2998,24 @@ def verify_shadow_day_against_vision(
 
     # Symbol-by-symbol fetch -> verify -> free loop keeps peak memory O(1) (Round-30 §3.3).
     all_symbols = sorted(set(tokyo_depths) | set(tokyo_quotes))
+    as_of_ms = _record_as_of_ms(record, day_str)
+    non_trading_reasons = _resolve_non_trading_exchange_reasons(
+        store, record, all_symbols, as_of_ms=as_of_ms
+    )
     for sym in all_symbols:
         depth_snap = tokyo_depths.get(sym)
         quote_snap = tokyo_quotes.get(sym)
+        is_candidate_non_trading = sym in non_trading_reasons
 
+        depth_csv: bytes | None = None
+        depth_confirmed_404 = False
         if depth_snap is not None:
             depth_url = _vision_url(VISION_BOOK_DEPTH_URL, symbol=sym, day=day_str)
-            depth_csv: bytes | None
             try:
                 depth_zip = fetcher(depth_url)
-            except _VISION_FETCH_ERRORS:
+            except _VISION_FETCH_ERRORS as exc:
                 depth_csv = None
+                depth_confirmed_404 = _is_vision_confirmed_404(exc)
             else:
                 try:
                     depth_csv = _extract_single_csv_from_zip(depth_zip)
@@ -2757,6 +3023,47 @@ def verify_shadow_day_against_vision(
                     depth_csv = b""  # archive fetched but corrupt -> parse_error
                 finally:
                     del depth_zip
+
+        anchors = [_snap_anchor_ms(s) for s in (depth_snap, quote_snap) if s is not None]
+        min_anchor = min(anchors)
+        max_anchor = max(anchors)
+
+        agg_url = _vision_url(VISION_AGG_TRADES_URL, symbol=sym, day=day_str)
+        scan: AggScanResult | None = None
+        agg_confirmed_404 = False
+        try:
+            agg_raw = fetcher(agg_url)
+        except _VISION_FETCH_ERRORS as exc:
+            agg_raw = None
+            agg_confirmed_404 = _is_vision_confirmed_404(exc)
+        if agg_raw is not None:
+            scan = scan_agg_trades_exogenous(
+                agg_raw,
+                min_center_ms=min_anchor,
+                max_center_ms=max_anchor,
+                max_window_ms=max_win,
+            )
+            del agg_raw
+
+        # Uniformly require BOTH bookDepth AND aggTrades to explicitly return HTTP 404 before
+        # granting `non_trading_delisted`. On non-rebalance days (`depth_snap is None`), only
+        # probe `bookDepth` when `is_candidate_non_trading and agg_confirmed_404` (zero extra
+        # fetches for active symbols). If ANY archive exists (HTTP 200) or ANY transient error
+        # occurs, stay fail-closed (no exemption).
+        if depth_snap is None and is_candidate_non_trading and agg_confirmed_404:
+            depth_url = _vision_url(VISION_BOOK_DEPTH_URL, symbol=sym, day=day_str)
+            try:
+                fetcher(depth_url)
+            except _VISION_FETCH_ERRORS as exc:
+                depth_confirmed_404 = _is_vision_confirmed_404(exc)
+            else:
+                depth_confirmed_404 = False
+        vision_confirmed_404 = depth_confirmed_404 and agg_confirmed_404
+        confirmed_404_set: frozenset[str] = (
+            frozenset({sym}) if vision_confirmed_404 else frozenset()
+        )
+
+        if depth_snap is not None:
             depth_checks.extend(
                 verify_depth_against_vision(
                     {sym: depth_snap},
@@ -2765,16 +3072,14 @@ def verify_shadow_day_against_vision(
                     max_time_gap_minutes=max_time_gap_minutes,
                     min_depth_ratio=min_depth_ratio,
                     max_depth_ratio=max_depth_ratio,
+                    non_trading_reasons=non_trading_reasons,
+                    confirmed_404_symbols=confirmed_404_set,
                 )
             )
             del depth_csv
 
-        anchors = [_snap_anchor_ms(s) for s in (depth_snap, quote_snap) if s is not None]
-        min_anchor = min(anchors)
-        max_anchor = max(anchors)
-
         sigma_1s: float | None = None
-        if bbo_tolerance_bps is None:
+        if bbo_tolerance_bps is None and not (is_candidate_non_trading and vision_confirmed_404):
             k1m_blobs: list[bytes] = []
             for k_day in (prev_day_str, day_str):
                 k_url = _vision_url(VISION_KLINES_1M_URL, symbol=sym, day=k_day)
@@ -2785,21 +3090,6 @@ def verify_shadow_day_against_vision(
             if k1m_blobs:
                 sigma_1s = parse_vision_1m_klines_sigma_1s_bps(k1m_blobs, anchor_ms=min_anchor)
             del k1m_blobs
-
-        agg_url = _vision_url(VISION_AGG_TRADES_URL, symbol=sym, day=day_str)
-        scan: AggScanResult | None = None
-        try:
-            agg_raw = fetcher(agg_url)
-        except _VISION_FETCH_ERRORS:
-            agg_raw = None
-        if agg_raw is not None:
-            scan = scan_agg_trades_exogenous(
-                agg_raw,
-                min_center_ms=min_anchor,
-                max_center_ms=max_anchor,
-                max_window_ms=max_win,
-            )
-            del agg_raw
 
         agg_marker: dict[str, bytes | None] = {sym: b"" if scan is not None else None}
         pre_map = {sym: scan} if scan is not None else None
@@ -2816,6 +3106,8 @@ def verify_shadow_day_against_vision(
                     sigma_1s_by_symbol=sig_map,
                     source="orderbook_depth",
                     pre_scanned_by_symbol=pre_map,
+                    non_trading_reasons=non_trading_reasons,
+                    confirmed_404_symbols=confirmed_404_set,
                 )
             )
         if quote_snap is not None:
@@ -2829,6 +3121,8 @@ def verify_shadow_day_against_vision(
                     sigma_1s_by_symbol=sig_map,
                     source="live_quote",
                     pre_scanned_by_symbol=pre_map,
+                    non_trading_reasons=non_trading_reasons,
+                    confirmed_404_symbols=confirmed_404_set,
                 )
             )
         del scan
@@ -2856,6 +3150,9 @@ def verify_shadow_day_against_vision(
         ),
         "stale_timestamp_count": sum(1 for c in depth_checks if c.status == "stale_timestamp"),
         "parse_error_count": sum(1 for c in depth_checks if c.status == "parse_error"),
+        "non_trading_delisted_count": sum(
+            1 for c in depth_checks if c.status == "non_trading_delisted"
+        ),
         **_count_bbo_statuses(bbo_checks, "bbo"),
         **_count_bbo_statuses(quote_bbo_checks, "quote_bbo"),
         "checks": [asdict(c) for c in depth_checks],

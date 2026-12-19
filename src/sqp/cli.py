@@ -271,6 +271,7 @@ def _bbo_status_counts(checks: list[shadow_u1.BboCrossCheck]) -> dict[str, int]:
         "invalid_bbo": sum(1 for c in checks if c.status == "invalid_bbo"),
         "missing_agg_archive": sum(1 for c in checks if c.status == "missing_agg_archive"),
         "parse_error": sum(1 for c in checks if c.status == "parse_error"),
+        "non_trading_delisted": sum(1 for c in checks if c.status == "non_trading_delisted"),
     }
 
 
@@ -322,6 +323,7 @@ def _shadow_verify_depth(args: argparse.Namespace) -> int:
     missing_n = sum(1 for c in checks if c.status == "missing_vision_archive")
     stale_n = sum(1 for c in checks if c.status == "stale_timestamp")
     err_n = sum(1 for c in checks if c.status == "parse_error")
+    delisted_n = sum(1 for c in checks if c.status == "non_trading_delisted")
 
     bbo_c = _bbo_status_counts(bbo_checks)
     quote_c = _bbo_status_counts(quote_bbo_checks)
@@ -335,7 +337,7 @@ def _shadow_verify_depth(args: argparse.Namespace) -> int:
             f"Binance Vision bookDepth 核验完成（{day_str}，代码 {commit_label}）："
             f"共 {len(checks)} 个合约，双边通过 {ok_n}、单侧上界通过 {bound_ok_n}、"
             f"档位缺失 {insuff_n}、深度偏差超限 {mismatch_n}、缺公开归档 {missing_n}、"
-            f"时间差超限 {stale_n}、解析失败 {err_n}"
+            f"时间差超限 {stale_n}、解析失败 {err_n}、已下架跳过 {delisted_n}"
         )
         print(
             f"Binance Vision aggTrades 深度盘口买一/卖一核验（{day_str}，容差 {tol_label}）："
@@ -343,7 +345,7 @@ def _shadow_verify_depth(args: argparse.Namespace) -> int:
             f"单侧通过 {bbo_c['one_sided_ok']}、"
             f"窗口无成交 {bbo_c['no_trades_in_window']}、BBO偏差超限 {bbo_c['bbo_mismatch']}、"
             f"BBO无效 {bbo_c['invalid_bbo']}、缺成交归档 {bbo_c['missing_agg_archive']}、"
-            f"解析失败 {bbo_c['parse_error']}"
+            f"解析失败 {bbo_c['parse_error']}、已下架跳过 {bbo_c['non_trading_delisted']}"
         )
     if quote_bbo_checks:
         print(
@@ -353,7 +355,7 @@ def _shadow_verify_depth(args: argparse.Namespace) -> int:
             f"单侧通过 {quote_c['one_sided_ok']}、"
             f"窗口无成交 {quote_c['no_trades_in_window']}、BBO偏差超限 {quote_c['bbo_mismatch']}、"
             f"BBO无效 {quote_c['invalid_bbo']}、缺成交归档 {quote_c['missing_agg_archive']}、"
-            f"解析失败 {quote_c['parse_error']}"
+            f"解析失败 {quote_c['parse_error']}、已下架跳过 {quote_c['non_trading_delisted']}"
         )
     print(write_msg)
 
@@ -372,15 +374,19 @@ def _shadow_verify_depth(args: argparse.Namespace) -> int:
     if hard_fail:
         return 1
 
+    active_depth_n = len(checks) - delisted_n
+    active_bbo_n = len(bbo_checks) - bbo_c["non_trading_delisted"]
+    active_quote_n = len(quote_bbo_checks) - quote_c["non_trading_delisted"]
     incomplete = (
         missing_n > 0
         or bbo_c["missing_agg_archive"] > 0
         or quote_c["missing_agg_archive"] > 0
         or bbo_c["no_trades_in_window"] > 0
         or quote_c["no_trades_in_window"] > 0
-        or (bool(checks) and ok_n + bound_ok_n == 0)
-        or (bool(bbo_checks) and bbo_c["ok"] + bbo_c["one_sided_ok"] == 0)
-        or (bool(quote_bbo_checks) and quote_c["ok"] + quote_c["one_sided_ok"] == 0)
+        or (active_depth_n > 0 and ok_n + bound_ok_n == 0)
+        or (active_bbo_n > 0 and bbo_c["ok"] + bbo_c["one_sided_ok"] == 0)
+        or (active_quote_n > 0 and quote_c["ok"] + quote_c["one_sided_ok"] == 0)
+        or (active_depth_n + active_bbo_n + active_quote_n == 0)
     )
     if incomplete:
         print("今天核验不完整或仍有合约窗口无成交，不算通过（公开归档通常次日发布，可稍后重跑）")
@@ -444,7 +450,7 @@ def _shadow_settle_audit(args: argparse.Namespace) -> int:
     print(
         f"样本概况：审计天数 {outcome.days_audited}，快照总数 {outcome.total_snapshots}，"
         f"硬错误 {outcome.hard_error_count}，缺归档 {outcome.missing_archive_count}，"
-        f"分组依据 {basis_txt}"
+        f"已下架跳过 {outcome.excluded_non_trading_count}，分组依据 {basis_txt}"
     )
     for grp in (*outcome.tercile_groups, *outcome.source_groups):
         g_txt = "通过" if grp.passed else "不通过"
