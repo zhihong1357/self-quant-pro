@@ -29,7 +29,7 @@ import tomllib
 from collections.abc import Callable, Container
 from dataclasses import dataclass
 
-from sqp import ledger
+from sqp import config, ledger
 from sqp.data.pit import (
     approval_code_sha256_problems,
     burned_cutoff,
@@ -37,7 +37,7 @@ from sqp.data.pit import (
     parse_iso_utc,
     verify_approval_code_hashes,
 )
-from sqp.research import blind
+from sqp.research import blind, calendar
 
 TRIALS = "registry/ledger/trials.jsonl"
 APPROVALS = "registry/ledger/approvals.jsonl"
@@ -241,6 +241,7 @@ def problems(
     found: list[str] = []
     seen: dict[str, Trial] = {}
     confirmed: dict[str, str] = {}
+    forwarded: dict[str, str] = {}
     used_approvals: dict[int, str] = {}
     blind_refs: dict[tuple[str, str], str] = {}
     approvals = read(APPROVALS) or ""
@@ -288,6 +289,10 @@ def problems(
             if hypothesis in confirmed:
                 bad(f"{hypothesis} 已经有确认检验 {confirmed[hypothesis]}：每个假说只做一次")
             confirmed.setdefault(hypothesis, tid)
+        if segment == "forward" and "repeat_of" not in record:
+            if hypothesis in forwarded:
+                bad(f"{hypothesis} 已经有前向检验 {forwarded[hypothesis]}：每个假说只做一次")
+            forwarded.setdefault(hypothesis, tid)
         tests = record.get("tests", 1)
         if not (isinstance(tests, int) and not isinstance(tests, bool) and tests >= 1):
             bad("tests 必须是不小于 1 的整数")
@@ -413,6 +418,31 @@ def _runnable(
                 f"{universe} 缺少合法的 exposure.burned_through，"
                 f"无法核对已烧毁族 {family} 的前向起点"
             )
+        elif segment == "forward":
+            if ucard is None:
+                found.append(f"缺少研究宇宙卡 registry/universes/{universe}.toml，无法核对前向窗口")
+            else:
+                proto_text = read(config.PROTOCOL_PATH)
+                if proto_text is None:
+                    found.append(f"缺少科研规程 {config.PROTOCOL_PATH}，无法核对前向窗口")
+                else:
+                    proto = config.load_protocol(proto_text)
+                    fwd = proto.get("forward")
+                    if not isinstance(fwd, dict):
+                        found.append(f"{config.PROTOCOL_PATH} 缺少 [forward]，无法核对前向窗口")
+                    else:
+                        try:
+                            calendar.validate_forward_window(
+                                card,
+                                ucard,
+                                min_daily_nyse=int(fwd["min_daily_periods_nyse"]),
+                                min_daily_crypto=int(fwd["min_daily_periods_crypto"]),
+                                min_weekly=int(fwd["min_weekly_periods"]),
+                                min_monthly=int(fwd["min_monthly_periods"]),
+                                precommitted_clocks=calendar.parse_precommitted_clocks(fwd),
+                            )
+                        except (KeyError, TypeError, ValueError) as exc:
+                            found.append(str(exc))
 
     if segment == "vault":
         ap_rec = find_vault_approval(

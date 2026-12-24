@@ -122,3 +122,81 @@ def test_hypotheses_cannot_be_deleted(sandbox):
     base = sandbox.commit()
     sandbox.remove(CARD)
     assert "no-delete" in sandbox.rules(base)
+
+
+def test_forward_only_card_threshold_and_window_rules(sandbox):
+    fwd_universe = (
+        UNIVERSE
+        + """
+[calendar]
+id = "crypto_utc_daily"
+
+[risk_free]
+series_id = "us_treasury_3m_cmt"
+dataset = "datasets/us-treasury/ust-par-yield-curve/v1"
+column = "3 Mo"
+day_count = 365.0
+max_staleness_days = 10
+"""
+    )
+    sandbox.write("registry/universes/U9.toml", fwd_universe)
+    fwd_card = (
+        DRAFT.replace('status = "draft"', 'status = "registered"')
+        + """
+[registration]
+registered_at = 2022-01-01
+segments = ["forward"]
+planned_forward_start_date = 2022-01-01
+planned_forward_end_date = 2023-01-01
+min_effect_sharpe = 1.5
+test_plan = "纯前向冻结方案"
+literature_exposure = "无暴露"
+
+[thresholds]
+t_stat = 2.20
+deflated_sharpe = 0.95
+pbo = 0.10
+cost_multiplier = 2.0
+"""
+    )
+    sandbox.write(CARD, fwd_card)
+    assert sandbox.rules() == set()
+
+    # Too low (< 2.20) rejected even on forward-only.
+    sandbox.write(CARD, fwd_card.replace("t_stat = 2.20", "t_stat = 2.19"))
+    assert "hypothesis-schema" in sandbox.rules()
+
+    # Missing pre-locked window rejected on forward-only.
+    no_win = fwd_card.replace("planned_forward_start_date = 2022-01-01\n", "").replace(
+        "planned_forward_end_date = 2023-01-01\n", ""
+    )
+    sandbox.write(CARD, no_win)
+    assert "hypothesis-schema" in sandbox.rules()
+
+    # Mixed segments ["confirmation", "forward"] MUST NOT use t_stat = 2.20.
+    sandbox.write(
+        CARD, fwd_card.replace('segments = ["forward"]', 'segments = ["confirmation", "forward"]')
+    )
+    assert "hypothesis-schema" in sandbox.rules()
+
+    # Short window (< 365 crypto daily days) rejected.
+    sandbox.write(
+        CARD,
+        fwd_card.replace(
+            "planned_forward_end_date = 2023-01-01", "planned_forward_end_date = 2022-06-01"
+        ),
+    )
+    assert "hypothesis-schema" in sandbox.rules()
+
+    # Hindsight registration (registered_at > start) rejected without allowlist.
+    sandbox.write(
+        CARD, fwd_card.replace("registered_at = 2022-01-01", "registered_at = 2022-01-02")
+    )
+    assert "hypothesis-schema" in sandbox.rules()
+
+    # Retired blind-replication card with confirmation+vault+forward and t_stat=3.0 keeps passing.
+    retired_blind = REGISTERED.replace('status = "registered"', 'status = "retired"').replace(
+        'segments = ["confirmation"]', 'segments = ["confirmation", "vault", "forward"]'
+    )
+    sandbox.write(CARD, retired_blind)
+    assert sandbox.rules() == set()

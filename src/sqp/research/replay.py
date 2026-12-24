@@ -168,6 +168,7 @@ def prepare_adjudication_inputs(
     store: Store,
     universe_card: dict,
     segment: str,
+    hypothesis_card: dict | None = None,
 ) -> PreparedAdjudication:
     """Validate study `Outcome.adjudication` and compute runner-side excess returns (Gate E3)."""
     if type(adjudication_raw) is not dict:
@@ -208,11 +209,20 @@ def prepare_adjudication_inputs(
 
     cal_id = calendar.parse_universe_calendar(universe_card)
     ppy = calendar.canonical_periods_per_year(cal_id, freq)
-    segments = universe_card.get("segments") or {}
-    seg_def = segments.get(segment) or {}
-    seg_start = seg_def.get("start")
-    if type(seg_start) is not date:
-        raise ValueError(f"研究宇宙缺少合法分段起点 segments.{segment}.start")
+    if segment == "forward":
+        if not isinstance(hypothesis_card, dict):
+            raise ValueError("前向分段准备裁决输入必须提供假说卡 hypothesis_card（决策 0058）")
+        seg_start = (hypothesis_card.get("registration") or {}).get("planned_forward_start_date")
+        if type(seg_start) is not date:
+            raise ValueError(
+                "前向假说卡缺少合法的 registration.planned_forward_start_date（决策 0058）"
+            )
+    else:
+        segments = universe_card.get("segments") or {}
+        seg_def = segments.get(segment) or {}
+        seg_start = seg_def.get("start")
+        if type(seg_start) is not date:
+            raise ValueError(f"研究宇宙缺少合法分段起点 segments.{segment}.start")
 
     dates = _parse_iso_dates(adjudication_raw.get("return_dates"))
     n = len(dates)
@@ -467,6 +477,7 @@ def load_store_peers_for_adjudication(
     universe: str,
     segment: str,
     candidate_len: int,
+    candidate_dates_sha256: str | None = None,
     replay_adjudicated_at: str | None = None,
     replay_included_peers: set[str] | None = None,
 ) -> tuple[list[list[float]], int, list[str]]:
@@ -546,7 +557,12 @@ def load_store_peers_for_adjudication(
             p_intra_vals.append(arm_vals)
 
         included_ids.append(item.id)
-        if len(p_vals) == candidate_len:
+        same_window = (
+            segment != "forward"
+            or candidate_dates_sha256 is None
+            or comp.get("return_dates_sha256") == candidate_dates_sha256
+        )
+        if len(p_vals) == candidate_len and same_window:
             peers.append(p_vals)
             peers.extend(p_intra_vals)
         else:
@@ -654,7 +670,14 @@ def _recompute_in_current_process(store: Store, tid: str) -> bytes:
         )
         cal_id = calendar.parse_universe_calendar(ucard)
         rf_cfg = calendar.parse_universe_risk_free(ucard)
-        seg_start = ucard["segments"][segment]["start"]
+        if segment == "forward":
+            seg_start = (hcard.get("registration") or {}).get("planned_forward_start_date")
+            if type(seg_start) is not date:
+                raise ReplayMismatchError(
+                    "前向假说卡缺少合法的 registration.planned_forward_start_date（决策 0058）"
+                )
+        else:
+            seg_start = ucard["segments"][segment]["start"]
         rec_rf_parts = rdoc.get("rf_part_hashes")
         pinned_keys: list[str] | None = None
         if rec_rf_parts is not None:
@@ -721,6 +744,7 @@ def _recompute_in_current_process(store: Store, tid: str) -> bytes:
         universe=universe,
         segment=segment,
         candidate_len=n,
+        candidate_dates_sha256=actual_dates_sha,
         replay_adjudicated_at=replay_adj_at,
         replay_included_peers=replay_inc,
     )

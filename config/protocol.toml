@@ -220,9 +220,44 @@ return_driver_min_sharpe_improvement = 0.05
 return_driver_min_t_hac_improvement = 0.15
 return_driver_max_drawdown_worsening = 0.03
 require_stressed_cost_positive = true
-forward_verdict_remains_closed_pending_calibration = true  # 前向门槛放宽须另立纯噪声校准决策（决策 0030 第 5 条）
+forward_verdict_remains_closed_pending_calibration = false  # 已由决策 0058 完成 2,000 轮纯噪声校准并解锁 [forward] 前向裁决
 
 [admission.precommitted_pool.H-0009]
 # 仅名单内三项（假说号、决策号、冻结试验号）精确匹配才允许走 precommitted_pool（模型 B B2）
 decision_id = "0030"
 frozen_trial_id = "T-0006"
+
+# --- 前向裁决参数（决策 0058：2,000 轮纯合成噪声校准 + 方案 A + 预锁窗口与单次锁）---
+
+[forward]
+t_stat_single_trial = 2.20              # M=1 且配齐 max(Bartlett, EWC(12), EWC(6)) 时，全网格最坏 95% 误报上界 <= 4.62%
+t_stat_multi_trial_tier1 = 2.85         # M=2..3 自动升档（最坏 95% 上界 <= 3.34%）
+multi_trial_tier1_max_trials = 3
+t_stat_multi_trial_tier2 = 3.00         # M>=4 自动升档（最坏 95% 上界 <= 3.39%）
+ewc_short_window_nu = 6                 # 短窗口前向检验低频保险丝，封堵 EWC(12) 在 1-2 年慢变飘移与周频 2 阶震荡的漏报
+min_daily_periods_nyse = 252            # 硬底线不少于 1 个 NYSE 交易年
+min_daily_periods_crypto = 365          # 硬底线不少于 1 个加密自然年
+min_weekly_periods = 52                 # 周频硬底线不少于 52 周
+min_monthly_periods = 52                # 月频硬底线不少于 52 个月（防 EWC(12) 退化，且与全局 min_evaluation_periods 一致）
+require_prelocked_window = true         # 必须冻结 planned_forward_start_date / planned_forward_end_date
+require_single_shot_lock = true         # 每次假说只许一次前向裁决（ledger/forwards/<universe>/<H>.json）
+allow_early_graduation = false          # 严禁提前毕业/中途偷看（膨胀 2.7x-4.6x）
+count_inherited_historical_trials = false  # 前代历史试验未见前向段，DSR 仅计前向同宇宙试验；inherited_trials 仍写入 verdict.json 留痕（规则 8）
+
+[forward.precommitted_clocks.H-0009]
+# 仅名单内精确匹配的预承诺时钟可豁免 registered_at <= planned_forward_start_date（仍须 registered_at < planned_forward_end_date）
+decision_id = "0030"
+start_date = 2026-12-01
+
+# --- G6 模拟盘双时钟最短长度与三层通关门禁（决策 0058）---
+
+[paper_trading]
+u2_min_trading_days = 63                # U2（美股 ETF）：至少 63 个交易日（约 3 个月）
+u2_min_rebalance_cycles = 6             # U2：至少 6 次完整调仓周期
+u1_min_calendar_days = 180              # U1（加密永续）：至少 180 个自然日
+u1_min_rebalance_cycles = 26            # U1：至少 26 次完整调仓周期
+hard_fail_t_hac_zero = -1.645           # 不对称非崩溃硬失败线（健康 SR=1.0 误杀 0.7%-2.8%）
+warn_t_hac_zero = -1.28                 # 警戒并延长模拟盘观察期
+hard_drawdown_cap_sigma = 3.5           # 触发 3.5σ 硬回撤熔断直接判失败
+require_slippage_ci95_within_budget = true  # 实测滑点均值 + 95% 置信上界不得超过模型预算
+

@@ -2,6 +2,26 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-24（PR #64，决策 0058：解锁 `forward` 前向裁决 + 双 `EWC(6,12)` + 冻结 G6 双时钟 + 全球性开源工具原则 + 零美元 U2 合规留痕）· Antigravity · 东京区 `815d69d` 与 G5 结算提交 `5b096e3` 零改动
+
+**进展**
+- **PR #63 已合并进 `main`（`323ceeaeaeee64a1ef50994e2da7b4abe29f6f7f`）**，`mode=formal` 结算已解锁，东京区 Cloud Run 作业 `815d69d` 全程零触碰。
+- **本 PR #64（分支 `antigravity/pr64-decision-0058-forward-g6-and-global-tool`，基于 `main@323ceea`，新增 [决策 0058](decisions/0058-forward-adjudication-g6-length-and-global-tooling.md)，按规则 5 写明唯一改动冻结文件 `config/protocol.toml`，零新增依赖、零改动 `STAGE`/`src/sqp/shadow/`/`.github/workflows/`/`registry/`/已合并决策 `0001..0057`）落地 5 项交付**：
+  1. **解锁 `segment = "forward"` 前向裁决（方案 A + 预锁窗口 + 单次不可逆锁）**：
+     - `src/sqp/research/calibration.py` 新增向后兼容参数 `extra_ewc_nus: Sequence[int] = ()` 与输出字段 `ewc_short_long_run_ratio`（历史 `confirmation`/`vault` 逐比特不变）；
+     - `src/sqp/research/calendar.py` 新增共享纯函数 `parse_precommitted_clocks`、`validate_forward_window`，供 `checks/registry.py`、`trials.py`、`run.py`、`replay.py`、`verdict.py` 同源校验；
+     - `config/protocol.toml` 新增 `[forward]`、`[forward.precommitted_clocks.H-0009]`：双下限 `max(Bartlett, EWC(12), EWC(6))`、自动升档（`1 → 2.20`、`2..3 → 2.85`、`≥4 → 3.00`，按 `max(ledger_segment_trials, forward_effective_trials)` 防高相关压档）、前向 `DSR_HAC` 独立核算但保留 `inherited_trials` 留痕（规则 8）、异窗同长独立计数、预锁 `>= 1` 年日历窗口（E1 逐期匹配）、运行器禁止提前毕业（`today_utc > planned_end`）及 `ledger/forwards/<universe>/<H>.json` 单次不可逆锁。
+  2. **冻结 G6 模拟盘双时钟最短长度与三层门禁（`config/protocol.toml [paper_trading]`）**：U2 `>= 63` 交易日且 `>= 6` 调仓周期；U1 `>= 180` 自然日且 `>= 26` 调仓周期；硬失败线 `t_hac(0) <= -1.645`、警戒 `-1.28`、`3.5σ` 硬回撤熔断及滑点 95% 置信上界不超预算。
+  3. **仅取代决策 0046 第 6 条，确立全球性司法辖区中立开源工具原则**：保留决策 0046 第 1–5 条全部有效；通用公开数据零真钱 G6 模拟盘基础设施不因单一国家监管状态暂停，同时规则 1 与 `docs/compliance.md` 第 2 节（G7 真钱前 6 项核对）维持 100% 严格执行。
+  4. **零美元 U2 ETF 组合合规留痕（`docs/compliance.md`）**：补记 2026-12-24 实测与原文核读结果（Sharadar Free `tickers` `table=funds` 10,251 行、SEC EDGAR `Form N-CEN` 33 季度 ZIP、Alpaca Free Basic `feed=sip` 2016 至今含退市及条款边界，暂未接入、留待 PR #65 登记与探针核验）。
+  5. **收口 PR #63 两项 P3 小修**：`docs/gcp-shadow-u1.md` 更新 PR #63 已合并（`323ceea`）与 `mode=formal` 已解锁状态；`tests/test_g5_shadow.py` 中性化注释。
+
+**下一步**
+- 交独立复审模型签字 **第 47 轮复审包（`review_package_b47_pr64_decision_0058.md`）**；
+- 签字后所有者以 **`Create a merge commit`** 合并 PR #64（继续不触碰东京区 `815d69d`）；
+- 并行启动 **PR #65**：构建 0 美元 U2 元数据骨架（Sharadar Free `tickers` + SEC `Form N-CEN`），并在所有者配好 2 分钟零成本 Alpaca 纸面账号 GitHub Secret 后跑退市 ETF 与 B′-5 连续性探针；
+- G5 运营日程不变：2027-01-05 确认 `data-sync` 绿勾，2027-01-07/08 跑第一阶段 `formal` 结算（`expected_commit=5b096e3758682eec22621e642474e80f69dc6fd3`）。
+
 ## 2026-12-24（PR #63，12-24 真实 16 天结算演练全绿通过后正式登记锁死 G5 唯一结算提交号 `5b096e3`）· Antigravity · 按决策 0054/0057“先演练、后登记”向只增账本追加 `g5_settlement_commit`，东京区 `815d69d` 零改动
 
 **进展**

@@ -510,6 +510,7 @@ class SeriesEvaluation:
     positive_quarters: int
     bartlett_long_run_ratio: float = 1.0
     ewc_long_run_ratio: float | None = None
+    ewc_short_long_run_ratio: float | None = None
 
 
 def evaluate_return_series(
@@ -519,13 +520,14 @@ def evaluate_return_series(
     trials: int,
     drop_best_periods: int = 2,
     ewc_nu: int | None = None,
+    extra_ewc_nus: Sequence[int] = (),
 ) -> SeriesEvaluation:
     """Compute fat-tail t, HAC t (Bartlett or Bartlett+EWC floor), raw & HAC DSR, and flags.
 
     Uses the identical Bartlett lag rule and moment formulas as `sqp.research.engine.summarize`
-    and `sqp.stats.deflated_sharpe`. When `ewc_nu` is provided (Gate D), enforces the low-
-    frequency variance floor `effective_lrr = max(lrr_bartlett, lrr_ewc(ewc_nu))` for BOTH
-    `t_stat_hac` and `dsr_hac`.
+    and `sqp.stats.deflated_sharpe`. When `ewc_nu` and/or `extra_ewc_nus` are provided (Gate D /
+    Decision 0058), enforces the low-frequency variance floor across Bartlett and all requested
+    EWC degrees of freedom for BOTH `t_stat_hac` and `dsr_hac`.
     """
     n = len(values)
     if n < 4:
@@ -534,6 +536,12 @@ def evaluate_return_series(
         isinstance(ewc_nu, bool) or not isinstance(ewc_nu, int) or ewc_nu < 1
     ):
         raise ValueError("ewc_nu 必须是正整数或 None")
+    if isinstance(extra_ewc_nus, (str, bytes)):
+        raise ValueError("extra_ewc_nus 必须是正整数序列")
+    extra_nus_tuple = tuple(extra_ewc_nus)
+    for nu in extra_nus_tuple:
+        if isinstance(nu, bool) or not isinstance(nu, int) or nu < 1:
+            raise ValueError("extra_ewc_nus 中的每一项都必须是正整数")
     vals = [float(v) for v in values]
     mean = sum(vals) / n
     centred = [v - mean for v in vals]
@@ -553,6 +561,7 @@ def evaluate_return_series(
             positive_quarters=0,
             bartlett_long_run_ratio=1.0,
             ewc_long_run_ratio=1.0 if ewc_nu is not None else None,
+            ewc_short_long_run_ratio=1.0 if extra_nus_tuple else None,
         )
 
     sd = math.sqrt(var)
@@ -566,7 +575,13 @@ def evaluate_return_series(
     lags = max(int(4 * (n / 100) ** (2 / 9)), round(7 * periods_per_year / 365))
     lrr_bartlett = engine.long_run_ratio(vals, lags)
     lrr_ewc = engine.ewc_long_run_ratio(vals, ewc_nu) if ewc_nu is not None else None
-    effective_lrr = max(lrr_bartlett, lrr_ewc) if lrr_ewc is not None else lrr_bartlett
+    extra_lrrs = [engine.ewc_long_run_ratio(vals, nu) for nu in extra_nus_tuple]
+    lrr_ewc_short = max(extra_lrrs) if extra_lrrs else None
+    lrr_candidates = [lrr_bartlett]
+    if lrr_ewc is not None:
+        lrr_candidates.append(lrr_ewc)
+    lrr_candidates.extend(extra_lrrs)
+    effective_lrr = max(lrr_candidates)
     inflation = math.sqrt(effective_lrr)
     t_stat_hac = t_stat / inflation
 
@@ -614,6 +629,7 @@ def evaluate_return_series(
         positive_quarters=pos_q,
         bartlett_long_run_ratio=lrr_bartlett,
         ewc_long_run_ratio=lrr_ewc,
+        ewc_short_long_run_ratio=lrr_ewc_short,
     )
 
 

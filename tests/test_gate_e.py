@@ -1181,3 +1181,233 @@ def test_r5_runner_rejects_excess_over_rf_without_rf_sha256(
         run.run_trial(repo, store, "T-0001", package=pkg, isolation="subprocess")
     assert store.exists("ledger/trials/T-0001.failed.json")
     assert not store.exists(run.completed_key("T-0001"))
+
+
+def test_decision_0058_forward_end_to_end_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end Decision 0058: forward run_trial + out-of-process replay + one-shot lock."""
+    repo, pkg = _build_full_git_repo(tmp_path, monkeypatch)
+    # Use a synthetic universe whose forward segment already elapsed (2025-01-01..2026-02-03)
+    # so the real UTC clock passes the anti-early-graduation check without monkeypatching.
+    u_fwd_text = (
+        'id = "U2"\n'
+        'name = "Forward E2E Universe"\n'
+        'domain = "tradfi"\n'
+        'scope = "test"\n'
+        "created = 2024-12-01\n"
+        "[segments.exploration]\nstart = 1993-01-29\nend = 2015-12-31\n"
+        "[segments.confirmation]\nstart = 2016-01-01\nend = 2023-12-31\n"
+        "[segments.vault]\nstart = 2024-01-01\nend = 2024-12-31\n"
+        "[segments.forward]\nstart = 2025-01-01\n"
+        "[exposure]\nfamilies_burned = []\nvault_burned = []\nburned_through = 2024-12-31\n"
+        '[calendar]\nid = "nyse_trading_days"\n'
+        '[risk_free]\nseries_id = "us_treasury_3m_cmt"\n'
+        'dataset = "datasets/us-treasury/ust-par-yield-curve/v1"\n'
+        'column = "3 Mo"\nday_count = 365.0\nmax_staleness_days = 10\n'
+    )
+    (repo / "registry/universes/U2.toml").write_text(u_fwd_text, encoding="utf-8")
+
+    # Planned window starts STRICTLY AFTER universe.segments.forward.start (2025-02-03 > 2025-01-01)
+    # so period-0 RF accrual verifies replay anchors to planned_forward_start_date.
+    fwd_start, fwd_end = date(2025, 2, 3), date(2026, 2, 3)
+    fwd_dates = list(calendar.expected_segment_dates("nyse_trading_days", fwd_start, fwd_end))
+    assert len(fwd_dates) >= 252
+    fwd_dates_iso = [d.isoformat() for d in fwd_dates]
+
+    for hid, t_floor in (("H-9101", 2.20), ("H-9102", 2.20), ("H-9103", 2.20)):
+        reg_at = "2025-02-01"
+        end_s = "2026-02-03" if hid != "H-9103" else "2028-02-03"
+        (repo / f"registry/hypotheses/{hid}.toml").write_text(
+            f'id = "{hid}"\n'
+            f'title = "Forward E2E {hid}"\n'
+            f'family = "tradfi.fwd-e2e"\n'
+            f'universe = "U2"\n'
+            f'status = "registered"\n'
+            f"created = 2025-01-15\n"
+            f'mechanism = "test"\n'
+            f'predictions = ["p"]\n'
+            f'falsification = "f"\n'
+            f"[registration]\n"
+            f"registered_at = {reg_at}\n"
+            f'segments = ["forward"]\n'
+            f"planned_forward_start_date = 2025-02-03\n"
+            f"planned_forward_end_date = {end_s}\n"
+            f"min_effect_sharpe = 1.0\n"
+            f'test_plan = "plan"\n'
+            f'literature_exposure = "none"\n'
+            f"[thresholds]\n"
+            f"t_stat = {t_floor}\n"
+            f"deflated_sharpe = 0.95\n"
+            f"pbo = 0.10\n"
+            f"cost_multiplier = 2.0\n",
+            encoding="utf-8",
+        )
+
+    store = LocalStore(tmp_path / "lake_fwd")
+    _write_treasury_rf_store(store, start_year=2024, end_year=2026, annual_rate=0.04)
+    from sqp.research import model
+
+    rf_cfg = calendar.parse_universe_risk_free(
+        {
+            "risk_free": {
+                "series_id": "us_treasury_3m_cmt",
+                "dataset": "datasets/us-treasury/ust-par-yield-curve/v1",
+                "column": "3 Mo",
+                "day_count": 365.0,
+                "max_staleness_days": 10,
+            }
+        }
+    )
+    rf = calendar.compute_risk_free_returns(
+        store,
+        rf_cfg,
+        calendar_id="nyse_trading_days",
+        frequency="daily",
+        segment_start=fwd_start,
+        return_dates=fwd_dates,
+    )
+    study_rf_sha = model.hash_risk_free_series(fwd_dates, rf.returns)
+
+    # 1. Self-financing forward trial (M=1 -> tier 2.20) + out-of-process replay.
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9101",
+            "study": "gate_e_study",
+            "segment": "forward",
+            "params": {
+                "mode": "sf_ok",
+                "dates": fwd_dates_iso,
+                "seed": 11,
+                "drift": 0.002,
+                "vol": 0.008,
+                "pbo": 0.05,
+            },
+            "note": "forward sf E2E",
+        },
+    )
+    # 2. Excess-over-RF forward trial (same window, M=2 -> auto-ratchets to 2.85) + replay.
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9102",
+            "study": "gate_e_study",
+            "segment": "forward",
+            "params": {
+                "mode": "excess_ok",
+                "dates": fwd_dates_iso,
+                "seed": 22,
+                "drift": 0.002,
+                "vol": 0.008,
+                "risk_free_sha256": study_rf_sha,
+                "pbo": 0.05,
+            },
+            "note": "forward excess E2E",
+        },
+    )
+    # 3. Future planned_forward_end_date refused cleanly before started.json / forward lock.
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9103",
+            "study": "gate_e_study",
+            "segment": "forward",
+            "params": {
+                "mode": "sf_ok",
+                "dates": fwd_dates_iso,
+                "seed": 33,
+                "drift": 0.002,
+                "vol": 0.008,
+            },
+            "note": "forward early graduation check",
+        },
+    )
+    commit_sha = _merge(repo, "register forward E2E trials")
+
+    # Early graduation blocked before writing started.json or forward lock.
+    with pytest.raises(run.TrialRefused, match="尚未完整结束"):
+        run.run_trial(repo, store, "T-0003", package=pkg, isolation="subprocess")
+    assert not store.exists(run.started_key("T-0003"))
+    assert not store.exists("ledger/forwards/U2/H-9103.json")
+
+    run.run_trial(repo, store, "T-0001", package=pkg, isolation="subprocess")
+    assert store.exists("ledger/forwards/U2/H-9101.json")
+    v1 = json.loads(store.get(verdict_mod.verdict_key("T-0001")).decode("utf-8"))
+    assert v1["forward_planned_start_date"] == "2025-02-03"
+    assert v1["forward_planned_end_date"] == "2026-02-03"
+    assert v1["ewc_short_window_nu"] == 6
+    assert v1["ewc_short_long_run_ratio"] is not None
+    # Note: T-0002 & T-0003 are already in trials.jsonl as missing forward peers (ledger total = 3).
+    assert v1["forward_tier_trials"] == 3
+    assert v1["effective_t_threshold"] == pytest.approx(2.85)
+    assert v1["forward_inherited_trials_excluded"] is True
+
+    r1 = replay.replay_trial(repo, store, "T-0001", expected_commit=commit_sha)
+    assert r1.code_commit == commit_sha
+
+    run.run_trial(repo, store, "T-0002", package=pkg, isolation="subprocess")
+    assert store.exists("ledger/forwards/U2/H-9102.json")
+    r2 = replay.replay_trial(repo, store, "T-0002", expected_commit=commit_sha)
+    assert r2.code_commit == commit_sha
+
+    # 1. For a fresh hypothesis not duplicated in trials.jsonl, a pre-existing
+    # `ledger/forwards/<U>/<H>.json` lock in the bucket blocks execution before started.json.
+    (repo / "registry/hypotheses/H-9104.toml").write_text(
+        (repo / "registry/hypotheses/H-9101.toml")
+        .read_text(encoding="utf-8")
+        .replace("H-9101", "H-9104"),
+        encoding="utf-8",
+    )
+    store.put(
+        "ledger/forwards/U2/H-9104.json",
+        ledger.canonical({"trial": "T-0000", "at": "2026-02-04T00:00:00Z"}),
+    )
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9104",
+            "study": "gate_e_study",
+            "segment": "forward",
+            "params": {
+                "mode": "sf_ok",
+                "dates": fwd_dates_iso,
+                "seed": 55,
+                "drift": 0.002,
+                "vol": 0.008,
+                "pbo": 0.05,
+            },
+            "note": "store lock check",
+        },
+    )
+    _merge(repo, "append H-9104 forward store-lock test")
+    with pytest.raises(run.TrialRefused, match="已经做过前向检验"):
+        run.run_trial(repo, store, "T-0004", package=pkg, isolation="subprocess")
+    assert not store.exists(run.started_key("T-0004"))
+
+    # 2. Running a second card for already-registered H-9101 is blocked by ledger-wide check.
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9101",
+            "study": "gate_e_study",
+            "segment": "forward",
+            "params": {
+                "mode": "sf_ok",
+                "dates": fwd_dates_iso,
+                "seed": 44,
+                "drift": 0.002,
+                "vol": 0.008,
+            },
+            "note": "second forward attempt",
+        },
+    )
+    _merge(repo, "append duplicate forward attempt")
+    with pytest.raises(run.TrialRefused, match="已经有前向检验"):
+        run.run_trial(repo, store, "T-0005", package=pkg, isolation="subprocess")
+    assert not store.exists(run.started_key("T-0005"))

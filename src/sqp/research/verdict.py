@@ -111,6 +111,34 @@ class ProtocolSpec:
     inherited_trials_counting: str
     missing_series_counting: str
     protocol_sha256: str
+    forward_t_stat_single_trial: float
+    forward_t_stat_multi_trial_tier1: float
+    forward_multi_trial_tier1_max_trials: int
+    forward_t_stat_multi_trial_tier2: float
+    forward_ewc_short_window_nu: int
+    forward_min_daily_periods_nyse: int
+    forward_min_daily_periods_crypto: int
+    forward_min_weekly_periods: int
+    forward_min_monthly_periods: int
+    forward_require_prelocked_window: bool
+    forward_require_single_shot_lock: bool
+    forward_allow_early_graduation: bool
+    forward_count_inherited_historical_trials: bool
+    forward_precommitted_clocks: tuple[tuple[str, str, date], ...]
+    paper_u2_min_trading_days: int
+    paper_u2_min_rebalance_cycles: int
+    paper_u1_min_calendar_days: int
+    paper_u1_min_rebalance_cycles: int
+    paper_hard_fail_t_hac_zero: float
+    paper_warn_t_hac_zero: float
+    paper_hard_drawdown_cap_sigma: float
+    paper_require_slippage_ci95_within_budget: bool
+
+    def precommitted_clock_map(self) -> dict[str, calendar.PrecommittedClock]:
+        return {
+            hyp_id: calendar.PrecommittedClock(decision_id=dec_id, start_date=start_d)
+            for hyp_id, dec_id, start_d in self.forward_precommitted_clocks
+        }
 
 
 def _require_number(section: dict, key: str, section_name: str) -> float:
@@ -314,6 +342,84 @@ def load_protocol_spec(path: Path | None = None) -> ProtocolSpec:
     if confidence_z < 0.0:
         raise ValueError("effective_trials.confidence_z 不能为负数")
 
+    fwd = proto.get("forward")
+    paper = proto.get("paper_trading")
+    if not isinstance(fwd, dict):
+        raise ValueError("config/protocol.toml 缺少 [forward]（决策 0058）")
+    if not isinstance(paper, dict):
+        raise ValueError("config/protocol.toml 缺少 [paper_trading]（决策 0058）")
+
+    fwd_t_single = _require_number(fwd, "t_stat_single_trial", "forward")
+    fwd_t_tier1 = _require_number(fwd, "t_stat_multi_trial_tier1", "forward")
+    fwd_tier1_max = _require_int(fwd, "multi_trial_tier1_max_trials", "forward")
+    fwd_t_tier2 = _require_number(fwd, "t_stat_multi_trial_tier2", "forward")
+    fwd_ewc_short_nu = _require_int(fwd, "ewc_short_window_nu", "forward")
+    fwd_min_nyse = _require_int(fwd, "min_daily_periods_nyse", "forward")
+    fwd_min_crypto = _require_int(fwd, "min_daily_periods_crypto", "forward")
+    fwd_min_weekly = _require_int(fwd, "min_weekly_periods", "forward")
+    fwd_min_monthly = _require_int(fwd, "min_monthly_periods", "forward")
+    fwd_req_prelock = _require_bool(fwd, "require_prelocked_window", "forward")
+    fwd_req_single_shot = _require_bool(fwd, "require_single_shot_lock", "forward")
+    fwd_allow_early = _require_bool(fwd, "allow_early_graduation", "forward")
+    fwd_count_inherited = _require_bool(fwd, "count_inherited_historical_trials", "forward")
+    precommitted_map = calendar.parse_precommitted_clocks(fwd)
+
+    if not (0.0 < fwd_t_single <= fwd_t_tier1 <= fwd_t_tier2 <= t_stat):
+        raise ValueError(
+            "config/protocol.toml [forward] 必须满足 "
+            "0 < t_stat_single_trial <= t_stat_multi_trial_tier1 <= "
+            "t_stat_multi_trial_tier2 <= thresholds.t_stat"
+        )
+    if fwd_tier1_max < 2:
+        raise ValueError("forward.multi_trial_tier1_max_trials 至少为 2")
+    if not (4 <= fwd_ewc_short_nu < ewc_nu):
+        raise ValueError(
+            "forward.ewc_short_window_nu 必须满足 4 <= ewc_short_window_nu < "
+            "thresholds.ewc_long_run_variance_nu"
+        )
+    if fwd_min_nyse < 252:
+        raise ValueError("forward.min_daily_periods_nyse 至少为 252")
+    if fwd_min_crypto < 365:
+        raise ValueError("forward.min_daily_periods_crypto 至少为 365")
+    if fwd_min_weekly < 52:
+        raise ValueError("forward.min_weekly_periods 至少为 52")
+    if fwd_min_monthly < min_eval_periods:
+        raise ValueError("forward.min_monthly_periods 不能低于 thresholds.min_evaluation_periods")
+    if not fwd_req_prelock:
+        raise ValueError("forward.require_prelocked_window 必须为 true（决策 0058）")
+    if not fwd_req_single_shot:
+        raise ValueError("forward.require_single_shot_lock 必须为 true（决策 0058）")
+    if fwd_allow_early:
+        raise ValueError("forward.allow_early_graduation 必须为 false（决策 0058）")
+
+    paper_u2_days = _require_int(paper, "u2_min_trading_days", "paper_trading")
+    paper_u2_cycles = _require_int(paper, "u2_min_rebalance_cycles", "paper_trading")
+    paper_u1_days = _require_int(paper, "u1_min_calendar_days", "paper_trading")
+    paper_u1_cycles = _require_int(paper, "u1_min_rebalance_cycles", "paper_trading")
+    paper_hard_t = _require_number(paper, "hard_fail_t_hac_zero", "paper_trading")
+    paper_warn_t = _require_number(paper, "warn_t_hac_zero", "paper_trading")
+    paper_dd_sigma = _require_number(paper, "hard_drawdown_cap_sigma", "paper_trading")
+    paper_req_slip = _require_bool(paper, "require_slippage_ci95_within_budget", "paper_trading")
+
+    if paper_u2_days < 1 or paper_u2_cycles < 1 or paper_u1_days < 1 or paper_u1_cycles < 1:
+        raise ValueError("config/protocol.toml [paper_trading] 全部最短天数与调仓周期至少为 1")
+    if not (paper_hard_t < paper_warn_t < 0.0):
+        raise ValueError(
+            "config/protocol.toml [paper_trading] 必须满足 "
+            "hard_fail_t_hac_zero < warn_t_hac_zero < 0"
+        )
+    if paper_dd_sigma <= 0.0:
+        raise ValueError("paper_trading.hard_drawdown_cap_sigma 必须为正数")
+    if not paper_req_slip:
+        raise ValueError("paper_trading.require_slippage_ci95_within_budget 必须为 true")
+
+    precommitted_tuple = tuple(
+        sorted(
+            (hyp_id, entry.decision_id, entry.start_date)
+            for hyp_id, entry in precommitted_map.items()
+        )
+    )
+
     spec = ProtocolSpec(
         statistic_basis=statistic_basis,
         t_stat=t_stat,
@@ -344,6 +450,28 @@ def load_protocol_spec(path: Path | None = None) -> ProtocolSpec:
         ),
         missing_series_counting=_require_str(eff, "missing_series_counting", "effective_trials"),
         protocol_sha256=raw_sha256,
+        forward_t_stat_single_trial=fwd_t_single,
+        forward_t_stat_multi_trial_tier1=fwd_t_tier1,
+        forward_multi_trial_tier1_max_trials=fwd_tier1_max,
+        forward_t_stat_multi_trial_tier2=fwd_t_tier2,
+        forward_ewc_short_window_nu=fwd_ewc_short_nu,
+        forward_min_daily_periods_nyse=fwd_min_nyse,
+        forward_min_daily_periods_crypto=fwd_min_crypto,
+        forward_min_weekly_periods=fwd_min_weekly,
+        forward_min_monthly_periods=fwd_min_monthly,
+        forward_require_prelocked_window=fwd_req_prelock,
+        forward_require_single_shot_lock=fwd_req_single_shot,
+        forward_allow_early_graduation=fwd_allow_early,
+        forward_count_inherited_historical_trials=fwd_count_inherited,
+        forward_precommitted_clocks=precommitted_tuple,
+        paper_u2_min_trading_days=paper_u2_days,
+        paper_u2_min_rebalance_cycles=paper_u2_cycles,
+        paper_u1_min_calendar_days=paper_u1_days,
+        paper_u1_min_rebalance_cycles=paper_u1_cycles,
+        paper_hard_fail_t_hac_zero=paper_hard_t,
+        paper_warn_t_hac_zero=paper_warn_t,
+        paper_hard_drawdown_cap_sigma=paper_dd_sigma,
+        paper_require_slippage_ci95_within_budget=paper_req_slip,
     )
     if len(_PROTOCOL_CACHE) >= _MAX_CACHE_ENTRIES:
         _PROTOCOL_CACHE.clear()
@@ -415,14 +543,20 @@ def _validate_exact_trading_calendar(
     universe_card: dict,
     segment: str,
     periods_per_year: float,
+    planned_window: tuple[date, date] | None = None,
 ) -> tuple[str, str]:
-    """Gate E1: bounded segment `return_dates` must equal exact frozen trading calendar."""
+    """Gate E1: segment `return_dates` must equal exact frozen trading calendar."""
     segments = universe_card.get("segments")
     if not isinstance(segments, dict) or not isinstance(segments.get(segment), dict):
         raise ValueError(f"研究宇宙缺少分段定义 segments.{segment}")
-    seg_def = segments[segment]
-    seg_start = seg_def.get("start")
-    seg_end = seg_def.get("end")
+    if segment == "forward":
+        if planned_window is None:
+            raise ValueError("前向分段必须提供冻结的 planned_window（决策 0058）")
+        seg_start, seg_end = planned_window
+    else:
+        seg_def = segments[segment]
+        seg_start = seg_def.get("start")
+        seg_end = seg_def.get("end")
     if type(seg_start) is not date or type(seg_end) is not date or seg_end < seg_start:
         raise ValueError(f"研究宇宙 segments.{segment} 缺少合法有界起止日期")
 
@@ -523,7 +657,17 @@ def _load_card_thresholds(
     card_pbo = _card_num("pbo")
     card_cost_mult = _card_num("cost_multiplier")
 
-    min_allowed_t = spec.t_stat_with_mechanism if mech_exc is not None else spec.t_stat
+    planned = registration.get("segments") if isinstance(registration, dict) else None
+    is_forward_only = isinstance(planned, list) and len(planned) > 0 and set(planned) == {"forward"}
+    has_window = (
+        isinstance(registration, dict)
+        and type(registration.get("planned_forward_start_date")) is date
+        and type(registration.get("planned_forward_end_date")) is date
+    )
+    if is_forward_only and has_window:
+        min_allowed_t = spec.forward_t_stat_single_trial
+    else:
+        min_allowed_t = spec.t_stat_with_mechanism if mech_exc is not None else spec.t_stat
     if card_t < min_allowed_t:
         raise ValueError(f"假说卡 t_stat 门槛 ({card_t:g}) 不能低于规程下限 ({min_allowed_t:g})")
     if card_dsr < spec.deflated_sharpe:
@@ -642,6 +786,7 @@ def _reconcile_ledger_and_store_peers(
     candidate_sha256: str,
     provided_peer_hashes: Sequence[str],
     missing_series_trials: int,
+    candidate_dates_sha256: str | None = None,
 ) -> tuple[int, str]:
     """Gate E2: verify `trials.jsonl` chain & exact multiset hash match against store ledger."""
     parsed_trials, ledger_sha256 = _load_trials_ledger_cached(root / trials.TRIALS)
@@ -721,14 +866,20 @@ def _reconcile_ledger_and_store_peers(
         if not rec_hashes:
             continue
         peer_periods = doc.get("sample_periods")
-        if (
+        different_len = (
             peer_periods is not None
             and not isinstance(peer_periods, bool)
             and isinstance(peer_periods, int)
             and peer_periods != candidate_len
-        ):
-            # Different evaluation frequency: verify stored series integrity, then count
-            # conservatively as independent missing trials.
+        )
+        different_forward_window = (
+            segment == "forward"
+            and candidate_dates_sha256 is not None
+            and doc.get("return_dates_sha256") != candidate_dates_sha256
+        )
+        if different_len or different_forward_window:
+            # Different evaluation frequency or forward calendar window: verify stored series
+            # integrity, then count conservatively as independent missing trials.
             _verify_store_returns_object(store, item.id, rec_hashes)
             expected_missing += len(rec_hashes)
         else:
@@ -886,6 +1037,12 @@ class ProtocolVerdict:
     rf_inputs_sha256: str | None
     net_exposures_sha256: str | None
     adjudication_inputs_sha256: str
+    ewc_short_long_run_ratio: float | None = None
+    ewc_short_window_nu: int | None = None
+    forward_planned_start_date: str | None = None
+    forward_planned_end_date: str | None = None
+    forward_tier_trials: int | None = None
+    forward_inherited_trials_excluded: bool = False
 
     def to_dict(self) -> dict[str, object]:
         """JSON-serializable summary for private bucket `verdict.json` (never public logs)."""
@@ -912,6 +1069,12 @@ class ProtocolVerdict:
             "bartlett_long_run_ratio": round(self.evaluation.bartlett_long_run_ratio, 6),
             "ewc_long_run_ratio": round(self.ewc_long_run_ratio, 6),
             "ewc_long_run_variance_nu": self.ewc_long_run_variance_nu,
+            "ewc_short_long_run_ratio": (
+                None
+                if self.ewc_short_long_run_ratio is None
+                else round(self.ewc_short_long_run_ratio, 6)
+            ),
+            "ewc_short_window_nu": self.ewc_short_window_nu,
             "lag1_autocorr": round(self.lag1_autocorr, 6),
             "long_run_ratio_check": round(self.long_run_ratio_check, 6),
             "long_run_ratio_check_lags": self.long_run_ratio_check_lags,
@@ -925,6 +1088,10 @@ class ProtocolVerdict:
             "missing_series_trials": self.missing_series_trials,
             "degenerate_peer_trials": self.degenerate_peer_trials,
             "ledger_segment_trials": self.ledger_segment_trials,
+            "forward_planned_start_date": self.forward_planned_start_date,
+            "forward_planned_end_date": self.forward_planned_end_date,
+            "forward_tier_trials": self.forward_tier_trials,
+            "forward_inherited_trials_excluded": self.forward_inherited_trials_excluded,
             "effective_t_threshold": self.effective_t_threshold,
             "effective_dsr_threshold": self.effective_dsr_threshold,
             "effective_pbo_threshold": self.effective_pbo_threshold,
@@ -999,10 +1166,6 @@ def adjudicate_protocol(
         raise ValueError(f"hypothesis_id 必须形如 H-0001，实际为 {hypothesis_id!r}")
     if not isinstance(segment, str) or segment not in spec.segments:
         raise ValueError(f"segment 必须是 {'/'.join(spec.segments)} 之一，实际为 {segment!r}")
-    if segment == "forward":
-        raise ValueError(
-            "前向裁决规则尚未由决策定义（须待决策 0030 冻结计划最短前向长度与单次裁决锁后再启用）"
-        )
     if (
         isinstance(periods_per_year, bool)
         or not isinstance(periods_per_year, (int, float))
@@ -1101,11 +1264,29 @@ def adjudicate_protocol(
             f"收益序列长度 ({len(vals)}) 低于规程最短要求 ({spec.min_evaluation_periods} 期)"
         )
     dates = _normalize_dates(return_dates, len(vals))
+    planned_fwd_start: date | None = None
+    planned_fwd_end: date | None = None
+    planned_window: tuple[date, date] | None = None
+    if segment == "forward":
+        cal_id_pre = calendar.parse_universe_calendar(ucard)
+        freq_pre = calendar.infer_frequency(cal_id_pre, ppy)
+        planned_fwd_start, planned_fwd_end, _ = calendar.validate_forward_window(
+            hcard,
+            ucard,
+            min_daily_nyse=spec.forward_min_daily_periods_nyse,
+            min_daily_crypto=spec.forward_min_daily_periods_crypto,
+            min_weekly=spec.forward_min_weekly_periods,
+            min_monthly=spec.forward_min_monthly_periods,
+            precommitted_clocks=spec.precommitted_clock_map(),
+            frequency=freq_pre,
+        )
+        planned_window = (planned_fwd_start, planned_fwd_end)
     cal_id, eval_freq = _validate_exact_trading_calendar(
         dates,
         universe_card=ucard,
         segment=segment,
         periods_per_year=ppy,
+        planned_window=planned_window,
     )
 
     if basis_clean == "excess_over_risk_free":
@@ -1193,6 +1374,7 @@ def adjudicate_protocol(
         candidate_sha256=returns_sha256,
         provided_peer_hashes=all_peer_hashes,
         missing_series_trials=missing_series_trials,
+        candidate_dates_sha256=return_dates_sha256 if segment == "forward" else None,
     )
 
     # Mandatory PBO whenever multiple trials exist in the segment (B2).
@@ -1210,8 +1392,7 @@ def adjudicate_protocol(
     else:
         pbo_val = None
 
-    # Condition C (Decisions 0038 & 0039) + Gate D (Decision 0041): lag-1 > 0.30 OR Bartlett
-    # LRR(20) > 2.0 OR LRR_EWC(nu) > 2.0 blocks the mechanism tier.
+    # Condition C (Decisions 0038 & 0039) + Gate D (Decision 0041) + Decision 0058 dual EWC floor.
     candidate_has_variance = _has_positive_variance(vals)
     lag1 = sample_lag1_autocorr(vals)
     lrr_check = (
@@ -1224,42 +1405,6 @@ def adjudicate_protocol(
         if candidate_has_variance
         else 1.0
     )
-    has_mechanism = mech_exc is not None
-    mech_applied = False
-    mech_denied_reason: str | None = None
-    if has_mechanism:
-        denial_parts: list[str] = []
-        if lag1 > spec.mechanism_exception_max_lag1_autocorr:
-            denial_parts.append(
-                f"滞后 1 阶自相关 {lag1:.3f} > {spec.mechanism_exception_max_lag1_autocorr:g}"
-            )
-        if lrr_check > spec.mechanism_exception_max_long_run_ratio:
-            denial_parts.append(
-                f"长期方差比 LRR({spec.mechanism_exception_lrr_bartlett_lags}) = "
-                f"{lrr_check:.3f} > {spec.mechanism_exception_max_long_run_ratio:g}"
-            )
-        if ewc_lrr > spec.mechanism_exception_max_ewc_lrr:
-            denial_parts.append(
-                f"低频长期方差比 LRR_EWC({spec.ewc_long_run_variance_nu}) = "
-                f"{ewc_lrr:.3f} > {spec.mechanism_exception_max_ewc_lrr:g}"
-            )
-        if denial_parts:
-            mech_denied_reason = (
-                " 且 ".join(denial_parts) + "（条件 C / 决策 0039 / 决策 0041 门禁 D），"
-                f"禁止使用 t ≥ {spec.t_stat_with_mechanism:g} 机制降档，"
-                f"强制适用默认 t ≥ {spec.t_stat:g}"
-            )
-            base_t = spec.t_stat
-        else:
-            mech_applied = True
-            base_t = spec.t_stat_with_mechanism
-    else:
-        base_t = spec.t_stat
-
-    effective_t = max(base_t, card_t)
-    effective_dsr = max(spec.deflated_sharpe, card_dsr)
-    effective_pbo_max = min(spec.pbo_max, card_pbo)
-
     derived_mc_seed = _derive_mc_seed(spec.protocol_sha256)
 
     # S7 trial aggregation via calibrated `effective_trials_from_corr`.
@@ -1275,7 +1420,70 @@ def adjudicate_protocol(
     else:
         n_eff_mc = 0
     n_missing_eff = missing_series_trials + degenerate_peers + (0 if candidate_has_variance else 1)
-    total_trials = inherited_trials + n_eff_mc + n_missing_eff
+
+    mech_applied = False
+    mech_denied_reason: str | None = None
+    ewc_short_lrr: float | None = None
+    ewc_short_nu_out: int | None = None
+    forward_tier_trials: int | None = None
+    forward_inherited_excluded = False
+    extra_ewc_nus: tuple[int, ...] = ()
+
+    if segment == "forward":
+        ewc_short_nu_out = spec.forward_ewc_short_window_nu
+        ewc_short_lrr = (
+            engine.ewc_long_run_ratio(vals, spec.forward_ewc_short_window_nu)
+            if candidate_has_variance
+            else 1.0
+        )
+        extra_ewc_nus = (spec.forward_ewc_short_window_nu,)
+        forward_effective_trials = n_eff_mc + n_missing_eff
+        forward_tier_trials = max(ledger_segment_trials, forward_effective_trials)
+        if forward_tier_trials <= 1:
+            base_t = spec.forward_t_stat_single_trial
+        elif forward_tier_trials <= spec.forward_multi_trial_tier1_max_trials:
+            base_t = spec.forward_t_stat_multi_trial_tier1
+        else:
+            base_t = spec.forward_t_stat_multi_trial_tier2
+        forward_inherited_excluded = not spec.forward_count_inherited_historical_trials
+        total_trials = (
+            0 if forward_inherited_excluded else inherited_trials
+        ) + forward_effective_trials
+    else:
+        has_mechanism = mech_exc is not None
+        if has_mechanism:
+            denial_parts: list[str] = []
+            if lag1 > spec.mechanism_exception_max_lag1_autocorr:
+                denial_parts.append(
+                    f"滞后 1 阶自相关 {lag1:.3f} > {spec.mechanism_exception_max_lag1_autocorr:g}"
+                )
+            if lrr_check > spec.mechanism_exception_max_long_run_ratio:
+                denial_parts.append(
+                    f"长期方差比 LRR({spec.mechanism_exception_lrr_bartlett_lags}) = "
+                    f"{lrr_check:.3f} > {spec.mechanism_exception_max_long_run_ratio:g}"
+                )
+            if ewc_lrr > spec.mechanism_exception_max_ewc_lrr:
+                denial_parts.append(
+                    f"低频长期方差比 LRR_EWC({spec.ewc_long_run_variance_nu}) = "
+                    f"{ewc_lrr:.3f} > {spec.mechanism_exception_max_ewc_lrr:g}"
+                )
+            if denial_parts:
+                mech_denied_reason = (
+                    " 且 ".join(denial_parts) + "（条件 C / 决策 0039 / 决策 0041 门禁 D），"
+                    f"禁止使用 t ≥ {spec.t_stat_with_mechanism:g} 机制降档，"
+                    f"强制适用默认 t ≥ {spec.t_stat:g}"
+                )
+                base_t = spec.t_stat
+            else:
+                mech_applied = True
+                base_t = spec.t_stat_with_mechanism
+        else:
+            base_t = spec.t_stat
+        total_trials = inherited_trials + n_eff_mc + n_missing_eff
+
+    effective_t = max(base_t, card_t)
+    effective_dsr = max(spec.deflated_sharpe, card_dsr)
+    effective_pbo_max = min(spec.pbo_max, card_pbo)
 
     ev = calibration.evaluate_return_series(
         vals,
@@ -1283,6 +1491,7 @@ def adjudicate_protocol(
         trials=max(1, total_trials),
         drop_best_periods=spec.drop_best_periods,
         ewc_nu=spec.ewc_long_run_variance_nu,
+        extra_ewc_nus=extra_ewc_nus,
     )
 
     failed_gates: list[str] = []
@@ -1313,7 +1522,7 @@ def adjudicate_protocol(
         reasons.append(f"回测过拟合概率 PBO = {pbo_val:.3f} > {effective_pbo_max:g}")
 
     resolved_commit = _resolve_git_commit(root, code_commit)
-    inputs_manifest = {
+    inputs_manifest: dict[str, object] = {
         "trial_id": trial_id,
         "hypothesis_id": hypothesis_id,
         "universe": universe,
@@ -1340,6 +1549,9 @@ def adjudicate_protocol(
         "rf_inputs_sha256": rf_hash_clean,
         "net_exposures_sha256": net_exposures_sha256,
     }
+    if segment == "forward" and planned_fwd_start is not None and planned_fwd_end is not None:
+        inputs_manifest["forward_planned_start_date"] = planned_fwd_start.isoformat()
+        inputs_manifest["forward_planned_end_date"] = planned_fwd_end.isoformat()
     adjudication_inputs_sha256 = hashlib.sha256(ledger.canonical(inputs_manifest)).hexdigest()
 
     passed = not failed_gates
@@ -1393,4 +1605,12 @@ def adjudicate_protocol(
         rf_inputs_sha256=rf_hash_clean,
         net_exposures_sha256=net_exposures_sha256,
         adjudication_inputs_sha256=adjudication_inputs_sha256,
+        ewc_short_long_run_ratio=ewc_short_lrr,
+        ewc_short_window_nu=ewc_short_nu_out,
+        forward_planned_start_date=(
+            None if planned_fwd_start is None else planned_fwd_start.isoformat()
+        ),
+        forward_planned_end_date=(None if planned_fwd_end is None else planned_fwd_end.isoformat()),
+        forward_tier_trials=forward_tier_trials,
+        forward_inherited_trials_excluded=forward_inherited_excluded,
     )
