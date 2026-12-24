@@ -245,9 +245,10 @@ allow_early_graduation = false          # 严禁提前毕业/中途偷看（膨�
 count_inherited_historical_trials = false  # 前代历史试验未见前向段，DSR 仅计前向同宇宙试验；inherited_trials 仍写入 verdict.json 留痕（规则 8）
 
 [forward.precommitted_clocks.H-0009]
-# 仅名单内精确匹配的预承诺时钟可豁免 registered_at <= planned_forward_start_date（仍须 registered_at < planned_forward_end_date）
+# 仅名单内精确匹配的预承诺时钟可豁免 registered_at <= planned_forward_start_date（仍须 registered_at <= max_registered_at 且严格早于 planned_forward_end_date）
 decision_id = "0030"
 start_date = 2026-12-01
+max_registered_at = 2027-02-28
 
 # --- G6 模拟盘双时钟最短长度与三层通关门禁（决策 0058）---
 

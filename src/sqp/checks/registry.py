@@ -384,25 +384,32 @@ def _hypothesis(
             "planned_forward_start_date",
             "planned_forward_end_date",
             "precommitted_clock_decision",
+            "planned_evaluation_frequency",
         )
     )
-    need_fwd_check = has_fwd_fields or (
-        card["status"] != "retired" and _is_forward_only(registration)
-    )
+    plans_forward = isinstance(segments, list) and "forward" in segments
+    need_fwd_check = has_fwd_fields or (card["status"] != "retired" and plans_forward)
     ucard = universe_cards.get(card["universe"])
-    if need_fwd_check and ucard is not None and isinstance(fwd_cfg, dict):
-        try:
-            cal_mod.validate_forward_window(
-                card,
-                ucard,
-                min_daily_nyse=int(fwd_cfg["min_daily_periods_nyse"]),
-                min_daily_crypto=int(fwd_cfg["min_daily_periods_crypto"]),
-                min_weekly=int(fwd_cfg["min_weekly_periods"]),
-                min_monthly=int(fwd_cfg["min_monthly_periods"]),
-                precommitted_clocks=cal_mod.parse_precommitted_clocks(fwd_cfg),
+    if need_fwd_check and ucard is not None:
+        if not isinstance(fwd_cfg, dict):
+            found.append(
+                Violation(
+                    "config", PROTOCOL_PATH, "config/protocol.toml 缺少 [forward]（决策 0058）"
+                )
             )
-        except (KeyError, TypeError, ValueError) as exc:
-            found.append(Violation("hypothesis-schema", path, str(exc)))
+        else:
+            try:
+                cal_mod.validate_forward_window(
+                    card,
+                    ucard,
+                    min_daily_nyse=int(fwd_cfg["min_daily_periods_nyse"]),
+                    min_daily_crypto=int(fwd_cfg["min_daily_periods_crypto"]),
+                    min_weekly=int(fwd_cfg["min_weekly_periods"]),
+                    min_monthly=int(fwd_cfg["min_monthly_periods"]),
+                    precommitted_clocks=cal_mod.parse_precommitted_clocks(fwd_cfg),
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                found.append(Violation("hypothesis-schema", path, str(exc)))
     return (
         found
         + _thresholds(path, thresholds, registration, protocol)

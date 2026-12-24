@@ -482,6 +482,10 @@ def load_store_peers_for_adjudication(
     replay_included_peers: set[str] | None = None,
 ) -> tuple[list[list[float]], int, list[str]]:
     """Load and SHA-256-verify all prior same-(universe, segment) peer series from `store` (E2)."""
+    if segment == "forward" and candidate_dates_sha256 is None:
+        raise ValueError(
+            "前向分段加载同族序列必须提供 candidate_dates_sha256（门禁 E2，决策 0058）"
+        )
     ledger_text = (repo_root / trials.TRIALS).read_text(encoding="utf-8")
     if broken := ledger.verify(ledger_text):
         raise ValueError("试验账本哈希链损坏：" + "；".join(broken))
@@ -558,9 +562,7 @@ def load_store_peers_for_adjudication(
 
         included_ids.append(item.id)
         same_window = (
-            segment != "forward"
-            or candidate_dates_sha256 is None
-            or comp.get("return_dates_sha256") == candidate_dates_sha256
+            segment != "forward" or comp.get("return_dates_sha256") == candidate_dates_sha256
         )
         if len(p_vals) == candidate_len and same_window:
             peers.append(p_vals)
@@ -772,7 +774,8 @@ def _recompute_in_current_process(store: Store, tid: str) -> bytes:
             ):
                 raise ReplayMismatchError(f"第 {idx} 臂重算超额收益与 returns.json 不一致")
 
-    # Verify runner-side CSCV PBO floor & S1 clone tripwire for multi-arm cards (Decision 0044).
+    # Verify runner-side CSCV PBO floor & S1 clone tripwire for multi-arm / cross-peer cards
+    # (Decision 0044, Decision 0058).
     if intra_peers:
         _reject_near_clone_intra_peers(vals, intra_peers, exc_cls=ReplayMismatchError)
         if n >= 16:
@@ -781,6 +784,13 @@ def _recompute_in_current_process(store: Store, tid: str) -> bytes:
                 raise ReplayMismatchError(
                     f"多臂试验记录的 PBO ({pbo_val!r}) 低于运行器 CSCV 实算下限 ({runner_pbo:.4f})"
                 )
+    if cross_peers and n >= 16:
+        runner_cross_pbo = calibration.compute_pbo_cscv([vals, *cross_peers, *intra_peers]).pbo
+        if pbo_val is None or pbo_val < runner_cross_pbo - 1e-12:
+            raise ReplayMismatchError(
+                f"同窗多试验记录的 PBO ({pbo_val!r}) "
+                f"低于运行器 CSCV 实算下限 ({runner_cross_pbo:.4f})"
+            )
 
     # Determine missing intra-card trials if current card has tests > 1.
     curr_tests = int(curr_card.record.get("tests", 1))

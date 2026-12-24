@@ -33,16 +33,19 @@
 本 PR 按规则 5 明确列出修改的冻结文件：`config/protocol.toml`（仅此一份冻结文件；不改 `STAGE`、`config/governance.toml`、`registry/universes/`、`registry/ledger/`、`registry/hypotheses/`、`.github/workflows/` 或任何已合并决策正文）。
 
 1. **解锁 `segment = "forward"` 前向裁决（方案 A + 预锁窗口 + 单次不可逆锁）**：
-   - 将 `config/protocol.toml` 的 `[admission].forward_verdict_remains_closed_pending_calibration` 设为 `false`，并新增 `[forward]` 与 `[forward.precommitted_clocks.H-0009]` 节。
+   - 将 `config/protocol.toml` 的 `[admission].forward_verdict_remains_closed_pending_calibration` 设为 `false`（该开关由 `verdict.load_protocol_spec` 实时读取，并在 `run.run_trial` 与 `verdict.adjudicate_protocol` 双向强制生效；改回 `true` 即刻关闭前向裁决），并新增 `[forward]` 与 `[forward.precommitted_clocks.H-0009]` 节。
    - **双低频方差下限**：前向裁决统一在 `calibration.evaluate_return_series` 中传 `extra_ewc_nus = (6,)`，使 `t_stat_hac` 与 `dsr_hac` 同时采用 `effective_lrr = max(LRR_Bartlett, LRR_EWC(12), LRR_EWC(6))`；历史 `confirmation` 与 `vault` 分段默认 `extra_ewc_nus = ()`，逐比特保持不变。
    - **分档自动升档（不可靠高相关压低）**：令 `forward_effective_trials = n_eff_mc + n_missing_eff`、`tier_trials = max(ledger_segment_trials, forward_effective_trials)`；`tier_trials <= 1` 用 `t ≥ 2.20`、`2..3` 自动升至 `t ≥ 2.85`、`≥ 4` 自动升至 `t ≥ 3.00`。同时仍保留 `DSR_HAC >= 0.95`、去掉最好 2 期累计收益为正、`≥ 3/4` 子时期为正、`2×` 成本为正、参数扰动不变号与 `PBO` 门禁。
-   - **跨代历史试验透明留痕但与前向独立核算**：前向数据严格位于历史数据与 `burned_through` 之后，前代历史试验未见过前向段；故 `count_inherited_historical_trials = false`，前向 `DSR_HAC` 仅计同宇宙 `forward` 分段试验（包含失败与缺序列试验），但 `inherited_trials` 仍如实写入 `verdict.json` 供规则 8 审计。若同宇宙存在另一条起止日期不同的前向试验（即使期数相同，只要 `return_dates_sha256` 不同），保守按相互独立计数，绝不按数组下标硬算相关系数。
-   - **预锁窗口与反偷看硬闸**：前向假说卡 `[registration]` 必须冻结 `planned_forward_start_date` 与 `planned_forward_end_date`：
+   - **跨代历史试验透明留痕、异窗独立核算与同窗跨试验 CSCV PBO 自动实算**：
+     - 前向数据严格位于历史数据与 `burned_through` 之后，前代历史试验未见过前向段；故 `count_inherited_historical_trials = false`，前向 `DSR_HAC` 仅计同宇宙 `forward` 分段试验（包含失败与缺序列试验），但 `inherited_trials` 仍如实写入 `verdict.json` 供规则 8 审计。
+     - 若同宇宙存在另一条起止日期或评估频率不同的前向试验（`return_dates_sha256` 不同或期数不同），保守按相互独立计入 `missing_series_trials`、`forward_tier_trials`、`effective_trials_total` 与 `DSR_HAC`，绝不按数组下标硬算相关系数；同时因跨年份/异频无法构造同时间轴 CSCV 矩阵，仅由异窗/异频导致的 `unaligned_missing_trials` 在不存在同窗可比试验、不存在同窗缺失/失败试验且本卡单臂（`tests == 1`）时允许 `pbo = None`（绝不逼研究代码伪造跨年份 PBO）。
+     - 若同宇宙同分段存在同窗口同长 `cross_peers` 且样本长度 `n >= 16`，`run.py` 在隔离沙箱执行后自动用 `calibration.compute_pbo_cscv([returns, *cross_peers, *intra_card_peer_returns]).pbo` 计算运行器侧 PBO 下限，取 `max(自报, 运行器实算)` 写入 `returns.json` 并传入 `adjudicate_protocol`，进程外重放 `replay.py` 同步校验 `pbo >= runner_cross_pbo - 1e-12`（彻底封死同窗单臂烧锁与自报偏低 PBO 漏洞）。
+   - **预锁窗口、防未来数据泄漏与反偷看硬闸**：前向假说卡 `[registration]` 必须冻结 `planned_forward_start_date` 与 `planned_forward_end_date`（所有非退役且 `segments` 含 `"forward"` 的假说卡在 `sqp check` 静态阶段即强制核验，防止合并后被规则 7 永久锁死）：
      - `planned_forward_start_date >= universe.segments.forward.start`；若该族位于 `families_burned` 或 `vault_burned`，还须严格 `> exposure.burned_through`；
-     - 默认须 `registered_at <= planned_forward_start_date`（严禁事后挑起点）；仅冻结白名单 `[forward.precommitted_clocks]` 中精确匹配的预承诺时钟（当前仅 `H-0009`: `decision_id = "0030"`, `start_date = 2026-12-01`）可填入 `precommitted_clock_decision`，且仍须满足 `registered_at < planned_forward_end_date`；
-     - 最短窗口覆盖不少于 1 年（日历检查始终强制 `≥ 252` 个 NYSE 交易日或 `≥ 365` 个加密 UTC 自然日，且周频/月频至少 `52` 期，避免 `EWC(12)` 退化）；
+     - 默认须 `registered_at <= planned_forward_start_date`（严禁事后挑起点）；仅冻结白名单 `[forward.precommitted_clocks]` 中精确匹配的预承诺时钟可填入 `precommitted_clock_decision`，且每条白名单必须同时冻结注册截止日 `max_registered_at`（当前仅 `H-0009`: `decision_id = "0030"`, `start_date = 2026-12-01`, `max_registered_at = 2027-02-28`，在 G5 第二阶段最终结算落地后即须注册，保留至少 9 个月完全未观测的未来窗口），校验时强制 `registered_at <= max_registered_at` 且 `registered_at < planned_forward_end_date`（封堵长期观望后事后挑终点的可选停止后门）；
+     - 最短窗口覆盖不少于 1 年（日历检查始终强制 `≥ 252` 个 NYSE 交易日或 `≥ 365` 个加密 UTC 自然日，周频 `≥ 52` 周、月频 `≥ 52` 个自然月即约 4 年 4 个月，避免 `EWC(12)` 退化）；支持在 `[registration]` 选填 `planned_evaluation_frequency`（`"daily"` / `"weekly"` / `"monthly"`），填写后在 `sqp check`、`trials` 与 `run.py` 前置检查即按对应频率验足最短窗长，并在 `adjudicate_protocol` 核对研究实际评估频率与之完全一致，防止月频短窗口误过前置检查后烧毁永久单次锁；
      - 门禁 E1 按 `[planned_forward_start_date, planned_forward_end_date]` 精确逐日/逐期核对日历（零缺口、零删日、零提前截断）；
-     - 运行器前置检查强制 `today_utc > planned_forward_end_date`（禁止提前毕业，失败时不消耗 `started.json` 与单次锁）；
+     - 运行器前置检查强制 `today_utc > planned_forward_end_date`（禁止提前毕业，失败时不消耗 `started.json` 与单次锁），并在构造标准前向 `PointInTime` 时强制绑定 `max_knowable_time = (planned_forward_end_date + 1d) 00:00:00 UTC`（与有界段上界及当日 23:00–24:00 UTC K 线的 `knowable_time` 精确对齐，允许正常读取历史回望窗与 `planned_forward_end_date` 当日收盘，但从次日 `00:00:01Z` 起一律拒绝并记入 `refusals.jsonl`，杜绝运行晚于终点日时读取窗口后未来数据）；
      - `trials.jsonl` 与运行器原子写入 `ledger/forwards/<universe>/<H>.json` 双重确保每个假说只做一次前向检验；
      - 仅纯前向假说卡（`registration.segments == ["forward"]` 且已提供完整起止窗口）允许把 `[thresholds].t_stat` 写在 `[2.20, 2.85)`；凡含 `confirmation` 或 `vault` 的假说卡仍维持 `3.00` / `2.85 + mechanism_exception`。
 
@@ -58,8 +61,8 @@
 
 ## 后果
 
-- `src/sqp/research/calendar.py` 新增共享纯函数 `parse_precommitted_clocks` 与 `validate_forward_window`，供 `checks/registry.py`、`trials.py`、`run.py`、`replay.py` 与 `verdict.py` 同源校验。
+- `src/sqp/research/calendar.py` 新增共享纯函数 `parse_precommitted_clocks`（强制含 `max_registered_at`）、`parse_planned_evaluation_frequency` 与 `validate_forward_window`，供 `checks/registry.py`、`trials.py`、`run.py`、`replay.py` 与 `verdict.py` 同源校验。
 - `src/sqp/research/calibration.py` 新增向后兼容参数 `extra_ewc_nus: Sequence[int] = ()` 与输出字段 `ewc_short_long_run_ratio`；历史分段裁决零变化。
-- 进程外重放 `sqp.research.replay` 完整支持 `forward` 分段逐字节一致核验（含 `planned_forward_start_date` 对应的第 0 期无风险利率锚点及异窗独立计数）。
+- 进程外重放 `sqp.research.replay` 完整支持 `forward` 分段逐字节一致核验（含 `planned_forward_start_date` 对应的第 0 期无风险利率锚点、异窗独立计数及同窗跨试验 CSCV PBO 下限复核），且 `forward` 缺 `candidate_dates_sha256` 严格失败即停。
 - 对正在进行的 G5 东京影子运行（`815d69da1dc2b44c4c46f7cd02e6dfdf9fc81c40`）与已登记的唯一结算提交号（`5b096e3758682eec22621e642474e80f69dc6fd3`）零影响；`STAGE` 维持 `G5`。
 - 后续若需为其他预承诺假说添加历史起点豁免、或拟在 G6 模拟盘下调整成本预算/最短时钟，均须另立纯噪声/实证校准决策修订 `config/protocol.toml`。

@@ -111,6 +111,7 @@ class ProtocolSpec:
     inherited_trials_counting: str
     missing_series_counting: str
     protocol_sha256: str
+    forward_verdict_closed: bool
     forward_t_stat_single_trial: float
     forward_t_stat_multi_trial_tier1: float
     forward_multi_trial_tier1_max_trials: int
@@ -124,7 +125,7 @@ class ProtocolSpec:
     forward_require_single_shot_lock: bool
     forward_allow_early_graduation: bool
     forward_count_inherited_historical_trials: bool
-    forward_precommitted_clocks: tuple[tuple[str, str, date], ...]
+    forward_precommitted_clocks: tuple[tuple[str, str, date, date], ...]
     paper_u2_min_trading_days: int
     paper_u2_min_rebalance_cycles: int
     paper_u1_min_calendar_days: int
@@ -136,8 +137,12 @@ class ProtocolSpec:
 
     def precommitted_clock_map(self) -> dict[str, calendar.PrecommittedClock]:
         return {
-            hyp_id: calendar.PrecommittedClock(decision_id=dec_id, start_date=start_d)
-            for hyp_id, dec_id, start_d in self.forward_precommitted_clocks
+            hyp_id: calendar.PrecommittedClock(
+                decision_id=dec_id,
+                start_date=start_d,
+                max_registered_at=max_reg_d,
+            )
+            for hyp_id, dec_id, start_d, max_reg_d in self.forward_precommitted_clocks
         }
 
 
@@ -342,13 +347,19 @@ def load_protocol_spec(path: Path | None = None) -> ProtocolSpec:
     if confidence_z < 0.0:
         raise ValueError("effective_trials.confidence_z 不能为负数")
 
+    adm = proto.get("admission")
     fwd = proto.get("forward")
     paper = proto.get("paper_trading")
+    if not isinstance(adm, dict):
+        raise ValueError("config/protocol.toml 缺少 [admission]")
     if not isinstance(fwd, dict):
         raise ValueError("config/protocol.toml 缺少 [forward]（决策 0058）")
     if not isinstance(paper, dict):
         raise ValueError("config/protocol.toml 缺少 [paper_trading]（决策 0058）")
 
+    forward_verdict_closed = _require_bool(
+        adm, "forward_verdict_remains_closed_pending_calibration", "admission"
+    )
     fwd_t_single = _require_number(fwd, "t_stat_single_trial", "forward")
     fwd_t_tier1 = _require_number(fwd, "t_stat_multi_trial_tier1", "forward")
     fwd_tier1_max = _require_int(fwd, "multi_trial_tier1_max_trials", "forward")
@@ -415,7 +426,7 @@ def load_protocol_spec(path: Path | None = None) -> ProtocolSpec:
 
     precommitted_tuple = tuple(
         sorted(
-            (hyp_id, entry.decision_id, entry.start_date)
+            (hyp_id, entry.decision_id, entry.start_date, entry.max_registered_at)
             for hyp_id, entry in precommitted_map.items()
         )
     )
@@ -450,6 +461,7 @@ def load_protocol_spec(path: Path | None = None) -> ProtocolSpec:
         ),
         missing_series_counting=_require_str(eff, "missing_series_counting", "effective_trials"),
         protocol_sha256=raw_sha256,
+        forward_verdict_closed=forward_verdict_closed,
         forward_t_stat_single_trial=fwd_t_single,
         forward_t_stat_multi_trial_tier1=fwd_t_tier1,
         forward_multi_trial_tier1_max_trials=fwd_tier1_max,
@@ -787,10 +799,21 @@ def _reconcile_ledger_and_store_peers(
     provided_peer_hashes: Sequence[str],
     missing_series_trials: int,
     candidate_dates_sha256: str | None = None,
-) -> tuple[int, str]:
-    """Gate E2: verify `trials.jsonl` chain & exact multiset hash match against store ledger."""
+    candidate_planned_window: tuple[date, date] | None = None,
+) -> tuple[int, str, int]:
+    """Gate E2: verify `trials.jsonl` chain & exact multiset hash match against store ledger.
+
+    Returns `(ledger_total, ledger_sha256, unaligned_missing_trials)` where
+    `unaligned_missing_trials` counts peers that cannot enter a same-axis CSCV PBO matrix solely
+    because they have a different evaluation length/frequency or a different forward calendar
+    window (they STILL count fully toward `missing_series_trials`, `effective_trials_total`,
+    `forward_tier_trials`, and `DSR_HAC`).
+    """
+    if segment == "forward" and candidate_dates_sha256 is None:
+        raise ValueError("前向分段同族序列核对必须提供 candidate_dates_sha256（决策 0058）")
     parsed_trials, ledger_sha256 = _load_trials_ledger_cached(root / trials.TRIALS)
     hyp_universe_cache: dict[str, str] = {}
+    hyp_fwd_window_cache: dict[str, tuple[date, date] | None] = {}
     same_scope: list[trials.Trial] = []
     current_card: trials.Trial | None = None
 
@@ -806,6 +829,18 @@ def _reconcile_ledger_and_store_peers(
             if not isinstance(u_val, str) or not u_val.strip():
                 raise ValueError(f"试验 {item.id} 对应的假说卡 {hyp} 缺少 universe")
             hyp_universe_cache[hyp] = u_val.strip()
+            reg = hcard.get("registration")
+            if (
+                isinstance(reg, dict)
+                and type(reg.get("planned_forward_start_date")) is date
+                and type(reg.get("planned_forward_end_date")) is date
+            ):
+                hyp_fwd_window_cache[hyp] = (
+                    reg["planned_forward_start_date"],
+                    reg["planned_forward_end_date"],
+                )
+            else:
+                hyp_fwd_window_cache[hyp] = None
         if hyp_universe_cache[hyp] != universe:
             continue
         same_scope.append(item)
@@ -838,6 +873,7 @@ def _reconcile_ledger_and_store_peers(
     ledger_total = 0
     expected_peer_hashes: Counter[str] = Counter()
     expected_missing = 0
+    unaligned_missing = 0
 
     for item in same_scope:
         tests_val = item.record.get("tests", 1)
@@ -846,9 +882,17 @@ def _reconcile_ledger_and_store_peers(
         ledger_total += tests_val
         if item.id == trial_id:
             continue
+        peer_diff_card_window = (
+            segment == "forward"
+            and candidate_planned_window is not None
+            and hyp_fwd_window_cache.get(item.hypothesis) is not None
+            and hyp_fwd_window_cache[item.hypothesis] != candidate_planned_window
+        )
         doc = _read_completed_doc(store, item.id, item.record["hash"])
         if doc is None:
             expected_missing += tests_val
+            if peer_diff_card_window:
+                unaligned_missing += tests_val
             continue
         if curr_adj_dt is not None and curr_included_peers is not None:
             peer_adj_dt = parse_utc_timestamp(doc.get("adjudicated_at") or doc.get("at"))
@@ -860,9 +904,14 @@ def _reconcile_ledger_and_store_peers(
                 # Peer completed strictly after `trial_id` was adjudicated: was legitimately
                 # counted conservatively as an independent missing trial at adjudication time.
                 expected_missing += tests_val
+                if peer_diff_card_window:
+                    unaligned_missing += tests_val
                 continue
         rec_hashes = _extract_completed_hashes(doc, item.id, tests_val)
-        expected_missing += tests_val - len(rec_hashes)
+        missing_from_doc = tests_val - len(rec_hashes)
+        expected_missing += missing_from_doc
+        if peer_diff_card_window:
+            unaligned_missing += missing_from_doc
         if not rec_hashes:
             continue
         peer_periods = doc.get("sample_periods")
@@ -873,15 +922,14 @@ def _reconcile_ledger_and_store_peers(
             and peer_periods != candidate_len
         )
         different_forward_window = (
-            segment == "forward"
-            and candidate_dates_sha256 is not None
-            and doc.get("return_dates_sha256") != candidate_dates_sha256
+            segment == "forward" and doc.get("return_dates_sha256") != candidate_dates_sha256
         )
         if different_len or different_forward_window:
             # Different evaluation frequency or forward calendar window: verify stored series
             # integrity, then count conservatively as independent missing trials.
             _verify_store_returns_object(store, item.id, rec_hashes)
             expected_missing += len(rec_hashes)
+            unaligned_missing += len(rec_hashes)
         else:
             expected_peer_hashes.update(rec_hashes)
 
@@ -948,7 +996,7 @@ def _reconcile_ledger_and_store_peers(
                 f"({expected_total_missing}) 不一致（门禁 E2）"
             )
 
-    return ledger_total, ledger_sha256
+    return ledger_total, ledger_sha256, unaligned_missing
 
 
 def _resolve_git_commit(root: Path, explicit: str | None) -> str | None:
@@ -1166,6 +1214,11 @@ def adjudicate_protocol(
         raise ValueError(f"hypothesis_id 必须形如 H-0001，实际为 {hypothesis_id!r}")
     if not isinstance(segment, str) or segment not in spec.segments:
         raise ValueError(f"segment 必须是 {'/'.join(spec.segments)} 之一，实际为 {segment!r}")
+    if segment == "forward" and spec.forward_verdict_closed:
+        raise ValueError(
+            "config/protocol.toml [admission] 已关闭前向裁决开关"
+            "（forward_verdict_remains_closed_pending_calibration = true）"
+        )
     if (
         isinstance(periods_per_year, bool)
         or not isinstance(periods_per_year, (int, float))
@@ -1363,23 +1416,30 @@ def adjudicate_protocol(
     valid_peers = [p for _, p in valid_peers_with_hash]
 
     # Gate E2: reconcile counts AND exact peer/candidate hash multiset against git + store ledgers.
-    ledger_segment_trials, trials_ledger_sha256 = _reconcile_ledger_and_store_peers(
-        root,
-        store,
-        trial_id=trial_id,
-        hypothesis_id=hypothesis_id,
-        universe=universe,
-        segment=segment,
-        candidate_len=len(vals),
-        candidate_sha256=returns_sha256,
-        provided_peer_hashes=all_peer_hashes,
-        missing_series_trials=missing_series_trials,
-        candidate_dates_sha256=return_dates_sha256 if segment == "forward" else None,
+    ledger_segment_trials, trials_ledger_sha256, unaligned_missing_trials = (
+        _reconcile_ledger_and_store_peers(
+            root,
+            store,
+            trial_id=trial_id,
+            hypothesis_id=hypothesis_id,
+            universe=universe,
+            segment=segment,
+            candidate_len=len(vals),
+            candidate_sha256=returns_sha256,
+            provided_peer_hashes=all_peer_hashes,
+            missing_series_trials=missing_series_trials,
+            candidate_dates_sha256=return_dates_sha256 if segment == "forward" else None,
+            candidate_planned_window=planned_window,
+        )
     )
 
-    # Mandatory PBO whenever multiple trials exist in the segment (B2).
-    if (len(peer_return_series) > 0 or missing_series_trials > 0) and pbo is None:
-        raise ValueError("同宇宙同分段存在其他试验或参数选优时，必须提供回测过拟合概率 pbo")
+    # Mandatory PBO whenever same-axis peer series or same-axis missing/intra-card arms exist (B2).
+    # Peers excluded solely for having a different forward calendar window or evaluation frequency
+    # cannot enter a same-axis CSCV matrix (P1-3), yet still count fully in `missing_series_trials`,
+    # `forward_tier_trials`, `effective_trials_total`, and `DSR_HAC`.
+    aligned_missing_trials = max(0, missing_series_trials - unaligned_missing_trials)
+    if (len(peer_return_series) > 0 or aligned_missing_trials > 0) and pbo is None:
+        raise ValueError("同宇宙同分段存在其他可比试验或参数选优时，必须提供回测过拟合概率 pbo")
     if pbo is not None:
         if (
             isinstance(pbo, bool)

@@ -31,7 +31,7 @@ import tomllib
 import urllib.error
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 
 from sqp import config, ledger
@@ -50,11 +50,12 @@ from sqp.data.pit import (
     parse_iso_utc,
     snapshot_datasets_ready,
 )
-from sqp.research import blind, calendar, ipc, replay, sandbox, trials
+from sqp.research import blind, calendar, calibration, ipc, replay, sandbox, trials
 from sqp.research import verdict as verdict_mod
 from sqp.research.studies import SECTIONS, VERDICTS, BlindMetrics
 from sqp.storage import ObjectExists, Store
 
+_BUILTIN_DATETIME = datetime
 PACKAGE = "sqp.research.studies"
 LEDGER_PREFIX = "ledger/trials/"
 CONFIRMATIONS_PREFIX = "ledger/confirmations/"
@@ -293,6 +294,7 @@ def run_trial(
     ref: blind.InheritedRef | None = None
     ref_bytes: bytes | None = None
     limit_dt: datetime | None = None
+    forward_limit_dt: datetime | None = None
     extra_sys_path: str | None = None
     # Pre-flight: every check before started.json leaves the card & one-time approval intact.
     try:
@@ -306,6 +308,12 @@ def run_trial(
             calendar.parse_universe_risk_free(ucard_pre)
             if trial.segment == "forward":
                 proto_spec = verdict_mod.load_protocol_spec(repo_root / config.PROTOCOL_PATH)
+                if proto_spec.forward_verdict_closed:
+                    raise TrialRefused(
+                        "config/protocol.toml [admission] 已关闭前向裁决开关"
+                        "（forward_verdict_remains_closed_pending_calibration = true），"
+                        "本次未开始"
+                    )
                 try:
                     _, planned_end, _ = calendar.validate_forward_window(
                         card,
@@ -323,6 +331,9 @@ def run_trial(
                         f"前向计划结束日 {planned_end.isoformat()} 尚未完整结束"
                         "（禁止提前毕业或偷看裁决，决策 0058）"
                     )
+                forward_limit_dt = _BUILTIN_DATETIME.combine(
+                    planned_end + timedelta(days=1), time(), tzinfo=UTC
+                )
                 fwd_lock = f"{FORWARDS_PREFIX}{universe}/{trial.hypothesis}.json"
                 if store.exists(fwd_lock):
                     raise TrialRefused(f"{trial.hypothesis} 已经做过前向检验：每个假说只做一次")
@@ -442,7 +453,7 @@ def run_trial(
             cache_dir=cache_dir,
             allowed=allowed,
             vault_receipt=vault_receipt,
-            max_knowable_time=limit_dt if is_blind else None,
+            max_knowable_time=limit_dt if is_blind else forward_limit_dt,
         )
     console_text = ""
     try:
@@ -514,6 +525,17 @@ def run_trial(
                     ),
                 )
             )
+            all_peers = [*cross_peers, *prepared_adj.intra_card_peer_returns]
+            if cross_peers and len(prepared_adj.returns) >= 16:
+                runner_cross_pbo = calibration.compute_pbo_cscv(
+                    [prepared_adj.returns, *all_peers]
+                ).pbo
+                eff_pbo = (
+                    runner_cross_pbo
+                    if prepared_adj.pbo is None
+                    else max(prepared_adj.pbo, runner_cross_pbo)
+                )
+                prepared_adj = replace(prepared_adj, pbo=eff_pbo)
             curr_tests = int(trial.record.get("tests", 1))
             missing_total = missing_cross + (
                 curr_tests - 1 - len(prepared_adj.intra_card_peer_returns)
@@ -527,7 +549,7 @@ def run_trial(
                 segment=trial.segment,
                 periods_per_year=prepared_adj.periods_per_year,
                 return_basis=prepared_adj.return_basis,
-                peer_return_series=[*cross_peers, *prepared_adj.intra_card_peer_returns],
+                peer_return_series=all_peers,
                 missing_series_trials=missing_total,
                 stressed_cost_returns=prepared_adj.stressed_cost_returns,
                 stressed_cost_multiplier=prepared_adj.stressed_cost_multiplier,

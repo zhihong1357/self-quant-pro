@@ -127,6 +127,14 @@ def run(pit, params):
         return Outcome(metrics={"n": n}, sections=full, verdict=None, adjudication=None)
 
     if mode == "sf_ok":
+        if "probe_end_iso" in params and pit is not None:
+            from datetime import datetime as _dt
+
+            pit.table(
+                "us-treasury/ust-par-yield-curve",
+                start=_dt.fromisoformat(params.get("probe_start_iso", "2025-01-01T00:00:00+00:00")),
+                end=_dt.fromisoformat(params["probe_end_iso"]),
+            )
         adj = {
             "return_basis": "self_financing_long_short",
             "evaluation_frequency": params.get("freq", "daily"),
@@ -1411,3 +1419,323 @@ def test_decision_0058_forward_end_to_end_and_replay(
     with pytest.raises(run.TrialRefused, match="已经有前向检验"):
         run.run_trial(repo, store, "T-0005", package=pkg, isolation="subprocess")
     assert not store.exists(run.started_key("T-0005"))
+
+
+def test_decision_0058_p1_1_forward_pit_blocks_post_window_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-1: Standard forward PointInTime enforces max_knowable_time = (planned_end+1d) 00:00Z."""
+    from sqp.data.pit import AccessRefused
+
+    repo, pkg = _build_full_git_repo(tmp_path, monkeypatch)
+    u_fwd_text = (
+        'id = "U2"\n'
+        'name = "Forward PIT Upper Bound Universe"\n'
+        'domain = "tradfi"\n'
+        'scope = "test"\n'
+        "created = 2024-12-01\n"
+        "[segments.exploration]\nstart = 1993-01-29\nend = 2015-12-31\n"
+        "[segments.confirmation]\nstart = 2016-01-01\nend = 2023-12-31\n"
+        "[segments.vault]\nstart = 2024-01-01\nend = 2024-12-31\n"
+        "[segments.forward]\nstart = 2025-01-01\n"
+        "[exposure]\nfamilies_burned = []\nvault_burned = []\nburned_through = 2024-12-31\n"
+        '[calendar]\nid = "nyse_trading_days"\n'
+        '[risk_free]\nseries_id = "us_treasury_3m_cmt"\n'
+        'dataset = "datasets/us-treasury/ust-par-yield-curve/v1"\n'
+        'column = "3 Mo"\nday_count = 365.0\nmax_staleness_days = 10\n'
+    )
+    (repo / "registry/universes/U2.toml").write_text(u_fwd_text, encoding="utf-8")
+
+    fwd_start, fwd_end = date(2025, 2, 3), date(2026, 2, 3)
+    fwd_dates_iso = [
+        d.isoformat()
+        for d in calendar.expected_segment_dates("nyse_trading_days", fwd_start, fwd_end)
+    ]
+    for hid in ("H-9201", "H-9202"):
+        (repo / f"registry/hypotheses/{hid}.toml").write_text(
+            f'id = "{hid}"\n'
+            f'title = "Forward PIT {hid}"\n'
+            f'family = "tradfi.fwd-pit"\n'
+            f'universe = "U2"\n'
+            f'status = "registered"\n'
+            f"created = 2025-01-15\n"
+            f'mechanism = "test"\n'
+            f'predictions = ["p"]\n'
+            f'falsification = "f"\n'
+            f"[registration]\n"
+            f"registered_at = 2025-02-01\n"
+            f'segments = ["forward"]\n'
+            f"planned_forward_start_date = 2025-02-03\n"
+            f"planned_forward_end_date = 2026-02-03\n"
+            f"min_effect_sharpe = 1.0\n"
+            f'test_plan = "plan"\n'
+            f'literature_exposure = "none"\n'
+            f"[thresholds]\n"
+            f"t_stat = 2.20\n"
+            f"deflated_sharpe = 0.95\n"
+            f"pbo = 0.10\n"
+            f"cost_multiplier = 2.0\n",
+            encoding="utf-8",
+        )
+
+    store = LocalStore(tmp_path / "lake_pit")
+    _write_treasury_rf_store(store, start_year=2024, end_year=2026, annual_rate=0.04)
+
+    # 1) Reading even 1 second past (planned_end + 1d) 00:00:00Z is refused and logged!
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9201",
+            "study": "gate_e_study",
+            "segment": "forward",
+            "params": {
+                "mode": "sf_ok",
+                "dates": fwd_dates_iso,
+                "seed": 102,
+                "drift": 0.002,
+                "vol": 0.008,
+                "probe_start_iso": "2025-02-03T00:00:00+00:00",
+                "probe_end_iso": "2026-02-04T00:00:01+00:00",
+            },
+            "note": "forbidden post-window read",
+        },
+    )
+    _merge(repo, "register T-0001 forbidden post-window read")
+    with pytest.raises(AccessRefused):
+        run.run_trial(repo, store, "T-0001", package=pkg, isolation="subprocess")
+    refusals_text = (repo / "registry/ledger/refusals.jsonl").read_text(encoding="utf-8")
+    assert "2026-02-04" in refusals_text or "越界" in refusals_text or "晚于" in refusals_text
+
+    # 2) Reading historical lookback (2024-06-01) up through (planned_end + 1d) 00:00:00Z succeeds!
+    fwd_b_start, fwd_b_end = date(2025, 3, 3), date(2026, 3, 3)
+    fwd_b_dates_iso = [
+        d.isoformat()
+        for d in calendar.expected_segment_dates("nyse_trading_days", fwd_b_start, fwd_b_end)
+    ]
+    (repo / "registry/hypotheses/H-9202.toml").write_text(
+        (repo / "registry/hypotheses/H-9201.toml")
+        .read_text(encoding="utf-8")
+        .replace("H-9201", "H-9202")
+        .replace("2025-02-03", "2025-03-03")
+        .replace("2026-02-03", "2026-03-03"),
+        encoding="utf-8",
+    )
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9202",
+            "study": "gate_e_study",
+            "segment": "forward",
+            "params": {
+                "mode": "sf_ok",
+                "dates": fwd_b_dates_iso,
+                "seed": 103,
+                "drift": 0.002,
+                "vol": 0.008,
+                "probe_start_iso": "2025-01-01T00:00:00+00:00",
+                "probe_end_iso": "2026-03-04T00:00:00+00:00",
+            },
+            "note": "allowed exact boundary + lookback",
+        },
+    )
+    _merge(repo, "register T-0002 allowed PIT boundary")
+    run.run_trial(repo, store, "T-0002", package=pkg, isolation="subprocess")
+    assert store.exists(run.completed_key("T-0002"))
+
+
+def test_decision_0058_p1_3_cross_window_and_same_window_auto_cscv_pbo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-3 + P2-3 E2E: T1(winA, pbo=None) -> T2(winB, pbo=None) -> T3(winB, pbo=None auto CSCV)."""
+    from sqp.research import calibration
+
+    repo, pkg = _build_full_git_repo(tmp_path, monkeypatch)
+    u_fwd_text = (
+        'id = "U2"\n'
+        'name = "Forward P1-3 E2E Universe"\n'
+        'domain = "tradfi"\n'
+        'scope = "test"\n'
+        "created = 2024-12-01\n"
+        "[segments.exploration]\nstart = 1993-01-29\nend = 2015-12-31\n"
+        "[segments.confirmation]\nstart = 2016-01-01\nend = 2023-12-31\n"
+        "[segments.vault]\nstart = 2024-01-01\nend = 2024-12-31\n"
+        "[segments.forward]\nstart = 2025-01-01\n"
+        "[exposure]\nfamilies_burned = []\nvault_burned = []\nburned_through = 2024-12-31\n"
+        '[calendar]\nid = "nyse_trading_days"\n'
+        '[risk_free]\nseries_id = "us_treasury_3m_cmt"\n'
+        'dataset = "datasets/us-treasury/ust-par-yield-curve/v1"\n'
+        'column = "3 Mo"\nday_count = 365.0\nmax_staleness_days = 10\n'
+    )
+    (repo / "registry/universes/U2.toml").write_text(u_fwd_text, encoding="utf-8")
+
+    win_a = (date(2025, 2, 3), date(2026, 2, 3))
+    win_b = (date(2025, 3, 3), date(2026, 3, 3))
+    dates_a = [d.isoformat() for d in calendar.expected_segment_dates("nyse_trading_days", *win_a)]
+    dates_b = [d.isoformat() for d in calendar.expected_segment_dates("nyse_trading_days", *win_b)]
+
+    def _write_h(hid: str, start_d: date, end_d: date) -> None:
+        (repo / f"registry/hypotheses/{hid}.toml").write_text(
+            f'id = "{hid}"\n'
+            f'title = "Forward P1-3 {hid}"\n'
+            f'family = "tradfi.fwd-p13"\n'
+            f'universe = "U2"\n'
+            f'status = "registered"\n'
+            f"created = 2025-01-15\n"
+            f'mechanism = "test"\n'
+            f'predictions = ["p"]\n'
+            f'falsification = "f"\n'
+            f"[registration]\n"
+            f"registered_at = 2025-02-01\n"
+            f'segments = ["forward"]\n'
+            f"planned_forward_start_date = {start_d.isoformat()}\n"
+            f"planned_forward_end_date = {end_d.isoformat()}\n"
+            f"min_effect_sharpe = 1.0\n"
+            f'test_plan = "plan"\n'
+            f'literature_exposure = "none"\n'
+            f"[thresholds]\n"
+            f"t_stat = 2.20\n"
+            f"deflated_sharpe = 0.95\n"
+            f"pbo = 0.10\n"
+            f"cost_multiplier = 2.0\n",
+            encoding="utf-8",
+        )
+
+    _write_h("H-9301", *win_a)
+    _write_h("H-9302", *win_b)
+    _write_h("H-9303", *win_b)
+
+    store = LocalStore(tmp_path / "lake_p13")
+
+    # Step 1: T-0001 on window A, single-arm, pbo omitted (None).
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9301",
+            "study": "gate_e_study",
+            "segment": "forward",
+            "params": {
+                "mode": "sf_ok",
+                "dates": dates_a,
+                "seed": 201,
+                "drift": 0.002,
+                "vol": 0.008,
+            },
+            "note": "window A single arm",
+        },
+    )
+    c1 = _merge(repo, "register T-0001 window A")
+    run.run_trial(repo, store, "T-0001", package=pkg, isolation="subprocess")
+    v1 = json.loads(store.get(verdict_mod.verdict_key("T-0001")).decode("utf-8"))
+    assert v1["forward_tier_trials"] == 1
+    assert v1["effective_t_threshold"] == pytest.approx(2.20)
+    replay.replay_trial(repo, store, "T-0001", expected_commit=c1)
+
+    # Step 2: T-0002 on DIFFERENT window B, single-arm, pbo omitted (None) -> MUST NOT CRASH!
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9302",
+            "study": "gate_e_study",
+            "segment": "forward",
+            "params": {
+                "mode": "sf_ok",
+                "dates": dates_b,
+                "seed": 202,
+                "drift": 0.002,
+                "vol": 0.008,
+            },
+            "note": "window B single arm",
+        },
+    )
+    c2 = _merge(repo, "register T-0002 window B")
+    run.run_trial(repo, store, "T-0002", package=pkg, isolation="subprocess")
+    r2_doc = json.loads(store.get(verdict_mod.returns_key("T-0002")).decode("utf-8"))
+    v2 = json.loads(store.get(verdict_mod.verdict_key("T-0002")).decode("utf-8"))
+    assert r2_doc["pbo"] is None
+    assert v2["missing_series_trials"] == 1
+    assert v2["forward_tier_trials"] == 2
+    assert v2["effective_t_threshold"] == pytest.approx(2.85)
+    replay.replay_trial(repo, store, "T-0002", expected_commit=c2)
+
+    # Step 3: T-0003 on SAME window B, single-arm, pbo omitted (None) -> runner auto-computes
+    # cross-peer CSCV PBO against [T-0003, T-0002], stores it in returns.json, & replays!
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9303",
+            "study": "gate_e_study",
+            "segment": "forward",
+            "params": {
+                "mode": "sf_ok",
+                "dates": dates_b,
+                "seed": 203,
+                "drift": 0.002,
+                "vol": 0.008,
+            },
+            "note": "window B second single arm",
+        },
+    )
+    c3 = _merge(repo, "register T-0003 same window B")
+    run.run_trial(repo, store, "T-0003", package=pkg, isolation="subprocess")
+    r3_doc = json.loads(store.get(verdict_mod.returns_key("T-0003")).decode("utf-8"))
+    v3 = json.loads(store.get(verdict_mod.verdict_key("T-0003")).decode("utf-8"))
+    expected_cross_pbo = calibration.compute_pbo_cscv([r3_doc["returns"], r2_doc["returns"]]).pbo
+    assert r3_doc["pbo"] is not None
+    assert r3_doc["pbo"] == pytest.approx(expected_cross_pbo, abs=1e-12)
+    assert v3["ledger_segment_trials"] == 3
+    assert v3["missing_series_trials"] == 1
+    assert v3["forward_tier_trials"] == max(3, v3["effective_trials_mc"] + 1)
+    expected_t_thr = 3.00 if v3["forward_tier_trials"] >= 4 else 2.85
+    assert v3["effective_t_threshold"] == pytest.approx(expected_t_thr)
+    replay.replay_trial(repo, store, "T-0003", expected_commit=c3)
+
+    # Tampering T-0003 returns.json to drop pbo to None or below runner floor MUST be rejected!
+    r3_path = store.root / verdict_mod.returns_key("T-0003")
+    orig_r3_bytes = r3_path.read_bytes()
+    r3_path.write_bytes(ledger.canonical(dict(r3_doc, pbo=None)))
+    with pytest.raises(replay.ReplayMismatchError):
+        replay.replay_trial(repo, store, "T-0003", expected_commit=c3)
+    if expected_cross_pbo > 0.01:
+        r3_path.write_bytes(ledger.canonical(dict(r3_doc, pbo=0.0)))
+        with pytest.raises(replay.ReplayMismatchError):
+            replay.replay_trial(repo, store, "T-0003", expected_commit=c3)
+    r3_path.write_bytes(orig_r3_bytes)
+
+    # P2-3 E2E: flipping forward_verdict_remains_closed_pending_calibration = true blocks run_trial
+    # BEFORE writing started.json or ledger/forwards/<U>/<H>.json!
+    _write_h("H-9304", *win_b)
+    proto_p = repo / "config/protocol.toml"
+    proto_p.write_text(
+        proto_p.read_text(encoding="utf-8").replace(
+            "forward_verdict_remains_closed_pending_calibration = false",
+            "forward_verdict_remains_closed_pending_calibration = true",
+        ),
+        encoding="utf-8",
+    )
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9304",
+            "study": "gate_e_study",
+            "segment": "forward",
+            "params": {
+                "mode": "sf_ok",
+                "dates": dates_b,
+                "seed": 204,
+                "drift": 0.002,
+                "vol": 0.008,
+            },
+            "note": "closed switch pre-flight check",
+        },
+    )
+    _merge(repo, "close forward verdict switch for T-0004")
+    with pytest.raises(run.TrialRefused, match="已关闭前向裁决开关"):
+        run.run_trial(repo, store, "T-0004", package=pkg, isolation="subprocess")
+    assert not store.exists(run.started_key("T-0004"))
+    assert not store.exists("ledger/forwards/U2/H-9304.json")

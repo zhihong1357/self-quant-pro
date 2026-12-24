@@ -28,8 +28,9 @@ prior = 0.2                    # 事先认为它成立的概率
 # literature_exposure = "查过哪些文献；有没有报告过本假说在确认集时段的表现（决策 0014）；用了语言模型生成的特征时，写明模型、版本和知识截止日（决策 0016）"
 # mechanism_exception = ""     # 只有想把确认段 t 门槛降到 2.85 时才写：为什么机制足够明确（决策 0041 门禁 D）
 # planned_forward_start_date = 2027-01-01  # 前向检验必填：锁死起点（决策 0058）
-# planned_forward_end_date = 2028-12-31    # 前向检验必填：锁死终点（硬底线不少于 1 年，严禁提前毕业）
-# precommitted_clock_decision = ""         # 仅冻结白名单内的预承诺时钟可填（如 H-0009 填 "0030"）
+# planned_forward_end_date = 2028-12-31    # 前向检验必填：锁死终点（硬底线不少于 1 年，月频须预锁不少于 52 个自然月即约 4.4 年，严禁提前毕业）
+# planned_evaluation_frequency = "daily"   # 前向选填（"daily" / "weekly" / "monthly"）；填写后在注册静态检查即验足最短窗长并锁死评估频率
+# precommitted_clock_decision = ""         # 仅冻结白名单内的预承诺时钟可填（如 H-0009 填 "0030"，且须在冻结 max_registered_at 前注册）
 #
 # [thresholds]                 # 只能比 config/protocol.toml 更严；仅纯前向卡（segments = ["forward"] 且已锁起止窗口）可把 t_stat 降至 2.20（决策 0058）
 # t_stat = 3.0

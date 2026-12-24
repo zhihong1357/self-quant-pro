@@ -255,6 +255,7 @@ class PrecommittedClock:
 
     decision_id: str
     start_date: date
+    max_registered_at: date
 
 
 def parse_precommitted_clocks(forward_section: dict) -> dict[str, PrecommittedClock]:
@@ -276,6 +277,7 @@ def parse_precommitted_clocks(forward_section: dict) -> dict[str, PrecommittedCl
             )
         dec_id = entry.get("decision_id")
         start_d = entry.get("start_date")
+        max_reg_d = entry.get("max_registered_at")
         if not isinstance(dec_id, str) or not dec_id.strip():
             raise ValueError(
                 f"config/protocol.toml [forward.precommitted_clocks.{hyp_id}].decision_id "
@@ -285,8 +287,38 @@ def parse_precommitted_clocks(forward_section: dict) -> dict[str, PrecommittedCl
             raise ValueError(
                 f"config/protocol.toml [forward.precommitted_clocks.{hyp_id}].start_date 必须是日期"
             )
-        out[hyp_id] = PrecommittedClock(decision_id=dec_id.strip(), start_date=start_d)
+        if type(max_reg_d) is not date:
+            raise ValueError(
+                f"config/protocol.toml [forward.precommitted_clocks.{hyp_id}].max_registered_at "
+                "必须是日期"
+            )
+        if max_reg_d < start_d:
+            raise ValueError(
+                f"config/protocol.toml [forward.precommitted_clocks.{hyp_id}].max_registered_at "
+                f"({max_reg_d}) 不能早于 start_date ({start_d})"
+            )
+        out[hyp_id] = PrecommittedClock(
+            decision_id=dec_id.strip(),
+            start_date=start_d,
+            max_registered_at=max_reg_d,
+        )
     return out
+
+
+def parse_planned_evaluation_frequency(card: dict) -> str | None:
+    """Parse optional `registration.planned_evaluation_frequency` (`daily`/`weekly`/`monthly`)."""
+    registration = card.get("registration")
+    if not isinstance(registration, dict):
+        return None
+    raw = registration.get("planned_evaluation_frequency")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or raw.strip() not in ALLOWED_FREQUENCIES:
+        raise ValueError(
+            "假说卡 registration.planned_evaluation_frequency 必须是 "
+            f"{'/'.join(sorted(ALLOWED_FREQUENCIES))} 之一，实际为 {raw!r}"
+        )
+    return raw.strip()
 
 
 def validate_forward_window(
@@ -370,6 +402,12 @@ def validate_forward_window(
                 f"假说 {hyp_id} 的 planned_forward_start_date ({planned_start}) "
                 f"必须等于冻结预承诺起点 ({entry.start_date})"
             )
+        if reg_at > entry.max_registered_at:
+            raise ValueError(
+                f"预承诺前向假说 registered_at ({reg_at}) "
+                f"晚于冻结注册截止日 max_registered_at ({entry.max_registered_at})"
+                "（禁止长期观望后事后挑终点，决策 0058）"
+            )
         if reg_at >= planned_end:
             raise ValueError(
                 f"预承诺前向假说 registered_at ({reg_at}) "
@@ -391,14 +429,25 @@ def validate_forward_window(
             f"低于规程最短要求 {min_daily} 天（决策 0058）"
         )
 
+    planned_freq = parse_planned_evaluation_frequency(card)
     if frequency is not None:
         if frequency not in ALLOWED_FREQUENCIES:
             raise ValueError(f"不支持的评估频率：{frequency!r}")
-        freq_dates = expected_segment_dates(cal_id, planned_start, planned_end, frequency)
-        min_req = {"daily": min_daily, "weekly": min_weekly, "monthly": min_monthly}[frequency]
+        if planned_freq is not None and planned_freq != frequency:
+            raise ValueError(
+                f"前向研究实际评估频率 ({frequency}) 与假说卡冻结的 "
+                f"planned_evaluation_frequency ({planned_freq}) 不一致（决策 0058）"
+            )
+        effective_freq: str | None = frequency
+    else:
+        effective_freq = planned_freq
+
+    if effective_freq is not None:
+        freq_dates = expected_segment_dates(cal_id, planned_start, planned_end, effective_freq)
+        min_req = {"daily": min_daily, "weekly": min_weekly, "monthly": min_monthly}[effective_freq]
         if len(freq_dates) < min_req:
             raise ValueError(
-                f"前向计划窗口 [{planned_start}, {planned_end}] 在 {frequency} 频率下只有 "
+                f"前向计划窗口 [{planned_start}, {planned_end}] 在 {effective_freq} 频率下只有 "
                 f"{len(freq_dates)} 期，低于规程最短要求 {min_req} 期（决策 0058）"
             )
         return planned_start, planned_end, len(freq_dates)
