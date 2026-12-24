@@ -2,6 +2,31 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-24（PR #63，12-24 真实 16 天结算演练全绿通过后正式登记锁死 G5 唯一结算提交号 `5b096e3`）· Antigravity · 按决策 0054/0057“先演练、后登记”向只增账本追加 `g5_settlement_commit`，东京区 `815d69d` 零改动
+
+**进展**
+- **首次 16 天真实数据演练全绿通过（2026-12-24，GitHub Actions `g5-settlement` 运行 `51561620906`，`10:03:58Z`–`10:43:03Z`）**：
+  - 参数：`mode=rehearsal`、`start_date=2026-12-08`、`end_date=2026-12-23`、`expected_commit=5b096e3758682eec22621e642474e80f69dc6fd3`（PR #62 合并提交）、对账日期留空；
+  - 核验通过明细（严守规则 3，仅记计数与通过状态，零行情/价差/收益数值）：
+    - 祖先与东京部署账本检查通过（`g5_deployed_commit = 815d69da1dc2b44c4c46f7cd02e6dfdf9fc81c40`，`seq = 2`）；
+    - N16 连续性机检通过：窗口 16 天，缺日 `0` 天，多余文件 `0` 项，全部记录部署提交号一致（`815d69da1dc2`）；
+    - `sqp shadow settle-audit --rehearsal` 返回退出码 `3`（不作正式结算，报告隔离写入 `derived/shadow/u1-h0009/rehearsal/`）：审计天数 `16`，快照总数 `2230`，硬错误 `0`，缺归档 `0`，已下架跳过 `7`（`2026-12-16` 的 2 个 + `2026-12-23` 新增的 5 个均被决策 0057 精准跳过），分组依据为外生 Vision 30 日成交额；
+    - 全部 3 个外生流动性分组（`tercile_tight` / `tercile_medium` / `tercile_wide`）与双来源分组（`source_orderbook_depth` / `source_live_quote`）的覆盖门禁与偏差门禁全部通过；
+    - 单合约偏差检验：达标样本合约 `72` 个，不通过 `0` 个（单合约门禁过）。
+- **本 PR #63（分支 `antigravity/pr63-register-g5-settlement-commit`，基于 `main@5b096e3`，零改动 `src/sqp/`、任何冻结文件、`config/`、`.github/workflows/`、`STAGE`、已合并决策或东京区作业 `815d69d`）落地 4 项小改动**：
+  1. **只增账本 `registry/ledger/approvals.jsonl` 追加 `seq = 3`**：登记唯一 `g5_settlement_commit`（`universe = "U1"`，`hypothesis = "H-0009"`，`commit = "5b096e3758682eec22621e642474e80f69dc6fd3"`，`rehearsal_run_id = "51561620906"`，`decision = "0054,0057"`），前 2 条记录逐字节不变；
+  2. **测试断言同步（`tests/test_g5_shadow.py`）**：将 `test_n14_n15_n16_settlement_workflow_yaml_ancestor_ledger_and_continuity` 第 4 段中“演练前应为 0 条 `g5_settlement_commit`”更新为断言唯一 `seq = 3` 记录字段完整匹配；
+  3. **操作指南更新（`docs/gcp-shadow-u1.md`）**：回填演练结果与后续第一、二阶段正式结算固定使用的 40 位 `expected_commit`（`5b096e3758682eec22621e642474e80f69dc6fd3`）；
+  4. **本交接记录更新（`docs/agent-handoff.md`）**。
+
+**下一步**
+- 将 **第 46 轮极小复审包（`review_package_b46_pr63_register_g5_settlement_commit.md`）** 交独立复审模型快速签字；
+- 签字后所有者以 **`Create a merge commit`** 合并 PR #63（继续**不要**触碰东京区 `815d69d` 影子作业）；
+- 合并后仅剩时间节点运营动作：
+  1. **2027-01-05**：确认每月 `data-sync` 绿勾；
+  2. **2027-01-07/08**：触发第一阶段正式结算 `g5-settlement`（`mode=formal`、`start_date=2026-12-08`、`end_date=2027-01-06`、`reconcile_start_date=2026-12-08`、`reconcile_end_date=2026-12-31`、`expected_commit=5b096e3758682eec22621e642474e80f69dc6fd3`），并留存两份页面截图（Cloud Run 执行记录页 + GCP 12 月账单页）；
+  3. **2027 年 2 月初**：1 月 Vision 月表入库后触发第二阶段最终结算（同一 `expected_commit`，`reconcile_end_date=2027-01-07`）。
+
 ## 2026-12-18（PR #62，决策 0057，例行体检提前揪出已下架合约 `SETTLING` 空挂单簿假红叉并补齐双重防篡改排除规则）· Antigravity · 在 12-24 演练与锁死 `g5_settlement_commit` 之前闭合已下架合约核验缺口，东京区 `815d69d` 零改动
 
 **进展**

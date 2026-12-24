@@ -3815,9 +3815,14 @@ def test_n14_n15_n16_settlement_workflow_yaml_ancestor_ledger_and_continuity(tmp
     assert len(dep_recs) == 1
     assert dep_recs[0]["commit"] == deployed_sha
     assert dep_recs[0]["universe"] == "U1"
-    # Pre-rehearsal: g5_settlement_commit is intentionally NOT registered yet (Round-36 §4).
+    # Post-rehearsal (2026-12-24 Actions run 51561620906): unique g5_settlement_commit is locked!
     sett_recs = [r for r in parsed_ap if r.get("type") == "g5_settlement_commit"]
-    assert len(sett_recs) == 0
+    assert len(sett_recs) == 1
+    assert sett_recs[0]["seq"] == 3
+    assert sett_recs[0]["universe"] == "U1"
+    assert sett_recs[0]["hypothesis"] == "H-0009"
+    assert sett_recs[0]["commit"] == "5b096e3758682eec22621e642474e80f69dc6fd3"
+    assert sett_recs[0]["rehearsal_run_id"] == "51561620906"
 
     for rec_type in ("g5_settlement_commit", "g5_deployed_commit"):
         bad_txt = (
