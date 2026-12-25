@@ -14,22 +14,23 @@
      - **第 48 轮全部 P1/P2/P3 闭合**：
        - **P1-1**：`run.py` 为标准 `forward` 试验向 `PointInTime` 强制传入 `max_knowable_time = (planned_end + 1d) 00:00:00Z`，允许历史回望与 `planned_end` 当日收盘，严格拒绝次日 `00:00:01Z` 起的一切未来数据并记入 `refusals.jsonl`；
        - **P1-2**：`[forward.precommitted_clocks.H-0009]` 冻结 `max_registered_at = 2027-02-28`，`validate_forward_window` 强制 `registered_at <= max_registered_at` 且 `< planned_end`，堵死长期观望事后挑终点后门；
-       - **P1-3**：`verdict.py` 区分仅因异窗/异频不可对齐的 `unaligned_missing_trials`（仍 100% 计入 `missing_series_trials`/`forward_tier_trials`/`effective_trials_total`/`DSR_HAC`，无同窗可比试验且单臂时允许 `pbo = None`），并在同窗 `cross_peers` 非空且 `n >= 16` 时由 `run.py` 自动实算 CSCV PBO 下限写入 `returns.json`、由 `replay.py` 同步校验下限（封堵异窗崩溃烧锁与同窗自报偏低 PBO）；
+       - **P1-3（第 48 轮 + 第 49 轮方案 A 全闭）**：`verdict.py` 将全部分段（含 `confirmation`/`vault`/`forward`）的 B2 必填 `pbo` 条件收口为 `len(peer_return_series) > 0 or intra_card_missing > 0`（仅对同轴可比同伴或本卡多臂未交齐强检 `pbo`；跨卡失败、并发未完结、异频 `different_len` 或异窗同伴无法入 CSCV，放行单臂 `pbo = None` 同时仍 100% 计入 `missing_series_trials`/`forward_tier_trials`/`effective_trials_total`/`DSR_HAC`）；同窗 `cross_peers` 非空且 `n >= 16` 时由 `run.py` 自动实算 CSCV PBO 下限写入 `returns.json`、由 `replay.py` 同步校验下限；并新增 `verdict.preflight_adjudication_static` 在 `run.py` 写 `started.json` 与单次锁前做全量运行前静态预检兜底；
        - **P2-1**：`checks/registry.py` 对所有非退役且 `segments` 含 `"forward"` 的假说卡强制核验前向窗口，且缺 `[forward]` 时报 `config` 违规失败即停；
-       - **P2-2**：支持 `[registration].planned_evaluation_frequency`，提前在 `sqp check` / `trials` / `run.py` 按对应频率验足最短窗长，并在 `adjudicate_protocol` 核对一致；
+       - **P2-2 & P3-a**：`[registration].planned_evaluation_frequency` 不填默认视为 `"daily"` 且裁决时必须精确一致，周频/月频必须显式填报并在 `sqp check` / `trials` / `run.py` 前置阶段验足最短窗长（月频 ≥ 52 个月）；
        - **P2-3**：`verdict.load_protocol_spec` 实时读取 `[admission].forward_verdict_remains_closed_pending_calibration`，并在 `verdict.adjudicate_protocol` 与 `run.run_trial` 双向强制生效；
        - **P2-4**：`replay.load_store_peers_for_adjudication` 与 `verdict._reconcile_ledger_and_store_peers` 对 `segment == "forward"` 缺 `candidate_dates_sha256` 严格失败即停；
-       - **P3-1**：补齐 `docs/decisions/README.md` 0058 索引、`docs/roadmap.md` 与 `docs/protocol.md` 交叉附注。
+       - **P3-1 & P3-b**：补齐 `docs/decisions/README.md` 0058 索引、`docs/roadmap.md` 与 `docs/protocol.md` 交叉附注，并在决策 0058 正文写明 B2 必填范围覆盖全部分段异频/缺失同伴。
   2. **冻结 G6 模拟盘双时钟最短长度与三层门禁（`config/protocol.toml [paper_trading]`）**：U2 `>= 63` 交易日且 `>= 6` 调仓周期；U1 `>= 180` 自然日且 `>= 26` 调仓周期；硬失败线 `t_hac(0) <= -1.645`、警戒 `-1.28`、`3.5σ` 硬回撤熔断及滑点 95% 置信上界不超预算。
   3. **仅取代决策 0046 第 6 条，确立全球性司法辖区中立开源工具原则**：保留决策 0046 第 1–5 条全部有效；通用公开数据零真钱 G6 模拟盘基础设施不因单一国家监管状态暂停，同时规则 1 与 `docs/compliance.md` 第 2 节（G7 真钱前 6 项核对）维持 100% 严格执行。
   4. **零美元 U2 ETF 组合合规留痕（`docs/compliance.md`）**：补记 2026-12-24 实测与原文核读结果（Sharadar Free `tickers` `table=funds` 10,251 行、SEC EDGAR `Form N-CEN` 33 季度 ZIP、Alpaca Free Basic `feed=sip` 2016 至今含退市及条款边界，暂未接入、留待 PR #65 登记与探针核验）。
   5. **收口 PR #63 两项 P3 小修**：`docs/gcp-shadow-u1.md` 更新 PR #63 已合并（`323ceea`）与 `mode=formal` 已解锁状态；`tests/test_g5_shadow.py` 中性化注释。
 
 **下一步**
-- 交独立复审模型签字 **第 48 轮增量复审包（`review_package_b48_pr64_fixes.md`，相对 `e3a53d16` 的精准增量 diff）**；
+- 交独立复审模型签字 **第 49 轮增量复审包（`review_package_b49_pr64_p1_3_residual.md`，仅含相对 `b38f695` 的极小收口增量）**；
 - 签字后所有者以 **`Create a merge commit`** 合并 PR #64（继续不触碰东京区 `815d69d`）；
+- **⚠️ 硬时间节点提醒（P3-c）**：`H-0009` 必须在 **`2027-02-28` 或之前**完成假说卡注册（自 `2026-12-25` 起仅剩约 2 个月，建议在 2027 年 2 月初 G5 第二阶段最终结算落地后第一时间完成注册），否则 `[forward.precommitted_clocks.H-0009]` 预承诺时钟作废；
 - 启动 **PR #65**：所有者已配好 GitHub Secrets（`APCA_API_KEY_ID`、`APCA_API_SECRET_KEY`）；先严格按第 47 轮 P3-2 提醒逐条核清 Alpaca 对所有者属地与历史 SIP 数据留存/删除条款（不满足即绝不登记为正式源），同步构建 0 美元 U2 元数据骨架（Sharadar Free `tickers` + SEC `Form N-CEN`）；
-- G5 运营日程不变：2027-01-05 确认 `data-sync` 绿勾，2027-01-07/08 跑第一阶段 `formal` 结算（`expected_commit=5b096e3758682eec22621e642474e80f69dc6fd3`）。
+- G5 运营日程不变：2027-01-05 确认 `data-sync` 绿勾，2027-01-07/08 跑第一阶段 `formal` 结算（`expected_commit=5b096e3758682eec22621e642474e80f69dc6fd3`），2027 年 2 月初跑第二阶段最终结算。
 
 ## 2026-12-24（PR #63，12-24 真实 16 天结算演练全绿通过后正式登记锁死 G5 唯一结算提交号 `5b096e3`）· Antigravity · 按决策 0054/0057“先演练、后登记”向只增账本追加 `g5_settlement_commit`，东京区 `815d69d` 零改动
 

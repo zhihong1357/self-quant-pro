@@ -799,21 +799,19 @@ def _reconcile_ledger_and_store_peers(
     provided_peer_hashes: Sequence[str],
     missing_series_trials: int,
     candidate_dates_sha256: str | None = None,
-    candidate_planned_window: tuple[date, date] | None = None,
 ) -> tuple[int, str, int]:
     """Gate E2: verify `trials.jsonl` chain & exact multiset hash match against store ledger.
 
-    Returns `(ledger_total, ledger_sha256, unaligned_missing_trials)` where
-    `unaligned_missing_trials` counts peers that cannot enter a same-axis CSCV PBO matrix solely
-    because they have a different evaluation length/frequency or a different forward calendar
-    window (they STILL count fully toward `missing_series_trials`, `effective_trials_total`,
-    `forward_tier_trials`, and `DSR_HAC`).
+    Returns `(ledger_total, ledger_sha256, intra_card_missing)` where `intra_card_missing` is the
+    number of unreported intra-card parameter arms on `trial_id` (`tests - 1 - provided_intra`).
+    Cross-card peers that have no observable same-axis series (failed, in-progress/concurrent,
+    different evaluation frequency/length, or different forward calendar window) STILL count 100%
+    toward `missing_series_trials`, `effective_trials_total`, `forward_tier_trials`, and `DSR_HAC`.
     """
     if segment == "forward" and candidate_dates_sha256 is None:
         raise ValueError("前向分段同族序列核对必须提供 candidate_dates_sha256（决策 0058）")
     parsed_trials, ledger_sha256 = _load_trials_ledger_cached(root / trials.TRIALS)
     hyp_universe_cache: dict[str, str] = {}
-    hyp_fwd_window_cache: dict[str, tuple[date, date] | None] = {}
     same_scope: list[trials.Trial] = []
     current_card: trials.Trial | None = None
 
@@ -829,18 +827,6 @@ def _reconcile_ledger_and_store_peers(
             if not isinstance(u_val, str) or not u_val.strip():
                 raise ValueError(f"试验 {item.id} 对应的假说卡 {hyp} 缺少 universe")
             hyp_universe_cache[hyp] = u_val.strip()
-            reg = hcard.get("registration")
-            if (
-                isinstance(reg, dict)
-                and type(reg.get("planned_forward_start_date")) is date
-                and type(reg.get("planned_forward_end_date")) is date
-            ):
-                hyp_fwd_window_cache[hyp] = (
-                    reg["planned_forward_start_date"],
-                    reg["planned_forward_end_date"],
-                )
-            else:
-                hyp_fwd_window_cache[hyp] = None
         if hyp_universe_cache[hyp] != universe:
             continue
         same_scope.append(item)
@@ -873,7 +859,6 @@ def _reconcile_ledger_and_store_peers(
     ledger_total = 0
     expected_peer_hashes: Counter[str] = Counter()
     expected_missing = 0
-    unaligned_missing = 0
 
     for item in same_scope:
         tests_val = item.record.get("tests", 1)
@@ -882,17 +867,9 @@ def _reconcile_ledger_and_store_peers(
         ledger_total += tests_val
         if item.id == trial_id:
             continue
-        peer_diff_card_window = (
-            segment == "forward"
-            and candidate_planned_window is not None
-            and hyp_fwd_window_cache.get(item.hypothesis) is not None
-            and hyp_fwd_window_cache[item.hypothesis] != candidate_planned_window
-        )
         doc = _read_completed_doc(store, item.id, item.record["hash"])
         if doc is None:
             expected_missing += tests_val
-            if peer_diff_card_window:
-                unaligned_missing += tests_val
             continue
         if curr_adj_dt is not None and curr_included_peers is not None:
             peer_adj_dt = parse_utc_timestamp(doc.get("adjudicated_at") or doc.get("at"))
@@ -904,14 +881,9 @@ def _reconcile_ledger_and_store_peers(
                 # Peer completed strictly after `trial_id` was adjudicated: was legitimately
                 # counted conservatively as an independent missing trial at adjudication time.
                 expected_missing += tests_val
-                if peer_diff_card_window:
-                    unaligned_missing += tests_val
                 continue
         rec_hashes = _extract_completed_hashes(doc, item.id, tests_val)
-        missing_from_doc = tests_val - len(rec_hashes)
-        expected_missing += missing_from_doc
-        if peer_diff_card_window:
-            unaligned_missing += missing_from_doc
+        expected_missing += tests_val - len(rec_hashes)
         if not rec_hashes:
             continue
         peer_periods = doc.get("sample_periods")
@@ -929,7 +901,6 @@ def _reconcile_ledger_and_store_peers(
             # integrity, then count conservatively as independent missing trials.
             _verify_store_returns_object(store, item.id, rec_hashes)
             expected_missing += len(rec_hashes)
-            unaligned_missing += len(rec_hashes)
         else:
             expected_peer_hashes.update(rec_hashes)
 
@@ -952,8 +923,9 @@ def _reconcile_ledger_and_store_peers(
             )
         rec_all = _extract_completed_hashes(curr_doc, trial_id, current_tests)
         rec_intra = rec_all[1:]
+        intra_card_missing = current_tests - 1 - len(rec_intra)
         expected_peer_hashes.update(rec_intra)
-        expected_missing += current_tests - 1 - len(rec_intra)
+        expected_missing += intra_card_missing
         if actual_peer_hashes != expected_peer_hashes:
             raise ValueError(
                 "同族收益序列哈希多重集与存储账本记录不完全一致"
@@ -965,6 +937,7 @@ def _reconcile_ledger_and_store_peers(
                 f"({expected_missing}) 不一致（门禁 E2）"
             )
     elif current_tests == 1:
+        intra_card_missing = 0
         if actual_peer_hashes != expected_peer_hashes:
             raise ValueError(
                 "同族收益序列哈希多重集与存储账本记录不完全一致"
@@ -989,14 +962,149 @@ def _reconcile_ledger_and_store_peers(
                 f"卡内额外同族序列数 ({intra_extra}) 超过本卡 tests - 1 "
                 f"({current_tests - 1})（门禁 E2）"
             )
-        expected_total_missing = expected_missing + (current_tests - 1 - intra_extra)
+        intra_card_missing = current_tests - 1 - intra_extra
+        expected_total_missing = expected_missing + intra_card_missing
         if missing_series_trials != expected_total_missing:
             raise ValueError(
                 f"缺失序列试验数 ({missing_series_trials}) 与存储账本核对值 "
                 f"({expected_total_missing}) 不一致（门禁 E2）"
             )
 
-    return ledger_total, ledger_sha256, unaligned_missing
+    return ledger_total, ledger_sha256, intra_card_missing
+
+
+def preflight_adjudication_static(
+    *,
+    trial_id: str,
+    hypothesis_id: str,
+    segment: str,
+    store: Store,
+    repo_root: Path | None = None,
+    protocol_path: Path | None = None,
+) -> tuple[ProtocolSpec, dict, dict, tuple[date, date] | None]:
+    """Validate every run-independent precondition of `adjudicate_protocol` before writing locks.
+
+    Called by `run.run_trial` BEFORE writing `started.json` or any irreversible one-shot lock
+    (`ledger/confirmations/...`, `ledger/forwards/...`) so static card/protocol/ledger/store
+    defects can never burn a one-shot trial opportunity.
+    """
+    root = (repo_root if repo_root is not None else _REPO_ROOT).resolve()
+    proto_file = (
+        protocol_path if protocol_path is not None else (root / config.PROTOCOL_PATH)
+    ).resolve()
+    spec = load_protocol_spec(proto_file)
+
+    if not isinstance(trial_id, str) or not trials.TRIAL_ID.match(trial_id):
+        raise ValueError(f"trial_id 必须形如 T-0001，实际为 {trial_id!r}")
+    if not isinstance(hypothesis_id, str) or not trials.HYPOTHESIS.match(hypothesis_id):
+        raise ValueError(f"hypothesis_id 必须形如 H-0001，实际为 {hypothesis_id!r}")
+    if not isinstance(segment, str) or segment not in spec.segments:
+        raise ValueError(f"segment 必须是 {'/'.join(spec.segments)} 之一，实际为 {segment!r}")
+    if segment == "forward" and spec.forward_verdict_closed:
+        raise ValueError(
+            "config/protocol.toml [admission] 已关闭前向裁决开关"
+            "（forward_verdict_remains_closed_pending_calibration = true）"
+        )
+
+    hcard, _ = _load_toml_cached(
+        root / f"registry/hypotheses/{hypothesis_id}.toml",
+        f"registry/hypotheses/{hypothesis_id}.toml",
+    )
+    if hcard.get("id") != hypothesis_id:
+        raise ValueError(f"假说卡 id ({hcard.get('id')!r}) 与 {hypothesis_id} 不一致")
+    universe = hcard.get("universe")
+    family = hcard.get("family")
+    if not isinstance(universe, str) or not universe.strip():
+        raise ValueError(f"假说卡 {hypothesis_id} 缺少 universe")
+    if not isinstance(family, str) or not family.strip():
+        raise ValueError(f"假说卡 {hypothesis_id} 缺少 family")
+    universe = universe.strip()
+    family = family.strip()
+    if universe == "synthetic":
+        raise ValueError("合成研究宇宙不参与生产规程裁决")
+
+    _load_card_thresholds(hcard, segment=segment, spec=spec)
+
+    ucard, _ = _load_toml_cached(
+        root / f"registry/universes/{universe}.toml",
+        f"registry/universes/{universe}.toml",
+    )
+    if ucard.get("id") != universe:
+        raise ValueError(f"研究宇宙卡 id ({ucard.get('id')!r}) 与 {universe} 不一致")
+    domain = ucard.get("domain")
+    if not isinstance(domain, str) or not domain.strip():
+        raise ValueError(f"研究宇宙 {universe} 缺少 domain")
+    domain = domain.strip()
+
+    exposure = ucard.get("exposure") or {}
+    families_burned = exposure.get("families_burned") or []
+    vault_burned = exposure.get("vault_burned") or []
+    if segment in ("confirmation", "vault") and family in families_burned:
+        raise ValueError(
+            f"假说族 {family} 已在 {universe} 的 families_burned 中，不能再做 {segment} 裁决"
+        )
+    if segment == "vault" and family in vault_burned:
+        raise ValueError(f"假说族 {family} 已在 {universe} 的 vault_burned 中，不能再做金库裁决")
+
+    calendar.parse_universe_calendar(ucard)
+    calendar.parse_universe_risk_free(ucard)
+    _load_inherited_trials(root, domain)
+
+    planned_window: tuple[date, date] | None = None
+    if segment == "forward":
+        planned_start, planned_end, _ = calendar.validate_forward_window(
+            hcard,
+            ucard,
+            min_daily_nyse=spec.forward_min_daily_periods_nyse,
+            min_daily_crypto=spec.forward_min_daily_periods_crypto,
+            min_weekly=spec.forward_min_weekly_periods,
+            min_monthly=spec.forward_min_monthly_periods,
+            precommitted_clocks=spec.precommitted_clock_map(),
+        )
+        planned_window = (planned_start, planned_end)
+
+    # Verify trials.jsonl hash chain, current card match, and integrity of recorded peer docs.
+    parsed_trials, _ = _load_trials_ledger_cached(root / trials.TRIALS)
+    hyp_universe_cache: dict[str, str] = {}
+    current_card: trials.Trial | None = None
+    for item in parsed_trials:
+        if item.segment != segment:
+            continue
+        hyp = item.hypothesis
+        if hyp not in hyp_universe_cache:
+            peer_card, _ = _load_toml_cached(
+                root / f"registry/hypotheses/{hyp}.toml",
+                f"registry/hypotheses/{hyp}.toml",
+            )
+            u_val = peer_card.get("universe")
+            if not isinstance(u_val, str) or not u_val.strip():
+                raise ValueError(f"试验 {item.id} 对应的假说卡 {hyp} 缺少 universe")
+            hyp_universe_cache[hyp] = u_val.strip()
+        if hyp_universe_cache[hyp] != universe:
+            continue
+        tests_val = item.record.get("tests", 1)
+        if isinstance(tests_val, bool) or not isinstance(tests_val, int) or tests_val < 1:
+            raise ValueError(f"试验 {item.id} 的 tests 字段非法：{tests_val!r}")
+        if item.id == trial_id:
+            current_card = item
+            continue
+        doc = _read_completed_doc(store, item.id, item.record["hash"])
+        if doc is not None:
+            _extract_completed_hashes(doc, item.id, tests_val)
+
+    if current_card is None:
+        raise ValueError(
+            f"试验账本 {trials.TRIALS} 中不存在 ({trial_id}, {universe}, {segment}) 的已登记试验卡"
+        )
+    if current_card.hypothesis != hypothesis_id:
+        raise ValueError(
+            f"试验卡 {trial_id} 对应的假说是 {current_card.hypothesis}，"
+            f"与传入 {hypothesis_id} 不一致"
+        )
+    if current_card.mode != "standard":
+        raise ValueError(f"试验卡 {trial_id} 的 mode 为 {current_card.mode!r}，不能走普通规程裁决")
+
+    return spec, hcard, ucard, planned_window
 
 
 def _resolve_git_commit(root: Path, explicit: str | None) -> str | None:
@@ -1416,7 +1524,7 @@ def adjudicate_protocol(
     valid_peers = [p for _, p in valid_peers_with_hash]
 
     # Gate E2: reconcile counts AND exact peer/candidate hash multiset against git + store ledgers.
-    ledger_segment_trials, trials_ledger_sha256, unaligned_missing_trials = (
+    ledger_segment_trials, trials_ledger_sha256, intra_card_missing = (
         _reconcile_ledger_and_store_peers(
             root,
             store,
@@ -1429,17 +1537,19 @@ def adjudicate_protocol(
             provided_peer_hashes=all_peer_hashes,
             missing_series_trials=missing_series_trials,
             candidate_dates_sha256=return_dates_sha256 if segment == "forward" else None,
-            candidate_planned_window=planned_window,
         )
     )
 
-    # Mandatory PBO whenever same-axis peer series or same-axis missing/intra-card arms exist (B2).
-    # Peers excluded solely for having a different forward calendar window or evaluation frequency
-    # cannot enter a same-axis CSCV matrix (P1-3), yet still count fully in `missing_series_trials`,
-    # `forward_tier_trials`, `effective_trials_total`, and `DSR_HAC`.
-    aligned_missing_trials = max(0, missing_series_trials - unaligned_missing_trials)
-    if (len(peer_return_series) > 0 or aligned_missing_trials > 0) and pbo is None:
-        raise ValueError("同宇宙同分段存在其他可比试验或参数选优时，必须提供回测过拟合概率 pbo")
+    # Mandatory PBO whenever same-axis comparable peer series exist OR the current multi-arm card
+    # omitted intra-card arms (`tests > 1` with missing arms). Cross-card peers lacking an
+    # observable same-axis series (failed, in-progress/concurrent, different frequency/length, or
+    # different forward calendar window) cannot enter a same-axis CSCV matrix, yet STILL count
+    # 100% toward `missing_series_trials`, `forward_tier_trials`, `effective_trials_total`, and
+    # `DSR_HAC` (Decision 0058).
+    if (len(peer_return_series) > 0 or intra_card_missing > 0) and pbo is None:
+        raise ValueError(
+            "同宇宙同分段存在其他可比试验或卡内多臂未交齐时，必须提供回测过拟合概率 pbo"
+        )
     if pbo is not None:
         if (
             isinstance(pbo, bool)

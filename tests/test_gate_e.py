@@ -1739,3 +1739,143 @@ def test_decision_0058_p1_3_cross_window_and_same_window_auto_cscv_pbo(
         run.run_trial(repo, store, "T-0004", package=pkg, isolation="subprocess")
     assert not store.exists(run.started_key("T-0004"))
     assert not store.exists("ledger/forwards/U2/H-9304.json")
+
+
+def test_decision_0058_round49_same_window_failed_concurrent_and_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 49 E2E: same-window failed peer, concurrent peer, & pre-lock static preflight."""
+    repo, pkg = _build_full_git_repo(tmp_path, monkeypatch)
+    u_fwd_text = (
+        'id = "U2"\n'
+        'name = "Forward Round49 E2E Universe"\n'
+        'domain = "tradfi"\n'
+        'scope = "test"\n'
+        "created = 2024-12-01\n"
+        "[segments.exploration]\nstart = 1993-01-29\nend = 2015-12-31\n"
+        "[segments.confirmation]\nstart = 2016-01-01\nend = 2023-12-31\n"
+        "[segments.vault]\nstart = 2024-01-01\nend = 2024-12-31\n"
+        "[segments.forward]\nstart = 2025-01-01\n"
+        "[exposure]\nfamilies_burned = []\nvault_burned = []\nburned_through = 2024-12-31\n"
+        '[calendar]\nid = "nyse_trading_days"\n'
+        '[risk_free]\nseries_id = "us_treasury_3m_cmt"\n'
+        'dataset = "datasets/us-treasury/ust-par-yield-curve/v1"\n'
+        'column = "3 Mo"\nday_count = 365.0\nmax_staleness_days = 10\n'
+    )
+    (repo / "registry/universes/U2.toml").write_text(u_fwd_text, encoding="utf-8")
+
+    win_b = (date(2025, 3, 3), date(2026, 3, 3))
+    dates_b = [d.isoformat() for d in calendar.expected_segment_dates("nyse_trading_days", *win_b)]
+
+    def _write_h(hid: str, *, t_stat: float = 2.20) -> None:
+        (repo / f"registry/hypotheses/{hid}.toml").write_text(
+            f'id = "{hid}"\n'
+            f'title = "Forward R49 {hid}"\n'
+            f'family = "tradfi.fwd-r49"\n'
+            f'universe = "U2"\n'
+            f'status = "registered"\n'
+            f"created = 2025-01-15\n"
+            f'mechanism = "test"\n'
+            f'predictions = ["p"]\n'
+            f'falsification = "f"\n'
+            f"[registration]\n"
+            f"registered_at = 2025-02-01\n"
+            f'segments = ["forward"]\n'
+            f"planned_forward_start_date = {win_b[0].isoformat()}\n"
+            f"planned_forward_end_date = {win_b[1].isoformat()}\n"
+            f"min_effect_sharpe = 1.0\n"
+            f'test_plan = "plan"\n'
+            f'literature_exposure = "none"\n'
+            f"[thresholds]\n"
+            f"t_stat = {t_stat}\n"
+            f"deflated_sharpe = 0.95\n"
+            f"pbo = 0.10\n"
+            f"cost_multiplier = 2.0\n",
+            encoding="utf-8",
+        )
+
+    _write_h("H-9401")
+    _write_h("H-9402")
+    _write_h("H-9403")
+    _write_h("H-9404", t_stat=1.50)  # Violates protocol 2.20 floor -> caught in pre-flight!
+    store = LocalStore(tmp_path / "lake_r49")
+
+    # Register T-0001 (will crash), T-0002 (candidate, pbo=None), T-0003 (concurrent peer on SAME
+    # window B that completes AFTER T-0002 is adjudicated!).
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9401",
+            "study": "gate_e_study",
+            "segment": "forward",
+            "params": {"mode": "crash_now", "dates": dates_b, "seed": 1, "drift": 0.0, "vol": 0.01},
+            "note": "same-window failing peer",
+        },
+    )
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9402",
+            "study": "gate_e_study",
+            "segment": "forward",
+            "params": {"mode": "sf_ok", "dates": dates_b, "seed": 2, "drift": 0.002, "vol": 0.008},
+            "note": "same-window single-arm candidate without pbo",
+        },
+    )
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9403",
+            "study": "gate_e_study",
+            "segment": "forward",
+            "params": {"mode": "sf_ok", "dates": dates_b, "seed": 3, "drift": 0.002, "vol": 0.008},
+            "note": "same-window concurrent peer finishing after T-0002",
+        },
+    )
+    c_main = _merge(repo, "register R49 same-window failed + concurrent trials")
+
+    # 1) T-0001 crashes inside study -> writes failed.json.
+    with pytest.raises(ValueError):
+        run.run_trial(repo, store, "T-0001", package=pkg, isolation="subprocess")
+    assert store.exists("ledger/trials/T-0001.failed.json")
+    assert not store.exists(run.completed_key("T-0001"))
+
+    # 2) T-0002 runs with pbo=None while T-0001 failed AND T-0003 is still uncompleted on SAME
+    # window B -> MUST NOT crash or burn lock; counts both missing peers (missing=2, tier=3->2.85)!
+    run.run_trial(repo, store, "T-0002", package=pkg, isolation="subprocess")
+    assert store.exists(run.completed_key("T-0002"))
+    v2 = json.loads(store.get(verdict_mod.verdict_key("T-0002")).decode("utf-8"))
+    assert v2["missing_series_trials"] == 2
+    assert v2["forward_tier_trials"] == 3
+    assert v2["effective_t_threshold"] == pytest.approx(2.85)
+
+    # 3) T-0003 completes AFTER T-0002 (concurrent completion): auto-computes CSCV PBO against
+    # T-0002, counts T-0001 as missing=1; BOTH T-0002 and T-0003 replay bit-for-bit identically!
+    run.run_trial(repo, store, "T-0003", package=pkg, isolation="subprocess")
+    assert store.exists(run.completed_key("T-0003"))
+    r3_doc = json.loads(store.get(verdict_mod.returns_key("T-0003")).decode("utf-8"))
+    assert r3_doc["pbo"] is not None
+    replay.replay_trial(repo, store, "T-0002", expected_commit=c_main)
+    replay.replay_trial(repo, store, "T-0003", expected_commit=c_main)
+
+    # 4) Pre-flight static guard: H-9404 has t_stat=1.50 (< 2.20 floor) -> refused cleanly BEFORE
+    # writing started.json or burning ledger/forwards/U2/H-9404.json!
+    ledger.append(
+        repo / trials.TRIALS,
+        {
+            "type": "trial",
+            "hypothesis": "H-9404",
+            "study": "gate_e_study",
+            "segment": "forward",
+            "params": {"mode": "sf_ok", "dates": dates_b, "seed": 4, "drift": 0.002, "vol": 0.008},
+            "note": "static preflight invalid threshold card",
+        },
+    )
+    _merge(repo, "register T-0004 invalid threshold card")
+    with pytest.raises(run.TrialRefused, match="不能低于规程下限"):
+        run.run_trial(repo, store, "T-0004", package=pkg, isolation="subprocess")
+    assert not store.exists(run.started_key("T-0004"))
+    assert not store.exists("ledger/forwards/U2/H-9404.json")

@@ -2484,7 +2484,8 @@ def test_decision_0058_round48_hardening_p1_2_p2_2_p2_3_p2_4(tmp_path: Path) -> 
             repo_root=repo_closed,
         )
 
-    # P1-3 guard: same-window missing/uncompleted peer STILL requires PBO (cannot pass pbo=None).
+    # P1-3 Option A: same-window missing/failed cross-card peer allows single-arm pbo=None
+    # (still counts 100% in missing_series_trials, forward_tier_trials, DSR_HAC, and tier).
     repo_same_missing = _write_temp_repo(
         tmp_path / "fwd_same_win_missing",
         universe_id="U1",
@@ -2515,23 +2516,109 @@ def test_decision_0058_round48_hardening_p1_2_p2_2_p2_3_p2_4(tmp_path: Path) -> 
             },
         ],
     )
+    res_same_missing = verdict.adjudicate_protocol(
+        vals,
+        trial_id="T-0002",
+        store=store,
+        return_dates=u1_dates,
+        hypothesis_id="H-9002",
+        segment="forward",
+        periods_per_year=365.0,
+        return_basis="self_financing_long_short",
+        peer_return_series=(),
+        missing_series_trials=1,
+        stressed_cost_returns=vals,
+        stressed_cost_multiplier=2.0,
+        param_perturbation_sign_preserved=True,
+        pbo=None,
+        net_exposures=[0.0] * len(vals),
+        repo_root=repo_same_missing,
+    )
+    assert res_same_missing.missing_series_trials == 1
+    assert res_same_missing.forward_tier_trials == 2
+    assert res_same_missing.effective_trials_total == 2
+    assert res_same_missing.effective_t_threshold == pytest.approx(2.85)
+
+    # P1-3 Option A multi-arm guard: tests=3 with only 1 arm reported (intra_card_missing=1)
+    # and pbo=None MUST still be rejected!
+    repo_multi_arm = _write_temp_repo(
+        tmp_path / "fwd_multi_arm_missing",
+        universe_id="U1",
+        domain="crypto",
+        segments_planned=["forward"],
+        registered_at="2026-12-01",
+        planned_forward_start_date="2026-12-01",
+        planned_forward_end_date="2027-11-30",
+        card_t_stat=2.20,
+        ledger_trials=[
+            {
+                "type": "trial",
+                "hypothesis": "H-9001",
+                "study": "s_multi",
+                "segment": "forward",
+                "params": {},
+                "tests": 3,
+                "note": "multi-arm missing intra arms",
+            }
+        ],
+    )
     with pytest.raises(ValueError, match="回测过拟合概率 pbo"):
         verdict.adjudicate_protocol(
             vals,
-            trial_id="T-0002",
+            trial_id="T-0001",
             store=store,
             return_dates=u1_dates,
-            hypothesis_id="H-9002",
+            hypothesis_id="H-9001",
             segment="forward",
             periods_per_year=365.0,
             return_basis="self_financing_long_short",
             peer_return_series=(),
+            missing_series_trials=2,
+            stressed_cost_returns=vals,
+            stressed_cost_multiplier=2.0,
+            param_perturbation_sign_preserved=True,
+            pbo=None,
+            net_exposures=[0.0] * len(vals),
+            repo_root=repo_multi_arm,
+        )
+    # Even when 1 of the 2 extra arms is provided (1 arm still missing), pbo=None MUST be rejected!
+    with pytest.raises(ValueError, match="回测过拟合概率 pbo"):
+        verdict.adjudicate_protocol(
+            vals,
+            trial_id="T-0001",
+            store=store,
+            return_dates=u1_dates,
+            hypothesis_id="H-9001",
+            segment="forward",
+            periods_per_year=365.0,
+            return_basis="self_financing_long_short",
+            peer_return_series=[[v * 0.9 for v in vals]],
             missing_series_trials=1,
             stressed_cost_returns=vals,
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
             pbo=None,
             net_exposures=[0.0] * len(vals),
+            repo_root=repo_multi_arm,
+        )
+
+    # P3-a: omitting planned_evaluation_frequency defaults to "daily" and rejects weekly study.
+    with pytest.raises(ValueError, match="未填默认 daily"):
+        verdict.adjudicate_protocol(
+            [0.002 + 0.01 * math.sin(i) for i in range(len(wk_dates))],
+            trial_id="T-0001",
+            store=store,
+            return_dates=wk_dates,
+            hypothesis_id="H-9001",
+            segment="forward",
+            periods_per_year=52.0,
+            return_basis="self_financing_long_short",
+            peer_return_series=(),
+            missing_series_trials=0,
+            stressed_cost_returns=[0.002 + 0.01 * math.sin(i) for i in range(len(wk_dates))],
+            stressed_cost_multiplier=2.0,
+            param_perturbation_sign_preserved=True,
+            net_exposures=[0.0] * len(wk_dates),
             repo_root=repo_same_missing,
         )
 

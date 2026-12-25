@@ -34,7 +34,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 
-from sqp import config, ledger
+from sqp import ledger
 from sqp.data.pit import (
     AccessRefused,
     IntegrityError,
@@ -50,7 +50,7 @@ from sqp.data.pit import (
     parse_iso_utc,
     snapshot_datasets_ready,
 )
-from sqp.research import blind, calendar, calibration, ipc, replay, sandbox, trials
+from sqp.research import blind, calibration, ipc, replay, sandbox, trials
 from sqp.research import verdict as verdict_mod
 from sqp.research.studies import SECTIONS, VERDICTS, BlindMetrics
 from sqp.storage import ObjectExists, Store
@@ -301,31 +301,19 @@ def run_trial(
         if is_guarded_standard:
             if repo_root.resolve() != verdict_mod.official_repo_root():
                 raise TrialRefused("受保护分段裁决要求运行仓库根目录与官方冻结代码仓库一致")
-            ucard_pre = tomllib.loads(
-                _on_main(repo_root, f"registry/universes/{universe}.toml") or ""
-            )
-            calendar.parse_universe_calendar(ucard_pre)
-            calendar.parse_universe_risk_free(ucard_pre)
+            try:
+                _, _, _, planned_window = verdict_mod.preflight_adjudication_static(
+                    trial_id=tid,
+                    hypothesis_id=trial.hypothesis,
+                    segment=trial.segment,
+                    store=store,
+                    repo_root=repo_root,
+                )
+            except ValueError as exc:
+                raise TrialRefused(f"前置检查失败，本次未开始：{exc}") from None
             if trial.segment == "forward":
-                proto_spec = verdict_mod.load_protocol_spec(repo_root / config.PROTOCOL_PATH)
-                if proto_spec.forward_verdict_closed:
-                    raise TrialRefused(
-                        "config/protocol.toml [admission] 已关闭前向裁决开关"
-                        "（forward_verdict_remains_closed_pending_calibration = true），"
-                        "本次未开始"
-                    )
-                try:
-                    _, planned_end, _ = calendar.validate_forward_window(
-                        card,
-                        ucard_pre,
-                        min_daily_nyse=proto_spec.forward_min_daily_periods_nyse,
-                        min_daily_crypto=proto_spec.forward_min_daily_periods_crypto,
-                        min_weekly=proto_spec.forward_min_weekly_periods,
-                        min_monthly=proto_spec.forward_min_monthly_periods,
-                        precommitted_clocks=proto_spec.precommitted_clock_map(),
-                    )
-                except ValueError as exc:
-                    raise TrialRefused(f"前置检查失败，本次未开始：{exc}") from None
+                assert planned_window is not None
+                _, planned_end = planned_window
                 if datetime.now(UTC).date() <= planned_end:
                     raise TrialRefused(
                         f"前向计划结束日 {planned_end.isoformat()} 尚未完整结束"

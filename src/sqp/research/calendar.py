@@ -305,14 +305,19 @@ def parse_precommitted_clocks(forward_section: dict) -> dict[str, PrecommittedCl
     return out
 
 
-def parse_planned_evaluation_frequency(card: dict) -> str | None:
-    """Parse optional `registration.planned_evaluation_frequency` (`daily`/`weekly`/`monthly`)."""
+def parse_planned_evaluation_frequency(card: dict) -> str:
+    """Parse `registration.planned_evaluation_frequency` (`daily`/`weekly`/`monthly`).
+
+    When omitted, defaults to `"daily"` (Decision 0058) and MUST match the actual evaluation
+    frequency at adjudication so weekly/monthly hypotheses cannot bypass registration-time
+    minimum window length checks.
+    """
     registration = card.get("registration")
     if not isinstance(registration, dict):
-        return None
+        return "daily"
     raw = registration.get("planned_evaluation_frequency")
     if raw is None:
-        return None
+        return "daily"
     if not isinstance(raw, str) or raw.strip() not in ALLOWED_FREQUENCIES:
         raise ValueError(
             "假说卡 registration.planned_evaluation_frequency 必须是 "
@@ -433,26 +438,23 @@ def validate_forward_window(
     if frequency is not None:
         if frequency not in ALLOWED_FREQUENCIES:
             raise ValueError(f"不支持的评估频率：{frequency!r}")
-        if planned_freq is not None and planned_freq != frequency:
+        if planned_freq != frequency:
             raise ValueError(
                 f"前向研究实际评估频率 ({frequency}) 与假说卡冻结的 "
-                f"planned_evaluation_frequency ({planned_freq}) 不一致（决策 0058）"
+                f"planned_evaluation_frequency ({planned_freq}；未填默认 daily) 不一致（决策 0058）"
             )
-        effective_freq: str | None = frequency
+        effective_freq = frequency
     else:
         effective_freq = planned_freq
 
-    if effective_freq is not None:
-        freq_dates = expected_segment_dates(cal_id, planned_start, planned_end, effective_freq)
-        min_req = {"daily": min_daily, "weekly": min_weekly, "monthly": min_monthly}[effective_freq]
-        if len(freq_dates) < min_req:
-            raise ValueError(
-                f"前向计划窗口 [{planned_start}, {planned_end}] 在 {effective_freq} 频率下只有 "
-                f"{len(freq_dates)} 期，低于规程最短要求 {min_req} 期（决策 0058）"
-            )
-        return planned_start, planned_end, len(freq_dates)
-
-    return planned_start, planned_end, len(daily_dates)
+    freq_dates = expected_segment_dates(cal_id, planned_start, planned_end, effective_freq)
+    min_req = {"daily": min_daily, "weekly": min_weekly, "monthly": min_monthly}[effective_freq]
+    if len(freq_dates) < min_req:
+        raise ValueError(
+            f"前向计划窗口 [{planned_start}, {planned_end}] 在 {effective_freq} 频率下只有 "
+            f"{len(freq_dates)} 期，低于规程最短要求 {min_req} 期（决策 0058）"
+        )
+    return planned_start, planned_end, len(freq_dates)
 
 
 def parse_universe_risk_free(universe_card: dict) -> RiskFreeConfig:
