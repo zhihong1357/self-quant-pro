@@ -31,7 +31,7 @@ import tomllib
 import urllib.error
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 
 from sqp import ledger
@@ -50,14 +50,16 @@ from sqp.data.pit import (
     parse_iso_utc,
     snapshot_datasets_ready,
 )
-from sqp.research import blind, calendar, ipc, replay, sandbox, trials
+from sqp.research import blind, calibration, ipc, replay, sandbox, trials
 from sqp.research import verdict as verdict_mod
 from sqp.research.studies import SECTIONS, VERDICTS, BlindMetrics
 from sqp.storage import ObjectExists, Store
 
+_BUILTIN_DATETIME = datetime
 PACKAGE = "sqp.research.studies"
 LEDGER_PREFIX = "ledger/trials/"
 CONFIRMATIONS_PREFIX = "ledger/confirmations/"
+FORWARDS_PREFIX = "ledger/forwards/"
 DERIVED_PREFIX = "derived/trials/"
 JSON = "application/json; charset=utf-8"
 
@@ -292,22 +294,37 @@ def run_trial(
     ref: blind.InheritedRef | None = None
     ref_bytes: bytes | None = None
     limit_dt: datetime | None = None
+    forward_limit_dt: datetime | None = None
     extra_sys_path: str | None = None
     # Pre-flight: every check before started.json leaves the card & one-time approval intact.
     try:
         if is_guarded_standard:
-            if trial.segment == "forward":
-                raise TrialRefused(
-                    "前向裁决规则尚未由决策定义"
-                    "（须待决策 0030 冻结计划最短前向长度与单次裁决锁后再启用）"
-                )
             if repo_root.resolve() != verdict_mod.official_repo_root():
                 raise TrialRefused("受保护分段裁决要求运行仓库根目录与官方冻结代码仓库一致")
-            ucard_pre = tomllib.loads(
-                _on_main(repo_root, f"registry/universes/{universe}.toml") or ""
-            )
-            calendar.parse_universe_calendar(ucard_pre)
-            calendar.parse_universe_risk_free(ucard_pre)
+            try:
+                _, _, _, planned_window = verdict_mod.preflight_adjudication_static(
+                    trial_id=tid,
+                    hypothesis_id=trial.hypothesis,
+                    segment=trial.segment,
+                    store=store,
+                    repo_root=repo_root,
+                )
+            except ValueError as exc:
+                raise TrialRefused(f"前置检查失败，本次未开始：{exc}") from None
+            if trial.segment == "forward":
+                assert planned_window is not None
+                _, planned_end = planned_window
+                if datetime.now(UTC).date() <= planned_end:
+                    raise TrialRefused(
+                        f"前向计划结束日 {planned_end.isoformat()} 尚未完整结束"
+                        "（禁止提前毕业或偷看裁决，决策 0058）"
+                    )
+                forward_limit_dt = _BUILTIN_DATETIME.combine(
+                    planned_end + timedelta(days=1), time(), tzinfo=UTC
+                )
+                fwd_lock = f"{FORWARDS_PREFIX}{universe}/{trial.hypothesis}.json"
+                if store.exists(fwd_lock):
+                    raise TrialRefused(f"{trial.hypothesis} 已经做过前向检验：每个假说只做一次")
         if is_blind:
             limit_dt = parse_iso_utc(trial.max_knowable_time)
             if limit_dt is None:
@@ -379,6 +396,13 @@ def run_trial(
             {**stamp, "at": _now(), **_run_info()},
             f"{trial.hypothesis} 已经做过确认检验：每个假说只做一次",
         )
+    if trial.segment == "forward" and not is_blind:
+        _put_marker(
+            store,
+            f"{FORWARDS_PREFIX}{universe}/{trial.hypothesis}.json",
+            {**stamp, "at": _now(), **_run_info()},
+            f"{trial.hypothesis} 已经做过前向检验：每个假说只做一次",
+        )
     vault_receipt: VaultReceipt | None = None
     if trial.segment == "vault":
         if trial.approval is None:
@@ -417,7 +441,7 @@ def run_trial(
             cache_dir=cache_dir,
             allowed=allowed,
             vault_receipt=vault_receipt,
-            max_knowable_time=limit_dt if is_blind else None,
+            max_knowable_time=limit_dt if is_blind else forward_limit_dt,
         )
     console_text = ""
     try:
@@ -474,6 +498,7 @@ def run_trial(
                 store=store,
                 universe_card=ucard,
                 segment=trial.segment,
+                hypothesis_card=card,
             )
             cross_peers, missing_cross, included_peer_ids = (
                 replay.load_store_peers_for_adjudication(
@@ -483,8 +508,22 @@ def run_trial(
                     universe=universe,
                     segment=trial.segment,
                     candidate_len=len(prepared_adj.returns),
+                    candidate_dates_sha256=verdict_mod.canonical_dates_sha256(
+                        prepared_adj.return_dates
+                    ),
                 )
             )
+            all_peers = [*cross_peers, *prepared_adj.intra_card_peer_returns]
+            if cross_peers and len(prepared_adj.returns) >= 16:
+                runner_cross_pbo = calibration.compute_pbo_cscv(
+                    [prepared_adj.returns, *all_peers]
+                ).pbo
+                eff_pbo = (
+                    runner_cross_pbo
+                    if prepared_adj.pbo is None
+                    else max(prepared_adj.pbo, runner_cross_pbo)
+                )
+                prepared_adj = replace(prepared_adj, pbo=eff_pbo)
             curr_tests = int(trial.record.get("tests", 1))
             missing_total = missing_cross + (
                 curr_tests - 1 - len(prepared_adj.intra_card_peer_returns)
@@ -498,7 +537,7 @@ def run_trial(
                 segment=trial.segment,
                 periods_per_year=prepared_adj.periods_per_year,
                 return_basis=prepared_adj.return_basis,
-                peer_return_series=[*cross_peers, *prepared_adj.intra_card_peer_returns],
+                peer_return_series=all_peers,
                 missing_series_trials=missing_total,
                 stressed_cost_returns=prepared_adj.stressed_cost_returns,
                 stressed_cost_multiplier=prepared_adj.stressed_cost_multiplier,

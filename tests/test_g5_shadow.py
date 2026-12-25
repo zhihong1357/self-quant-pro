@@ -3815,7 +3815,7 @@ def test_n14_n15_n16_settlement_workflow_yaml_ancestor_ledger_and_continuity(tmp
     assert len(dep_recs) == 1
     assert dep_recs[0]["commit"] == deployed_sha
     assert dep_recs[0]["universe"] == "U1"
-    # Post-rehearsal (2026-12-24 Actions run 51561620906): unique g5_settlement_commit is locked!
+    # Registered unique g5_settlement_commit (2026-12-24 rehearsal run 51561620906, seq=3).
     sett_recs = [r for r in parsed_ap if r.get("type") == "g5_settlement_commit"]
     assert len(sett_recs) == 1
     assert sett_recs[0]["seq"] == 3

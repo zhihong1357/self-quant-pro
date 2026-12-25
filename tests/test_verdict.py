@@ -92,6 +92,9 @@ def _write_temp_repo(
     families_burned: list[str] | None = None,
     vault_burned: list[str] | None = None,
     burned_through: str = "2026-11-19",
+    planned_forward_start_date: str | None = None,
+    planned_forward_end_date: str | None = None,
+    precommitted_clock_decision: str | None = None,
 ) -> Path:
     """Create a minimal valid registry tree under `root` for isolated verdict testing."""
     (root / "config").mkdir(parents=True, exist_ok=True)
@@ -178,6 +181,12 @@ def _write_temp_repo(
             )
             if mechanism_exception is not None:
                 lines.append(f'mechanism_exception = "{mechanism_exception}"')
+            if planned_forward_start_date is not None:
+                lines.append(f"planned_forward_start_date = {planned_forward_start_date}")
+            if planned_forward_end_date is not None:
+                lines.append(f"planned_forward_end_date = {planned_forward_end_date}")
+            if precommitted_clock_decision is not None:
+                lines.append(f'precommitted_clock_decision = "{precommitted_clock_decision}"')
             lines.extend(
                 [
                     "[thresholds]",
@@ -214,7 +223,14 @@ def _write_temp_repo(
     return root
 
 
-def _record_peer_completed(repo: Path, store: Store, tid: str, series: list[float] | None) -> None:
+def _record_peer_completed(
+    repo: Path,
+    store: Store,
+    tid: str,
+    series: list[float] | None,
+    *,
+    return_dates: list[date] | None = None,
+) -> None:
     """Write a valid `ledger/trials/<T>.completed.json` entry into `store` matching git ledger."""
     parsed = {t.id: t for t in trials.parse((repo / trials.TRIALS).read_text("utf-8"))}
     card = parsed[tid]
@@ -227,6 +243,8 @@ def _record_peer_completed(repo: Path, store: Store, tid: str, series: list[floa
         "returns_sha256": None if series is None else verdict.canonical_series_sha256(series),
         "sample_periods": None if series is None else len(series),
     }
+    if return_dates is not None:
+        doc["return_dates_sha256"] = verdict.canonical_dates_sha256(return_dates)
     store.put(verdict.completed_key(tid), ledger.canonical(doc))
 
 
@@ -494,6 +512,29 @@ def test_load_protocol_spec_reads_frozen_file_and_fails_closed(tmp_path: Path) -
     assert spec.mc_draws == 4000
     assert spec.confidence_z == pytest.approx(2.0)
     assert len(spec.protocol_sha256) == 64
+    assert spec.forward_t_stat_single_trial == pytest.approx(2.20)
+    assert spec.forward_t_stat_multi_trial_tier1 == pytest.approx(2.85)
+    assert spec.forward_multi_trial_tier1_max_trials == 3
+    assert spec.forward_t_stat_multi_trial_tier2 == pytest.approx(3.00)
+    assert spec.forward_ewc_short_window_nu == 6
+    assert spec.forward_min_daily_periods_nyse == 252
+    assert spec.forward_min_daily_periods_crypto == 365
+    assert spec.forward_min_weekly_periods == 52
+    assert spec.forward_min_monthly_periods == 52
+    assert spec.forward_require_prelocked_window is True
+    assert spec.forward_require_single_shot_lock is True
+    assert spec.forward_allow_early_graduation is False
+    assert spec.forward_count_inherited_historical_trials is False
+    assert spec.precommitted_clock_map()["H-0009"].decision_id == "0030"
+    assert spec.precommitted_clock_map()["H-0009"].start_date == date(2026, 12, 1)
+    assert spec.paper_u2_min_trading_days == 63
+    assert spec.paper_u2_min_rebalance_cycles == 6
+    assert spec.paper_u1_min_calendar_days == 180
+    assert spec.paper_u1_min_rebalance_cycles == 26
+    assert spec.paper_hard_fail_t_hac_zero == pytest.approx(-1.645)
+    assert spec.paper_warn_t_hac_zero == pytest.approx(-1.28)
+    assert spec.paper_hard_drawdown_cap_sigma == pytest.approx(3.5)
+    assert spec.paper_require_slippage_ci95_within_budget is True
 
     raw_text = _REAL_PROTOCOL.read_text(encoding="utf-8")
 
@@ -520,13 +561,15 @@ def test_load_protocol_spec_reads_frozen_file_and_fails_closed(tmp_path: Path) -
             'allowed_return_bases = ["excess_over_risk_free", "self_financing_long_short"]',
             "allowed_return_bases",
         ),
+        ("ewc_short_window_nu = 6", "ewc_short_window_nu"),
+        ("u2_min_trading_days = 63", "u2_min_trading_days"),
     ]:
         missing_file = tmp_path / f"missing_{key_name}.toml"
         missing_file.write_text(raw_text.replace(needle, ""), encoding="utf-8")
         with pytest.raises(ValueError, match=key_name):
             verdict.load_protocol_spec(missing_file)
 
-    # Out-of-range Gate D / Gate E parameters MUST fail closed.
+    # Out-of-range Gate D / Gate E / Decision 0058 parameters MUST fail closed.
     for needle, bad, key_name in [
         (
             "ewc_long_run_variance_nu = 12",
@@ -553,6 +596,35 @@ def test_load_protocol_spec_reads_frozen_file_and_fails_closed(tmp_path: Path) -
             "max_self_financing_abs_net_exposure = 0.01",
             "max_self_financing_abs_net_exposure = 0.10",
             "max_self_financing_abs_net_exposure",
+        ),
+        ("t_stat_single_trial = 2.20", "t_stat_single_trial = 2.90", "t_stat_single_trial"),
+        ("ewc_short_window_nu = 6", "ewc_short_window_nu = 12", "ewc_short_window_nu"),
+        ("min_daily_periods_nyse = 252", "min_daily_periods_nyse = 126", "min_daily_periods_nyse"),
+        (
+            "min_daily_periods_crypto = 365",
+            "min_daily_periods_crypto = 180",
+            "min_daily_periods_crypto",
+        ),
+        (
+            "allow_early_graduation = false",
+            "allow_early_graduation = true",
+            "allow_early_graduation",
+        ),
+        (
+            "require_prelocked_window = true",
+            "require_prelocked_window = false",
+            "require_prelocked_window",
+        ),
+        (
+            "require_single_shot_lock = true",
+            "require_single_shot_lock = false",
+            "require_single_shot_lock",
+        ),
+        ("hard_fail_t_hac_zero = -1.645", "hard_fail_t_hac_zero = -1.0", "hard_fail_t_hac_zero"),
+        (
+            "require_slippage_ci95_within_budget = true",
+            "require_slippage_ci95_within_budget = false",
+            "require_slippage_ci95_within_budget",
         ),
     ]:
         bad_file = tmp_path / f"bad_{key_name}.toml"
@@ -1545,10 +1617,12 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
             repo_root=repo_no_trial,
         )
 
-    # (i) M2 / N5: Forward segment MUST fail closed until Decision 0030 forward rules land.
-    repo_fwd = _write_temp_repo(
-        tmp_path / "repo_fwd",
-        inherited_by_domain={"tradfi": 0},
+    # (i) Decision 0058: forward segment is unlocked with mandatory pre-locked window >= 1 year.
+    repo_fwd_no_win = _write_temp_repo(
+        tmp_path / "repo_fwd_no_win",
+        universe_id="U1",
+        domain="crypto",
+        inherited_by_domain={"crypto": 10},
         segments_planned=["forward"],
         registered_at="2026-12-15",
         ledger_trials=[
@@ -1558,31 +1632,31 @@ def test_b2_s1_s3_s4_s5_c1_strict_registry_ledger_window_basis_and_degenerate_pe
                 "study": "fwd_study",
                 "segment": "forward",
                 "params": {},
-                "note": "forward test",
+                "note": "forward test without window",
             }
         ],
     )
-    fwd_dates = [date(2026, 12, 16) + timedelta(days=i) for i in range(60)]
-    fwd_series = _series_with_target_t_hac(
+    fwd_dates_short = [date(2026, 12, 16) + timedelta(days=i) for i in range(60)]
+    fwd_series_short = _series_with_target_t_hac(
         n=60, periods_per_year=365.0, phi=0.0, target_t_hac=3.60, seed=909
     )
-    with pytest.raises(ValueError, match="前向裁决规则尚未由决策定义"):
+    with pytest.raises(ValueError, match="planned_forward_start_date"):
         verdict.adjudicate_protocol(
-            fwd_series,
+            fwd_series_short,
             trial_id="T-0001",
             store=single_store,
-            return_dates=fwd_dates,
+            return_dates=fwd_dates_short,
             hypothesis_id="H-9001",
             segment="forward",
             periods_per_year=365.0,
             return_basis="self_financing_long_short",
             peer_return_series=(),
             missing_series_trials=0,
-            stressed_cost_returns=fwd_series,
+            stressed_cost_returns=fwd_series_short,
             stressed_cost_multiplier=2.0,
             param_perturbation_sign_preserved=True,
             net_exposures=[0.0] * 60,
-            repo_root=repo_fwd,
+            repo_root=repo_fwd_no_win,
         )
 
     # (j) Looser hypothesis card thresholds than protocol.toml MUST fail closed.
@@ -1661,3 +1735,916 @@ def test_production_verdict_slow_drift_fwer_regression_2000_reps() -> None:
         f"{hits}/{n_total} = {hits / n_total:.2%}，95% Wilson 上界 {wilson_hi:.2%} "
         f">= 名义上限 {spec.nominal_fwer_cap:.2%}"
     )
+
+
+def _scale_series_for_forward_t_hac(
+    *,
+    n: int,
+    periods_per_year: float,
+    target_t_hac: float,
+    seed: int,
+) -> list[float]:
+    rng = random.Random(seed)
+    base = [rng.gauss(0.0, 0.01) for _ in range(n)]
+    lo, hi = -0.005, 0.01
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        cand = [x + mid for x in base]
+        ev = calibration.evaluate_return_series(
+            cand,
+            periods_per_year=periods_per_year,
+            trials=1,
+            drop_best_periods=2,
+            ewc_nu=12,
+            extra_ewc_nus=(6,),
+        )
+        if ev.t_stat_hac < target_t_hac:
+            lo = mid
+        else:
+            hi = mid
+    return [x + 0.5 * (lo + hi) for x in base]
+
+
+def test_decision_0058_forward_single_trial_dual_ewc_and_anti_peeking(tmp_path: Path) -> None:
+    store = _MemoryStore()
+
+    # 1. M=1 NYSE daily (252+ days): passes at t_hac=2.35 (>=2.20), excludes inherited 10 from DSR.
+    u2_fwd_dates = list(
+        calendar.expected_segment_dates("nyse_trading_days", date(2026, 12, 1), date(2027, 12, 1))
+    )
+    assert len(u2_fwd_dates) >= 252
+    repo_nyse = _write_temp_repo(
+        tmp_path / "fwd_nyse",
+        inherited_by_domain={"tradfi": 10},
+        segments_planned=["forward"],
+        registered_at="2026-12-01",
+        planned_forward_start_date="2026-12-01",
+        planned_forward_end_date="2027-12-01",
+        card_t_stat=2.20,
+        ledger_trials=[
+            {
+                "type": "trial",
+                "hypothesis": "H-9001",
+                "study": "fwd_nyse",
+                "segment": "forward",
+                "params": {},
+                "note": "single forward NYSE test",
+            }
+        ],
+    )
+    pass_nyse = _scale_series_for_forward_t_hac(
+        n=len(u2_fwd_dates), periods_per_year=252.0, target_t_hac=2.35, seed=101
+    )
+    res_pass = verdict.adjudicate_protocol(
+        pass_nyse,
+        trial_id="T-0001",
+        store=store,
+        return_dates=u2_fwd_dates,
+        hypothesis_id="H-9001",
+        segment="forward",
+        periods_per_year=252.0,
+        return_basis="self_financing_long_short",
+        peer_return_series=(),
+        missing_series_trials=0,
+        stressed_cost_returns=pass_nyse,
+        stressed_cost_multiplier=2.0,
+        param_perturbation_sign_preserved=True,
+        net_exposures=[0.0] * len(u2_fwd_dates),
+        repo_root=repo_nyse,
+    )
+    assert res_pass.passed is True
+    assert res_pass.effective_t_threshold == pytest.approx(2.20)
+    assert res_pass.inherited_trials == 10
+    assert res_pass.forward_inherited_trials_excluded is True
+    assert res_pass.effective_trials_total == 1
+    assert res_pass.forward_tier_trials == 1
+    assert res_pass.ewc_short_window_nu == 6
+    assert res_pass.ewc_short_long_run_ratio is not None
+    assert res_pass.to_dict()["forward_planned_start_date"] == "2026-12-01"
+    assert res_pass.to_dict()["forward_planned_end_date"] == "2027-12-01"
+
+    fail_nyse = _scale_series_for_forward_t_hac(
+        n=len(u2_fwd_dates), periods_per_year=252.0, target_t_hac=2.15, seed=101
+    )
+    res_fail = verdict.adjudicate_protocol(
+        fail_nyse,
+        trial_id="T-0001",
+        store=store,
+        return_dates=u2_fwd_dates,
+        hypothesis_id="H-9001",
+        segment="forward",
+        periods_per_year=252.0,
+        return_basis="self_financing_long_short",
+        peer_return_series=(),
+        missing_series_trials=0,
+        stressed_cost_returns=fail_nyse,
+        stressed_cost_multiplier=2.0,
+        param_perturbation_sign_preserved=True,
+        net_exposures=[0.0] * len(u2_fwd_dates),
+        repo_root=repo_nyse,
+    )
+    assert res_fail.passed is False
+    assert "t_stat_hac" in res_fail.failed_gates
+
+    # 2. M=1 Crypto daily (365+ days) + dual EWC(6) floor strictly bites on slow drift.
+    u1_fwd_dates = list(
+        calendar.expected_segment_dates("crypto_utc_daily", date(2026, 12, 1), date(2027, 11, 30))
+    )
+    assert len(u1_fwd_dates) == 365
+    repo_crypto = _write_temp_repo(
+        tmp_path / "fwd_crypto",
+        universe_id="U1",
+        domain="crypto",
+        inherited_by_domain={"crypto": 5},
+        segments_planned=["forward"],
+        registered_at="2026-12-01",
+        planned_forward_start_date="2026-12-01",
+        planned_forward_end_date="2027-11-30",
+        card_t_stat=2.20,
+        ledger_trials=[
+            {
+                "type": "trial",
+                "hypothesis": "H-9001",
+                "study": "fwd_crypto",
+                "segment": "forward",
+                "params": {},
+                "note": "single forward crypto test",
+            }
+        ],
+    )
+    # Fundamental low-frequency drift (j=2 cosine mode) concentrates energy inside nu <= 6,
+    # making EWC(6) strictly double EWC(12) regardless of sample seed.
+    slow_vals = [0.002 + 0.01 * math.cos(math.pi * 2.0 * (i + 0.5) / 365.0) for i in range(365)]
+    res_slow = verdict.adjudicate_protocol(
+        slow_vals,
+        trial_id="T-0001",
+        store=store,
+        return_dates=u1_fwd_dates,
+        hypothesis_id="H-9001",
+        segment="forward",
+        periods_per_year=365.0,
+        return_basis="self_financing_long_short",
+        peer_return_series=(),
+        missing_series_trials=0,
+        stressed_cost_returns=slow_vals,
+        stressed_cost_multiplier=2.0,
+        param_perturbation_sign_preserved=True,
+        net_exposures=[0.0] * 365,
+        repo_root=repo_crypto,
+    )
+    assert res_slow.ewc_short_long_run_ratio is not None
+    assert res_slow.evaluation.autocorrelation_factor >= res_slow.ewc_short_long_run_ratio
+    assert res_slow.ewc_short_long_run_ratio > res_slow.ewc_long_run_ratio
+
+    # 3. Anti-peeking fail-closed rejections.
+    bad_cases = [
+        (
+            "before_fwd_start",
+            dict(
+                planned_forward_start_date="2026-11-30",
+                planned_forward_end_date="2027-12-01",
+                registered_at="2026-11-30",
+            ),
+            u2_fwd_dates,
+            252.0,
+            "segments.forward.start",
+        ),
+        (
+            "burned_family",
+            dict(
+                universe_id="U1",
+                domain="crypto",
+                family="crypto.funding",
+                vault_burned=["crypto.funding"],
+                burned_through="2026-12-05",
+                planned_forward_start_date="2026-12-05",
+                planned_forward_end_date="2027-12-05",
+                registered_at="2026-12-05",
+            ),
+            u1_fwd_dates,
+            365.0,
+            "burned_through",
+        ),
+        (
+            "hindsight_registered_at",
+            dict(
+                planned_forward_start_date="2026-12-01",
+                planned_forward_end_date="2027-12-01",
+                registered_at="2026-12-02",
+            ),
+            u2_fwd_dates,
+            252.0,
+            "不能晚于",
+        ),
+        (
+            "forged_precommit_allowlist",
+            dict(
+                hypothesis_id="H-9999",
+                planned_forward_start_date="2026-12-01",
+                planned_forward_end_date="2027-12-01",
+                registered_at="2026-12-10",
+                precommitted_clock_decision="0030",
+            ),
+            u2_fwd_dates,
+            252.0,
+            "白名单",
+        ),
+        (
+            "precommit_wrong_start",
+            dict(
+                hypothesis_id="H-0009",
+                planned_forward_start_date="2026-12-02",
+                planned_forward_end_date="2027-12-01",
+                registered_at="2026-12-10",
+                precommitted_clock_decision="0030",
+            ),
+            u2_fwd_dates,
+            252.0,
+            "预承诺起点",
+        ),
+        (
+            "precommit_reg_after_end",
+            dict(
+                hypothesis_id="H-0009",
+                planned_forward_start_date="2026-12-01",
+                planned_forward_end_date="2027-12-01",
+                registered_at="2027-12-01",
+                precommitted_clock_decision="0030",
+            ),
+            u2_fwd_dates,
+            252.0,
+            "max_registered_at",
+        ),
+        (
+            "short_nyse",
+            dict(
+                planned_forward_start_date="2026-12-01",
+                planned_forward_end_date="2027-06-01",
+                registered_at="2026-12-01",
+            ),
+            u2_fwd_dates[:126],
+            252.0,
+            "低于规程最短要求",
+        ),
+        (
+            "short_monthly",
+            dict(
+                planned_forward_start_date="2026-12-01",
+                planned_forward_end_date="2028-12-31",
+                registered_at="2026-12-01",
+            ),
+            list(
+                calendar.expected_segment_dates(
+                    "nyse_trading_days", date(2026, 12, 1), date(2028, 12, 31), "monthly"
+                )
+            ),
+            12.0,
+            "低于规程最短要求",
+        ),
+        (
+            "mixed_segments_t_220",
+            dict(
+                segments_planned=["confirmation", "forward"],
+                planned_forward_start_date="2026-12-01",
+                planned_forward_end_date="2027-12-01",
+                registered_at="2026-12-01",
+                card_t_stat=2.20,
+            ),
+            u2_fwd_dates,
+            252.0,
+            "不能低于规程下限",
+        ),
+    ]
+    for tag, kwargs, dates_arg, ppy_arg, needle in bad_cases:
+        hid = kwargs.get("hypothesis_id", "H-9001")
+        r_bad = _write_temp_repo(
+            tmp_path / f"bad_fwd_{tag}",
+            ledger_trials=[
+                {
+                    "type": "trial",
+                    "hypothesis": hid,
+                    "study": "fwd_bad",
+                    "segment": "forward",
+                    "params": {},
+                    "note": tag,
+                }
+            ],
+            **{k: v for k, v in kwargs.items() if k != "hypothesis_id"},
+            **({"hypothesis_id": hid} if "hypothesis_id" in kwargs else {}),
+            **({} if "segments_planned" in kwargs else {"segments_planned": ["forward"]}),
+            **({} if "card_t_stat" in kwargs else {"card_t_stat": 2.20}),
+        )
+        # Ensure min_evaluation_periods doesn't shadow monthly window check.
+        vals_arg = [0.001] * max(len(dates_arg), 52)
+        if len(dates_arg) < 52:
+            vals_arg = [0.001] * len(dates_arg)
+            expected_err = "低于规程最短要求"
+        else:
+            expected_err = needle
+        with pytest.raises(ValueError, match=expected_err):
+            verdict.adjudicate_protocol(
+                vals_arg,
+                trial_id="T-0001",
+                store=store,
+                return_dates=dates_arg,
+                hypothesis_id=hid,
+                segment="forward",
+                periods_per_year=ppy_arg,
+                return_basis="self_financing_long_short",
+                peer_return_series=(),
+                missing_series_trials=0,
+                stressed_cost_returns=vals_arg,
+                stressed_cost_multiplier=2.0,
+                param_perturbation_sign_preserved=True,
+                net_exposures=[0.0] * len(vals_arg),
+                repo_root=r_bad,
+            )
+
+    # Valid H-0009 precommitted clock exception (2026-12-01, registered 2026-12-24 < end).
+    r_h9 = _write_temp_repo(
+        tmp_path / "fwd_h0009_ok",
+        universe_id="U1",
+        domain="crypto",
+        hypothesis_id="H-0009",
+        family="crypto.funding",
+        vault_burned=["crypto.funding"],
+        burned_through="2026-11-19",
+        segments_planned=["forward"],
+        registered_at="2026-12-24",
+        planned_forward_start_date="2026-12-01",
+        planned_forward_end_date="2027-11-30",
+        precommitted_clock_decision="0030",
+        card_t_stat=2.20,
+        ledger_trials=[
+            {
+                "type": "trial",
+                "hypothesis": "H-0009",
+                "study": "fwd_h9",
+                "segment": "forward",
+                "params": {},
+                "note": "H-0009 precommitted clock",
+            }
+        ],
+    )
+    res_h9 = verdict.adjudicate_protocol(
+        pass_nyse[:0] + [0.002 + 0.01 * math.sin(i) for i in range(365)],
+        trial_id="T-0001",
+        store=store,
+        return_dates=u1_fwd_dates,
+        hypothesis_id="H-0009",
+        segment="forward",
+        periods_per_year=365.0,
+        return_basis="self_financing_long_short",
+        peer_return_series=(),
+        missing_series_trials=0,
+        stressed_cost_returns=[0.002 + 0.01 * math.sin(i) for i in range(365)],
+        stressed_cost_multiplier=2.0,
+        param_perturbation_sign_preserved=True,
+        net_exposures=[0.0] * 365,
+        repo_root=r_h9,
+    )
+    assert res_h9.forward_planned_start_date == "2026-12-01"
+
+    # Gate E1 rejects truncated forward series (blocks early graduation).
+    with pytest.raises(ValueError, match="冻结交易日历不完全一致"):
+        verdict.adjudicate_protocol(
+            pass_nyse[:-1],
+            trial_id="T-0001",
+            store=store,
+            return_dates=u2_fwd_dates[:-1],
+            hypothesis_id="H-9001",
+            segment="forward",
+            periods_per_year=252.0,
+            return_basis="self_financing_long_short",
+            peer_return_series=(),
+            missing_series_trials=0,
+            stressed_cost_returns=pass_nyse[:-1],
+            stressed_cost_multiplier=2.0,
+            param_perturbation_sign_preserved=True,
+            net_exposures=[0.0] * (len(u2_fwd_dates) - 1),
+            repo_root=repo_nyse,
+        )
+
+
+def test_decision_0058_forward_ratchet_and_different_window_independence(tmp_path: Path) -> None:
+    # 1. M=2..3 ratchets to 2.85; M=4 with highly correlated peers still ratchets to 3.00.
+    fwd_dates = list(
+        calendar.expected_segment_dates("crypto_utc_daily", date(2027, 1, 1), date(2027, 12, 31))
+    )
+    assert len(fwd_dates) == 365
+    rng = random.Random(5858)
+    base = [0.002 + rng.gauss(0.0, 0.01) for _ in range(365)]
+    peers_corr = [[b + rng.gauss(0.0, 0.0005) for b in base] for _ in range(3)]
+
+    store2 = _MemoryStore()
+    repo2 = _write_temp_repo(
+        tmp_path / "fwd_m2",
+        universe_id="U1",
+        domain="crypto",
+        inherited_by_domain={"crypto": 10},
+        segments_planned=["forward"],
+        registered_at="2027-01-01",
+        planned_forward_start_date="2027-01-01",
+        planned_forward_end_date="2027-12-31",
+        card_t_stat=2.20,
+        ledger_trials=[
+            {
+                "type": "trial",
+                "hypothesis": "H-9001",
+                "study": "s1",
+                "segment": "forward",
+                "params": {},
+                "note": "m1",
+            },
+            {
+                "type": "trial",
+                "hypothesis": "H-9001",
+                "study": "s2",
+                "segment": "forward",
+                "params": {},
+                "note": "m2",
+            },
+        ],
+    )
+    _record_peer_completed(repo2, store2, "T-0001", peers_corr[0], return_dates=fwd_dates)
+    res2 = verdict.adjudicate_protocol(
+        base,
+        trial_id="T-0002",
+        store=store2,
+        return_dates=fwd_dates,
+        hypothesis_id="H-9001",
+        segment="forward",
+        periods_per_year=365.0,
+        return_basis="self_financing_long_short",
+        peer_return_series=[peers_corr[0]],
+        missing_series_trials=0,
+        stressed_cost_returns=base,
+        stressed_cost_multiplier=2.0,
+        param_perturbation_sign_preserved=True,
+        pbo=0.05,
+        net_exposures=[0.0] * 365,
+        repo_root=repo2,
+    )
+    assert res2.forward_tier_trials == 2
+    assert res2.effective_t_threshold == pytest.approx(2.85)
+    assert res2.forward_inherited_trials_excluded is True
+
+    store4 = _MemoryStore()
+    repo4 = _write_temp_repo(
+        tmp_path / "fwd_m4",
+        universe_id="U1",
+        domain="crypto",
+        inherited_by_domain={"crypto": 10},
+        segments_planned=["forward"],
+        registered_at="2027-01-01",
+        planned_forward_start_date="2027-01-01",
+        planned_forward_end_date="2027-12-31",
+        card_t_stat=2.20,
+        ledger_trials=[
+            {
+                "type": "trial",
+                "hypothesis": "H-9001",
+                "study": f"s{i}",
+                "segment": "forward",
+                "params": {},
+                "note": f"m{i}",
+            }
+            for i in range(1, 5)
+        ],
+    )
+    for i in range(3):
+        _record_peer_completed(
+            repo4, store4, f"T-000{i + 1}", peers_corr[i], return_dates=fwd_dates
+        )
+    res4 = verdict.adjudicate_protocol(
+        base,
+        trial_id="T-0004",
+        store=store4,
+        return_dates=fwd_dates,
+        hypothesis_id="H-9001",
+        segment="forward",
+        periods_per_year=365.0,
+        return_basis="self_financing_long_short",
+        peer_return_series=peers_corr,
+        missing_series_trials=0,
+        stressed_cost_returns=base,
+        stressed_cost_multiplier=2.0,
+        param_perturbation_sign_preserved=True,
+        pbo=0.05,
+        net_exposures=[0.0] * 365,
+        repo_root=repo4,
+    )
+    assert res4.forward_tier_trials == 4
+    assert res4.effective_t_threshold == pytest.approx(3.00)
+
+    # 2. Equal-length DIFFERENT forward windows (2027 vs 2029, both 365 days) MUST count
+    # conservatively as independent missing trials instead of entering the correlation matrix,
+    # AND allow pbo=None for a single-arm candidate (P1-3) while still ratcheting tier & DSR.
+    dates_2029 = list(
+        calendar.expected_segment_dates("crypto_utc_daily", date(2029, 1, 1), date(2029, 12, 31))
+    )
+    assert len(dates_2029) == 365
+    store_diff = _MemoryStore()
+    repo_diff = _write_temp_repo(
+        tmp_path / "fwd_diff_win",
+        universe_id="U1",
+        domain="crypto",
+        inherited_by_domain={"crypto": 10},
+        segments_planned=["forward"],
+        registered_at="2027-01-01",
+        planned_forward_start_date="2027-01-01",
+        planned_forward_end_date="2027-12-31",
+        card_t_stat=2.20,
+        ledger_trials=[
+            {
+                "type": "trial",
+                "hypothesis": "H-9001",
+                "study": "s2029",
+                "segment": "forward",
+                "params": {},
+                "note": "other window",
+            },
+            {
+                "type": "trial",
+                "hypothesis": "H-9001",
+                "study": "s2027",
+                "segment": "forward",
+                "params": {},
+                "note": "this window",
+            },
+        ],
+    )
+    _record_peer_completed(repo_diff, store_diff, "T-0001", peers_corr[0], return_dates=dates_2029)
+    store_diff.put(
+        verdict.returns_key("T-0001"),
+        ledger.canonical({"returns": peers_corr[0], "intra_card_peer_returns": []}),
+    )
+    res_diff = verdict.adjudicate_protocol(
+        base,
+        trial_id="T-0002",
+        store=store_diff,
+        return_dates=fwd_dates,
+        hypothesis_id="H-9001",
+        segment="forward",
+        periods_per_year=365.0,
+        return_basis="self_financing_long_short",
+        peer_return_series=(),
+        missing_series_trials=1,
+        stressed_cost_returns=base,
+        stressed_cost_multiplier=2.0,
+        param_perturbation_sign_preserved=True,
+        pbo=None,
+        net_exposures=[0.0] * 365,
+        repo_root=repo_diff,
+    )
+    assert res_diff.missing_series_trials == 1
+    assert res_diff.effective_trials_total == 2
+    assert res_diff.forward_tier_trials == 2
+    assert res_diff.effective_t_threshold == pytest.approx(2.85)
+
+
+def test_decision_0058_round48_hardening_p1_2_p2_2_p2_3_p2_4(tmp_path: Path) -> None:
+    """Regression tests for Round 47/48 findings: P1-2, P1-3 aligned missing, P2-2, P2-3, P2-4."""
+    from sqp.research import replay
+
+    base_proto = _REAL_PROTOCOL.read_text(encoding="utf-8")
+    u1_dates = list(
+        calendar.expected_segment_dates("crypto_utc_daily", date(2026, 12, 1), date(2027, 11, 30))
+    )
+    vals = [0.002 + 0.01 * math.sin(i) for i in range(len(u1_dates))]
+    store = _MemoryStore()
+
+    # P1-2 (a): load_protocol_spec rejects missing max_registered_at or max_registered_at < start.
+    p_no_max = tmp_path / "proto_no_max_reg.toml"
+    p_no_max.write_text(
+        base_proto.replace("max_registered_at = 2027-02-28\n", ""), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="max_registered_at"):
+        verdict.load_protocol_spec(p_no_max)
+
+    p_bad_max = tmp_path / "proto_bad_max_reg.toml"
+    p_bad_max.write_text(
+        base_proto.replace("max_registered_at = 2027-02-28", "max_registered_at = 2026-11-30"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="不能早于 start_date"):
+        verdict.load_protocol_spec(p_bad_max)
+
+    # P1-2 (b): H-0009 registered after max_registered_at (2027-03-01 > 2027-02-28) is rejected
+    # even though 2027-03-01 < planned_forward_end_date (2027-11-30).
+    repo_late_h9 = _write_temp_repo(
+        tmp_path / "fwd_h9_late",
+        universe_id="U1",
+        domain="crypto",
+        hypothesis_id="H-0009",
+        family="crypto.funding",
+        vault_burned=["crypto.funding"],
+        burned_through="2026-11-19",
+        segments_planned=["forward"],
+        registered_at="2027-03-01",
+        planned_forward_start_date="2026-12-01",
+        planned_forward_end_date="2027-11-30",
+        precommitted_clock_decision="0030",
+        card_t_stat=2.20,
+        ledger_trials=[
+            {
+                "type": "trial",
+                "hypothesis": "H-0009",
+                "study": "s_h9",
+                "segment": "forward",
+                "params": {},
+                "note": "late registration",
+            }
+        ],
+    )
+    with pytest.raises(ValueError, match="max_registered_at"):
+        verdict.adjudicate_protocol(
+            vals,
+            trial_id="T-0001",
+            store=store,
+            return_dates=u1_dates,
+            hypothesis_id="H-0009",
+            segment="forward",
+            periods_per_year=365.0,
+            return_basis="self_financing_long_short",
+            peer_return_series=(),
+            missing_series_trials=0,
+            stressed_cost_returns=vals,
+            stressed_cost_multiplier=2.0,
+            param_perturbation_sign_preserved=True,
+            net_exposures=[0.0] * len(vals),
+            repo_root=repo_late_h9,
+        )
+
+    # P2-2: planned_evaluation_frequency mismatch between card ("daily") and study (weekly 52.0).
+    repo_freq = _write_temp_repo(
+        tmp_path / "fwd_freq_mismatch",
+        universe_id="U1",
+        domain="crypto",
+        segments_planned=["forward"],
+        registered_at="2026-12-01",
+        planned_forward_start_date="2026-12-01",
+        planned_forward_end_date="2027-11-30",
+        card_t_stat=2.20,
+        ledger_trials=[
+            {
+                "type": "trial",
+                "hypothesis": "H-9001",
+                "study": "s_freq",
+                "segment": "forward",
+                "params": {},
+                "note": "freq mismatch",
+            }
+        ],
+    )
+    h_path = repo_freq / "registry/hypotheses/H-9001.toml"
+    h_path.write_text(
+        h_path.read_text(encoding="utf-8").replace(
+            "planned_forward_end_date = 2027-11-30",
+            'planned_forward_end_date = 2027-11-30\nplanned_evaluation_frequency = "daily"',
+        ),
+        encoding="utf-8",
+    )
+    wk_dates = list(
+        calendar.expected_segment_dates(
+            "crypto_utc_daily", date(2026, 12, 1), date(2027, 11, 30), "weekly"
+        )
+    )
+    with pytest.raises(ValueError, match="planned_evaluation_frequency"):
+        verdict.adjudicate_protocol(
+            [0.002 + 0.01 * math.sin(i) for i in range(len(wk_dates))],
+            trial_id="T-0001",
+            store=store,
+            return_dates=wk_dates,
+            hypothesis_id="H-9001",
+            segment="forward",
+            periods_per_year=52.0,
+            return_basis="self_financing_long_short",
+            peer_return_series=(),
+            missing_series_trials=0,
+            stressed_cost_returns=[0.002 + 0.01 * math.sin(i) for i in range(len(wk_dates))],
+            stressed_cost_multiplier=2.0,
+            param_perturbation_sign_preserved=True,
+            net_exposures=[0.0] * len(wk_dates),
+            repo_root=repo_freq,
+        )
+
+    # P2-3: forward_verdict_remains_closed_pending_calibration = true blocks forward adjudication,
+    # and omitting it fails load_protocol_spec.
+    import re
+
+    p_no_flag = tmp_path / "proto_no_fwd_flag.toml"
+    p_no_flag.write_text(
+        re.sub(r"(?m)^forward_verdict_remains_closed_pending_calibration = .*\n?", "", base_proto),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="forward_verdict_remains_closed_pending_calibration"):
+        verdict.load_protocol_spec(p_no_flag)
+
+    repo_closed = _write_temp_repo(
+        tmp_path / "fwd_closed_switch",
+        protocol_text=base_proto.replace(
+            "forward_verdict_remains_closed_pending_calibration = false",
+            "forward_verdict_remains_closed_pending_calibration = true",
+        ),
+        universe_id="U1",
+        domain="crypto",
+        segments_planned=["forward"],
+        registered_at="2026-12-01",
+        planned_forward_start_date="2026-12-01",
+        planned_forward_end_date="2027-11-30",
+        card_t_stat=2.20,
+        ledger_trials=[
+            {
+                "type": "trial",
+                "hypothesis": "H-9001",
+                "study": "s_closed",
+                "segment": "forward",
+                "params": {},
+                "note": "closed switch",
+            }
+        ],
+    )
+    with pytest.raises(ValueError, match="已关闭前向裁决开关"):
+        verdict.adjudicate_protocol(
+            vals,
+            trial_id="T-0001",
+            store=store,
+            return_dates=u1_dates,
+            hypothesis_id="H-9001",
+            segment="forward",
+            periods_per_year=365.0,
+            return_basis="self_financing_long_short",
+            peer_return_series=(),
+            missing_series_trials=0,
+            stressed_cost_returns=vals,
+            stressed_cost_multiplier=2.0,
+            param_perturbation_sign_preserved=True,
+            net_exposures=[0.0] * len(vals),
+            repo_root=repo_closed,
+        )
+
+    # P1-3 Option A: same-window missing/failed cross-card peer allows single-arm pbo=None
+    # (still counts 100% in missing_series_trials, forward_tier_trials, DSR_HAC, and tier).
+    repo_same_missing = _write_temp_repo(
+        tmp_path / "fwd_same_win_missing",
+        universe_id="U1",
+        domain="crypto",
+        hypothesis_id="H-9001",
+        extra_hypotheses=["H-9002"],
+        segments_planned=["forward"],
+        registered_at="2026-12-01",
+        planned_forward_start_date="2026-12-01",
+        planned_forward_end_date="2027-11-30",
+        card_t_stat=2.20,
+        ledger_trials=[
+            {
+                "type": "trial",
+                "hypothesis": "H-9001",
+                "study": "s1",
+                "segment": "forward",
+                "params": {},
+                "note": "failed peer same window",
+            },
+            {
+                "type": "trial",
+                "hypothesis": "H-9002",
+                "study": "s2",
+                "segment": "forward",
+                "params": {},
+                "note": "candidate same window",
+            },
+        ],
+    )
+    res_same_missing = verdict.adjudicate_protocol(
+        vals,
+        trial_id="T-0002",
+        store=store,
+        return_dates=u1_dates,
+        hypothesis_id="H-9002",
+        segment="forward",
+        periods_per_year=365.0,
+        return_basis="self_financing_long_short",
+        peer_return_series=(),
+        missing_series_trials=1,
+        stressed_cost_returns=vals,
+        stressed_cost_multiplier=2.0,
+        param_perturbation_sign_preserved=True,
+        pbo=None,
+        net_exposures=[0.0] * len(vals),
+        repo_root=repo_same_missing,
+    )
+    assert res_same_missing.missing_series_trials == 1
+    assert res_same_missing.forward_tier_trials == 2
+    assert res_same_missing.effective_trials_total == 2
+    assert res_same_missing.effective_t_threshold == pytest.approx(2.85)
+
+    # P1-3 Option A multi-arm guard: tests=3 with only 1 arm reported (intra_card_missing=1)
+    # and pbo=None MUST still be rejected!
+    repo_multi_arm = _write_temp_repo(
+        tmp_path / "fwd_multi_arm_missing",
+        universe_id="U1",
+        domain="crypto",
+        segments_planned=["forward"],
+        registered_at="2026-12-01",
+        planned_forward_start_date="2026-12-01",
+        planned_forward_end_date="2027-11-30",
+        card_t_stat=2.20,
+        ledger_trials=[
+            {
+                "type": "trial",
+                "hypothesis": "H-9001",
+                "study": "s_multi",
+                "segment": "forward",
+                "params": {},
+                "tests": 3,
+                "note": "multi-arm missing intra arms",
+            }
+        ],
+    )
+    with pytest.raises(ValueError, match="回测过拟合概率 pbo"):
+        verdict.adjudicate_protocol(
+            vals,
+            trial_id="T-0001",
+            store=store,
+            return_dates=u1_dates,
+            hypothesis_id="H-9001",
+            segment="forward",
+            periods_per_year=365.0,
+            return_basis="self_financing_long_short",
+            peer_return_series=(),
+            missing_series_trials=2,
+            stressed_cost_returns=vals,
+            stressed_cost_multiplier=2.0,
+            param_perturbation_sign_preserved=True,
+            pbo=None,
+            net_exposures=[0.0] * len(vals),
+            repo_root=repo_multi_arm,
+        )
+    # Even when 1 of the 2 extra arms is provided (1 arm still missing), pbo=None MUST be rejected!
+    with pytest.raises(ValueError, match="回测过拟合概率 pbo"):
+        verdict.adjudicate_protocol(
+            vals,
+            trial_id="T-0001",
+            store=store,
+            return_dates=u1_dates,
+            hypothesis_id="H-9001",
+            segment="forward",
+            periods_per_year=365.0,
+            return_basis="self_financing_long_short",
+            peer_return_series=[[v * 0.9 for v in vals]],
+            missing_series_trials=1,
+            stressed_cost_returns=vals,
+            stressed_cost_multiplier=2.0,
+            param_perturbation_sign_preserved=True,
+            pbo=None,
+            net_exposures=[0.0] * len(vals),
+            repo_root=repo_multi_arm,
+        )
+
+    # P3-a: omitting planned_evaluation_frequency defaults to "daily" and rejects weekly study.
+    with pytest.raises(ValueError, match="未填默认 daily"):
+        verdict.adjudicate_protocol(
+            [0.002 + 0.01 * math.sin(i) for i in range(len(wk_dates))],
+            trial_id="T-0001",
+            store=store,
+            return_dates=wk_dates,
+            hypothesis_id="H-9001",
+            segment="forward",
+            periods_per_year=52.0,
+            return_basis="self_financing_long_short",
+            peer_return_series=(),
+            missing_series_trials=0,
+            stressed_cost_returns=[0.002 + 0.01 * math.sin(i) for i in range(len(wk_dates))],
+            stressed_cost_multiplier=2.0,
+            param_perturbation_sign_preserved=True,
+            net_exposures=[0.0] * len(wk_dates),
+            repo_root=repo_same_missing,
+        )
+
+    # P2-4: both _reconcile_ledger_and_store_peers and load_store_peers_for_adjudication
+    # fail closed when segment == "forward" and candidate_dates_sha256 is None.
+    with pytest.raises(ValueError, match="candidate_dates_sha256"):
+        verdict._reconcile_ledger_and_store_peers(
+            repo_same_missing,
+            store,
+            trial_id="T-0002",
+            hypothesis_id="H-9002",
+            universe="U1",
+            segment="forward",
+            candidate_len=len(vals),
+            candidate_sha256=verdict.canonical_series_sha256(vals),
+            provided_peer_hashes=[],
+            missing_series_trials=1,
+            candidate_dates_sha256=None,
+        )
+    with pytest.raises(ValueError, match="candidate_dates_sha256"):
+        replay.load_store_peers_for_adjudication(
+            repo_same_missing,
+            store,
+            trial_id="T-0002",
+            universe="U1",
+            segment="forward",
+            candidate_len=len(vals),
+            candidate_dates_sha256=None,
+        )
