@@ -15,7 +15,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqp import config, inherit, ledger, stats, storage
+from sqp import config, inherit, ledger, paper, stats, storage
 from sqp.checks import run_all
 from sqp.data import binance_api, build, gen1, inventory, profile, u2_base, vision
 from sqp.data.pit import PointInTime
@@ -551,6 +551,61 @@ def _shadow_reconcile_vision(args: argparse.Namespace) -> int:
     if outcome.missing_vision_count > 0 or outcome.rebalance_days_checked == 0:
         return 2
     return 0
+
+
+def _paper_evaluate(args: argparse.Namespace) -> int:
+    factory, _ = _store_factory(args)
+    try:
+        code_commit = _resolve_verify_code_commit(args)
+        verdict_obj, report_key, report_sha = paper.evaluate_stored_paper_session(
+            factory(),
+            args.strategy,
+            code_commit=code_commit,
+            write_report=not args.no_write,
+        )
+    except (paper.PaperIntegrityError, ValueError, FileExistsError, storage.ObjectExists) as exc:
+        print(f"G6 模拟盘 E5 评估校验失败：{exc}")
+        return 1
+    except Exception as exc:
+        print(f"G6 模拟盘 E5 评估异常：{type(exc).__name__}: {exc}"[:300])
+        return 1
+
+    l1_txt = "通过" if verdict_obj.layer1_engineering_passed else "未通过"
+    if verdict_obj.layer2_slippage_passed is None:
+        l2_txt = "待样本"
+    elif verdict_obj.layer2_slippage_passed:
+        l2_txt = "通过"
+    else:
+        l2_txt = "未通过"
+    l3_txt = "通过" if verdict_obj.layer3_non_collapse_passed else "未通过"
+
+    print(
+        f"G6 模拟盘 E5 评估（策略 {verdict_obj.strategy_id}，宇宙 {verdict_obj.universe}）："
+        f"状态={verdict_obj.status}，E5 达标={'是' if verdict_obj.e5_eligible else '否'}"
+    )
+    print(
+        f"双时钟进度：{verdict_obj.elapsed_days}/{verdict_obj.min_required_days} 天，"
+        f"{verdict_obj.completed_rebalance_cycles}/{verdict_obj.min_required_cycles} 次调仓"
+        f"（缺交易日 {verdict_obj.missing_calendar_days}）"
+    )
+    print(f"三层门禁：工程与连续性={l1_txt}，滑点CI95={l2_txt}，非崩溃={l3_txt}")
+    print(
+        f"指纹：protocol={verdict_obj.protocol_sha256[:12]} "
+        f"spec={verdict_obj.stop_spec_sha256[:12]} "
+        f"chain={verdict_obj.records_chain_head_sha256[:12]}"
+    )
+    if verdict_obj.fail_reasons:
+        print(f"未通过原因：{', '.join(verdict_obj.fail_reasons)}")
+    if verdict_obj.warn_reasons:
+        print(f"警戒延长原因：{', '.join(verdict_obj.warn_reasons)}")
+    if report_key is not None and report_sha is not None:
+        print(f"完整数值报告已写入私有存储：{report_key}（SHA-256 {report_sha[:12]}）")
+
+    if verdict_obj.status == "pass":
+        return 0
+    if verdict_obj.status in ("pending", "warn_extend"):
+        return 3
+    return 2
 
 
 def _data_sync(args: argparse.Namespace) -> int:
@@ -1228,6 +1283,27 @@ def main(argv: list[str] | None = None) -> int:
         help="试验工作流后置验真：非受保护分段自动跳过，留空编号时验真本次提交完成的全部受保护试验",
     )
     rp.set_defaults(func=_trial_replay)
+
+    p = sub.add_parser("paper", help="G6 公开数据零真钱模拟盘评估（决策 0058、0059）")
+    paper_sub = p.add_subparsers(dest="paper_command", required=True)
+    pe = paper_sub.add_parser(
+        "evaluate",
+        help="核验私有存储中的模拟盘哈希链日报并执行确定性 E5 评估（零交易数值输出）",
+    )
+    pe.add_argument("--strategy", required=True, help="策略标识（对应 derived/paper/<strategy>/）")
+    pe.add_argument("--repo", default=".", help="读哪个仓库的存储配置与冻结规程")
+    pe.add_argument("--local", help="读取和写入这个本机目录，而不是谷歌云存储桶")
+    pe.add_argument(
+        "--code-commit",
+        default="",
+        help="可选：显式写入报告的 40 位小写提交号（默认取 SQP_CODE_COMMIT / GITHUB_SHA / HEAD）",
+    )
+    pe.add_argument(
+        "--no-write",
+        action="store_true",
+        help="只核验并打印非数值摘要，不向私有存储写新报告",
+    )
+    pe.set_defaults(func=_paper_evaluate)
 
     args = parser.parse_args(argv)
     return args.func(args)

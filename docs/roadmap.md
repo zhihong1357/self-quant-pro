@@ -83,7 +83,7 @@
 
 ## G6 · 模拟盘
 
-- **交付**：保守的成交模拟（市价单按下一个可成交价格成交，限价单必须被穿过）；每个策略的停止条件事先写好。
+- **交付**：保守的成交模拟（市价单按下一个可成交价格成交，限价单必须被穿过）；每个策略的停止条件事先写好。公开数据零真钱核心引擎、双模式对账、事前止损锁与 E5 确定性评估器已提前落地（`src/sqp/paper/`、`sqp paper evaluate`，见[决策 0058](decisions/0058-forward-adjudication-g6-length-and-global-tooling.md)、[决策 0059](decisions/0059-u2-zero-cost-audit-and-g6-paper-engine.md)）；当前 `STAGE` 仍为 `G5`，待 G5 验收通过后进入 G6 运行。
 - **验收**：模拟盘表现落在预期分布之内（E5）。
 
 ## G7 · 小额实盘

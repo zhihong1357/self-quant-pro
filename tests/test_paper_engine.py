@@ -1,0 +1,1127 @@
+"""Comprehensive & adversarial unit tests for G6 paper-trading engine (`sqp.paper`).
+
+Covers:
+1. Conservative market & strict trade-through limit fill simulation (`simulator.py`).
+2. Dual-mode (`cash_and_holdings` / `perp_margin`) accounting & exact equity reconciliation
+   (`portfolio.py`).
+3. Pre-committed stop conditions, protocol strictness & irreversible halt latch (`stops.py`).
+4. Exact Student-t 95% critical values & deterministic E5 adjudication (`e5.py`).
+5. Append-only SHA-256 hash-chained private store & tampering defenses (`store.py`).
+6. Rule-3-clean CLI `sqp paper evaluate` exit codes and zero numerical leak (`cli.py`).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from sqp import cli, paper, storage
+from sqp.research import calendar, gates, verdict
+
+_COMMIT_40 = "a" * 40
+
+
+def _utc(y: int, m: int, d: int, hh: int = 0, mm: int = 0) -> datetime:
+    return datetime(y, m, d, hh, mm, tzinfo=UTC)
+
+
+def _bar(
+    *,
+    symbol: str = "BTCUSDT",
+    start: datetime,
+    hours: int = 1,
+    op: float = 100.0,
+    hi: float = 102.0,
+    lo: float = 98.0,
+    cl: float = 101.0,
+    vol: float = 1000.0,
+    tradable: bool = True,
+    bid: float | None = None,
+    ask: float | None = None,
+    half_spread_bps: float = 0.0,
+) -> paper.ExecutionBar:
+    return paper.ExecutionBar(
+        symbol=symbol,
+        bar_start=start,
+        bar_end=start + timedelta(hours=hours),
+        open_price=op,
+        high_price=hi,
+        low_price=lo,
+        close_price=cl,
+        volume_base=vol,
+        tradable=tradable,
+        bid_price=bid,
+        ask_price=ask,
+        half_spread_bps=half_spread_bps,
+    )
+
+
+# --- 1. Conservative Fill Simulator ---
+
+
+def test_market_fill_strict_causality_and_adverse_pricing() -> None:
+    t0 = _utc(2027, 2, 1, 0, 0)
+    t1 = _utc(2027, 2, 1, 1, 0)
+    t2 = _utc(2027, 2, 1, 2, 0)
+
+    # Bar 0 started BEFORE decision_time (00:30) and must never be used.
+    bars = [
+        _bar(start=t0, op=90.0, hi=95.0, lo=89.0, cl=94.0, vol=5000.0),
+        _bar(start=t1, op=100.0, hi=103.0, lo=99.0, cl=102.0, vol=5000.0, half_spread_bps=2.0),
+        _bar(start=t2, op=105.0, hi=106.0, lo=104.0, cl=105.0, vol=5000.0, half_spread_bps=2.0),
+    ]
+    buy_intent = paper.FillIntent(
+        intent_id="m-buy-1",
+        symbol="BTCUSDT",
+        side="buy",
+        execution_style="market",
+        quantity=10.0,
+        decision_time=_utc(2027, 2, 1, 0, 30),
+        reference_price=100.0,
+        expected_slippage_bps=6.0,
+        fee_rate=0.0005,
+        max_participation_rate=0.05,
+    )
+    res = paper.simulate_fill(buy_intent, bars, adverse_impact_bps=3.0)
+    assert res.status == "filled"
+    assert len(res.events) == 1
+    ev = res.events[0]
+    assert ev.fill_time == t1
+    expected_px = 100.0 * (1.0 + 2.0 / 10_000.0) * (1.0 + 3.0 / 10_000.0)
+    assert math.isclose(ev.fill_price, expected_px, rel_tol=1e-12)
+    assert res.realized_slippage_bps is not None
+    assert math.isclose(res.realized_slippage_bps, (expected_px - 100.0) / 100.0 * 10_000.0)
+    assert math.isclose(ev.fee_usd, 10.0 * expected_px * 0.0005, rel_tol=1e-12)
+
+    # Sell side with explicit BBO touch (ask/bid) + adverse impact.
+    bbo_bars = [
+        _bar(
+            start=t1,
+            op=100.0,
+            hi=101.0,
+            lo=99.0,
+            cl=100.0,
+            vol=1000.0,
+            bid=99.95,
+            ask=100.05,
+        )
+    ]
+    sell_intent = paper.FillIntent(
+        intent_id="m-sell-1",
+        symbol="BTCUSDT",
+        side="sell",
+        execution_style="market",
+        quantity=5.0,
+        decision_time=t1,
+        reference_price=100.0,
+        fee_rate=0.0005,
+    )
+    sres = paper.simulate_fill(sell_intent, bbo_bars, adverse_impact_bps=1.0)
+    assert sres.status == "filled"
+    expected_sell_px = 99.95 * (1.0 - 1.0 / 10_000.0)
+    assert math.isclose(sres.events[0].fill_price, expected_sell_px, rel_tol=1e-12)
+    assert sres.realized_slippage_bps is not None and sres.realized_slippage_bps > 5.0
+
+    # Mutually exclusive BBO and non-zero half_spread_bps.
+    with pytest.raises(ValueError, match="双重计价"):
+        _bar(start=t1, bid=99.9, ask=100.1, half_spread_bps=2.0)
+
+
+def test_limit_fill_requires_strict_trade_through_and_no_gap_improvement() -> None:
+    t1 = _utc(2027, 2, 1, 1, 0)
+    t2 = _utc(2027, 2, 1, 2, 0)
+    t3 = _utc(2027, 2, 1, 3, 0)
+
+    # Buy limit at 99.0: touching low == 99.0 MUST NOT fill; strict low < 99.0 fills at 99.0.
+    buy_limit = paper.FillIntent(
+        intent_id="l-buy-1",
+        symbol="SPY",
+        side="buy",
+        execution_style="limit",
+        quantity=10.0,
+        decision_time=t1,
+        reference_price=100.0,
+        limit_price=99.0,
+        valid_until=t2,
+    )
+    touch_only = [_bar(symbol="SPY", start=t1, op=100.0, hi=101.0, lo=99.0, cl=100.0, vol=1000.0)]
+    r_touch = paper.simulate_fill(buy_limit, touch_only)
+    assert r_touch.status == "unfilled"
+    assert r_touch.unfilled_reason == "limit_not_strictly_crossed"
+    assert r_touch.events == ()
+
+    crossed = [_bar(symbol="SPY", start=t1, op=100.0, hi=101.0, lo=98.99, cl=100.0, vol=1000.0)]
+    r_cross = paper.simulate_fill(buy_limit, crossed)
+    assert r_cross.status == "filled"
+    assert r_cross.events[0].fill_price == 99.0
+    assert r_cross.events[0].fill_time == t2  # intra-bar cross records conservative bar_end
+
+    # Gap down open=95.0 < limit=99.0 still fills conservatively at 99.0 (no gap price improvement).
+    gap_down = [_bar(symbol="SPY", start=t1, op=95.0, hi=96.0, lo=94.0, cl=95.5, vol=1000.0)]
+    r_gap = paper.simulate_fill(buy_limit, gap_down)
+    assert r_gap.status == "filled"
+    assert r_gap.events[0].fill_price == 99.0
+    assert r_gap.events[0].fill_time == t1
+
+    # Sell limit at 102.0: touching high == 102.0 must not fill;
+    # bar ending past valid_until is ignored.
+    sell_limit = paper.FillIntent(
+        intent_id="l-sell-1",
+        symbol="SPY",
+        side="sell",
+        execution_style="limit",
+        quantity=10.0,
+        decision_time=t1,
+        reference_price=100.0,
+        limit_price=102.0,
+        valid_until=t2,
+    )
+    bars = [
+        _bar(symbol="SPY", start=t1, op=100.0, hi=102.0, lo=99.5, cl=101.0, vol=1000.0),
+        _bar(symbol="SPY", start=t2, op=101.0, hi=105.0, lo=100.5, cl=104.0, vol=1000.0),
+    ]
+    r_sell = paper.simulate_fill(sell_limit, bars)
+    assert r_sell.status == "unfilled"
+
+    # Extending valid_until to t3 allows the strict cross on bar 2 at limit_price 102.0.
+    sell_limit_ext = paper.FillIntent(
+        intent_id="l-sell-2",
+        symbol="SPY",
+        side="sell",
+        execution_style="limit",
+        quantity=10.0,
+        decision_time=t1,
+        reference_price=100.0,
+        limit_price=102.0,
+        valid_until=t3,
+    )
+    r_sell_ok = paper.simulate_fill(sell_limit_ext, bars)
+    assert r_sell_ok.status == "filled"
+    assert r_sell_ok.events[0].fill_price == 102.0
+    assert r_sell_ok.events[0].fill_time == t3
+
+
+def test_participation_cap_partial_fills_halted_skip_min_notional_and_cycle_aggregation() -> None:
+    t1 = _utc(2027, 2, 1, 1, 0)
+    t2 = _utc(2027, 2, 1, 2, 0)
+    t3 = _utc(2027, 2, 1, 3, 0)
+
+    bars = [
+        _bar(start=t1, op=100.0, hi=101.0, lo=99.0, cl=100.0, vol=1000.0, tradable=False),
+        _bar(start=t2, op=100.1, hi=101.0, lo=100.0, cl=100.5, vol=100.0),  # 5% cap = 5 units
+        _bar(start=t3, op=100.3, hi=101.0, lo=100.0, cl=100.5, vol=60.0),  # 5% cap = 3 units
+    ]
+    intent = paper.FillIntent(
+        intent_id="p-1",
+        symbol="BTCUSDT",
+        side="buy",
+        execution_style="market",
+        quantity=10.0,
+        decision_time=t1,
+        reference_price=100.0,
+        expected_slippage_bps=20.0,
+        fee_rate=0.0005,
+        min_fee_usd=0.35,
+        max_fee_rate=0.01,
+        min_trade_notional=10.0,
+        max_participation_rate=0.05,
+    )
+    res = paper.simulate_fill(intent, bars)
+    assert res.status == "partial"
+    assert len(res.events) == 2
+    assert math.isclose(res.filled_quantity, 8.0)
+    assert math.isclose(res.remaining_quantity, 2.0)
+    assert math.isclose(res.fill_ratio, 0.8)
+    # Reference-notional weighted slippage: (500 * 10bps + 300 * 30bps) / 800 = 17.5 bps.
+    assert res.realized_slippage_bps is not None
+    assert math.isclose(res.realized_slippage_bps, 17.5, rel_tol=1e-9)
+
+    cyc = paper.aggregate_cycle_slippage([res], cycle_id="C-001", as_of_date="2027-02-01")
+    assert cyc.filled_intent_count == 1
+    assert cyc.unfilled_intent_count == 0
+    assert cyc.realized_slippage_bps is not None
+    assert math.isclose(cyc.realized_slippage_bps, 17.5, rel_tol=1e-9)
+    assert cyc.excess_slippage_bps is not None
+    assert math.isclose(cyc.excess_slippage_bps, -2.5, rel_tol=1e-9)
+
+    # Below min_trade_notional rejected cleanly.
+    tiny = paper.FillIntent(
+        intent_id="tiny-1",
+        symbol="BTCUSDT",
+        side="buy",
+        execution_style="market",
+        quantity=0.05,
+        decision_time=t2,
+        reference_price=100.0,
+        min_trade_notional=10.0,
+    )
+    r_tiny = paper.simulate_fill(tiny, bars[1:])
+    assert r_tiny.status == "rejected_min_notional"
+    assert r_tiny.filled_quantity == 0.0
+
+
+# --- 2. Portfolio Accounting & Exact Equity Reconciliation ---
+
+
+def test_portfolio_cash_and_holdings_exact_reconciliation_and_guards() -> None:
+    t0 = _utc(2027, 2, 1, 0, 0)
+    t1 = _utc(2027, 2, 2, 0, 0)
+    t2 = _utc(2027, 2, 3, 0, 0)
+
+    port = paper.PaperPortfolio(
+        initial_cash_usd=10_000.0,
+        start_time_utc=t0,
+        accounting_mode="cash_and_holdings",
+    )
+    buy_ev = paper.FillEvent(
+        intent_id="i1",
+        symbol="SPY",
+        side="buy",
+        execution_style="market",
+        fill_time=_utc(2027, 2, 1, 14, 30),
+        quantity=50.0,
+        fill_price=100.0,
+        reference_price=100.0,
+        notional_usd=5000.0,
+        reference_notional_usd=5000.0,
+        fee_usd=1.0,
+        slippage_bps=0.0,
+    )
+    s1 = port.step_period(as_of_utc=t1, fills=[buy_ev], mark_prices={"SPY": 102.0})
+    assert s1.reconciliation_ok
+    assert math.isclose(s1.equity_usd, 10_099.0, abs_tol=1e-9)
+    assert math.isclose(s1.reconciliation_diff_usd, 0.0, abs_tol=1e-9)
+
+    # Partial sell + dividend cashflow.
+    sell_ev = paper.FillEvent(
+        intent_id="i2",
+        symbol="SPY",
+        side="sell",
+        execution_style="market",
+        fill_time=_utc(2027, 2, 2, 14, 30),
+        quantity=20.0,
+        fill_price=103.0,
+        reference_price=102.0,
+        notional_usd=2060.0,
+        reference_notional_usd=2040.0,
+        fee_usd=1.0,
+        slippage_bps=-98.0392,
+    )
+    s2 = port.step_period(
+        as_of_utc=t2,
+        fills=[sell_ev],
+        mark_prices={"SPY": 104.0},
+        cashflows_usd=12.5,
+    )
+    assert s2.reconciliation_ok
+    assert math.isclose(s2.reconciliation_diff_usd, 0.0, abs_tol=1e-9)
+    # Prev eq 10099 + holding 50*(104-102)=+100 + sell -20*(104-103)=-20
+    # - fee 1 + div 12.5 = 10190.5
+    assert math.isclose(s2.equity_usd, 10_190.5, abs_tol=1e-9)
+
+    # Missing mark price for open position fails reconciliation closed.
+    s3 = port.step_period(as_of_utc=_utc(2027, 2, 4, 0, 0), fills=[], mark_prices={})
+    assert not s3.reconciliation_ok
+    assert any("missing_mark_price:SPY" in err for err in s3.reconciliation_errors)
+
+
+def test_portfolio_perp_margin_long_short_flip_funding_and_bust() -> None:
+    t0 = _utc(2027, 2, 1, 0, 0)
+    t1 = _utc(2027, 2, 2, 0, 0)
+    t2 = _utc(2027, 2, 3, 0, 0)
+    t3 = _utc(2027, 2, 4, 0, 0)
+
+    port = paper.PaperPortfolio(
+        initial_cash_usd=1_000.0,
+        start_time_utc=t0,
+        accounting_mode="perp_margin",
+    )
+    open_long = paper.FillEvent(
+        intent_id="p1",
+        symbol="BTCUSDT",
+        side="buy",
+        execution_style="market",
+        fill_time=_utc(2027, 2, 1, 1, 0),
+        quantity=10.0,
+        fill_price=100.0,
+        reference_price=100.0,
+        notional_usd=1000.0,
+        reference_notional_usd=1000.0,
+        fee_usd=0.5,
+        slippage_bps=0.0,
+    )
+    s1 = port.step_period(
+        as_of_utc=t1, fills=[open_long], mark_prices={"BTCUSDT": 105.0}, cashflows_usd=2.0
+    )
+    assert s1.reconciliation_ok
+    assert math.isclose(s1.equity_usd, 1051.5, abs_tol=1e-9)
+
+    # Flip from +10 long to -5 short by selling 15 at 106.0.
+    flip_short = paper.FillEvent(
+        intent_id="p2",
+        symbol="BTCUSDT",
+        side="sell",
+        execution_style="market",
+        fill_time=_utc(2027, 2, 2, 1, 0),
+        quantity=15.0,
+        fill_price=106.0,
+        reference_price=105.0,
+        notional_usd=1590.0,
+        reference_notional_usd=1575.0,
+        fee_usd=0.8,
+        slippage_bps=-95.238,
+    )
+    s2 = port.step_period(
+        as_of_utc=t2, fills=[flip_short], mark_prices={"BTCUSDT": 102.0}, cashflows_usd=-1.0
+    )
+    assert s2.reconciliation_ok
+    assert math.isclose(s2.reconciliation_diff_usd, 0.0, abs_tol=1e-9)
+    # Prev eq 1051.5 + holding 10*(102-105)=-30 + sell -15*(102-106)=+60 - 0.8 - 1.0 = 1079.7
+    assert math.isclose(s2.equity_usd, 1079.7, abs_tol=1e-9)
+
+    # Violent adverse move busts the short position (equity <= 0) and latches busted.
+    s3 = port.step_period(as_of_utc=t3, fills=[], mark_prices={"BTCUSDT": 400.0})
+    assert s3.account_bust
+    assert s3.drawdown_pct == 1.0
+    with pytest.raises(RuntimeError, match="爆仓停机"):
+        port.step_period(as_of_utc=_utc(2027, 2, 5, 0, 0), fills=[], mark_prices={"BTCUSDT": 100.0})
+
+
+# --- 3. Pre-Committed Stop Conditions & Irreversible Halt Latch ---
+
+
+def test_stop_conditions_strictness_and_irreversible_latch() -> None:
+    proto = verdict.load_protocol_spec()
+    # Cannot loosen 3.5 sigma drawdown cap.
+    loose_dd = paper.StopConditionsSpec(
+        strategy_id="s-loose",
+        universe="U2",
+        return_basis="excess_over_risk_free",
+        expected_annual_vol=0.10,
+        hard_drawdown_cap_sigma=4.0,
+    )
+    with pytest.raises(ValueError, match="不能宽松"):
+        paper.validate_stop_conditions(loose_dd, proto)
+
+    # Cannot allow non-zero reconciliation errors.
+    with pytest.raises(ValueError, match="max_reconciliation_errors"):
+        paper.StopConditionsSpec(
+            strategy_id="s-bad-recon",
+            universe="U2",
+            return_basis="excess_over_risk_free",
+            expected_annual_vol=0.10,
+            max_reconciliation_errors=1,
+        )
+
+    spec = paper.StopConditionsSpec(
+        strategy_id="s-ok",
+        universe="U2",
+        return_basis="excess_over_risk_free",
+        expected_annual_vol=0.10,
+        hard_drawdown_cap_sigma=3.0,
+        max_daily_loss_pct=0.04,
+        cusum_spec=gates.CusumSpec(
+            baseline_sharpe_annual=1.0,
+            periods_per_year=252.0,
+            warn_h=5.0,
+            retire_h=10.0,
+        ),
+    )
+    sha1 = spec.spec_sha256()
+    assert sha1 == paper.StopConditionsSpec.from_dict(spec.to_dict()).spec_sha256()
+
+    mon = paper.StopMonitor(spec, proto)
+    c1 = mon.check_step(
+        as_of_utc=_utc(2027, 2, 1),
+        period_net_return=0.005,
+        period_excess_return=0.005,
+        drawdown_pct=0.01,
+    )
+    assert not c1.halted
+
+    # Trigger daily loss & ex-ante 3.0 sigma drawdown (> 30% on 10% expected_annual_vol).
+    c2 = mon.check_step(
+        as_of_utc=_utc(2027, 2, 2),
+        period_net_return=-0.05,
+        period_excess_return=-0.05,
+        drawdown_pct=0.31,
+    )
+    assert c2.halted
+    assert c2.hard_stop_triggered
+    assert "daily_loss_breach" in c2.hard_stop_reasons
+    assert "hard_drawdown_sigma_breach" in c2.hard_stop_reasons
+
+    # Subsequent healthy day cannot un-halt the monitor.
+    c3 = mon.check_step(
+        as_of_utc=_utc(2027, 2, 3),
+        period_net_return=0.02,
+        period_excess_return=0.02,
+        drawdown_pct=0.0,
+    )
+    assert c3.halted
+    assert not c3.hard_stop_triggered
+
+
+# --- 4. Exact Student-t Critical Values & Deterministic E5 Evaluator ---
+
+
+def test_student_t_critical_95_matches_textbook_values() -> None:
+    expected = {
+        1: 12.7062047364,
+        2: 4.3026527299,
+        5: 2.5705818366,
+        10: 2.2281388520,
+        25: 2.0595385528,
+        100: 1.9839715184,
+        1000: 1.9623390808,
+        20000: 1.9600826,
+    }
+    for df, ref in expected.items():
+        got = paper.student_t_critical_95(df)
+        assert math.isclose(got, ref, abs_tol=1e-6), f"df={df}: got {got}, want {ref}"
+
+
+def _build_synthetic_returns(
+    n: int, *, mean: float, sd: float, seed: int
+) -> tuple[list[float], list[float]]:
+    rng = random.Random(seed)
+    rets = [max(-0.02, min(0.03, rng.gauss(mean, sd))) for _ in range(n)]
+    eq = 10_000.0
+    curve: list[float] = []
+    for r in rets:
+        eq *= 1.0 + r
+        curve.append(eq)
+    return rets, curve
+
+
+def test_e5_u2_pass_pending_fail_fast_calendar_slippage_and_warn_extend() -> None:
+    nyse_days = list(
+        calendar.expected_segment_dates(
+            "nyse_trading_days", date(2027, 2, 1), date(2027, 6, 30), frequency="daily"
+        )
+    )
+    days_63 = nyse_days[:63]
+    spec_u2 = paper.StopConditionsSpec(
+        strategy_id="u2-core",
+        universe="U2",
+        return_basis="excess_over_risk_free",
+        expected_annual_vol=0.12,
+    )
+    rets, curve = _build_synthetic_returns(63, mean=0.0008, sd=0.005, seed=7)
+    rf = [0.0001] * 63
+    cycles_6 = [
+        paper.CycleSlippageRecord(
+            cycle_id=f"U2-C{i}",
+            as_of_date=days_63[i * 10],
+            executed_notional_usd=5000.0,
+            realized_slippage_bps=1.2 + 0.1 * (i % 3),
+            budgeted_slippage_bps=3.0,
+            fill_ratio=1.0,
+        )
+        for i in range(6)
+    ]
+
+    # 1. Healthy U2 (63 NYSE days + 6 cycles + slippage CI95 < budget) -> pass.
+    v_pass = paper.evaluate_paper_e5(
+        stop_spec=spec_u2,
+        trading_dates=days_63,
+        period_net_returns=rets,
+        equity_curve=curve,
+        initial_equity_usd=10_000.0,
+        cycle_slippages=cycles_6,
+        risk_free_returns=rf,
+    )
+    assert v_pass.status == "pass"
+    assert v_pass.e5_eligible
+    assert v_pass.dual_clock_met
+    assert v_pass.layer1_engineering_passed
+    assert v_pass.layer2_slippage_passed is True
+    assert v_pass.layer3_non_collapse_passed
+
+    # 2. Dual clock unmet (62 days or 5 cycles) -> pending (never passes early).
+    v_pend = paper.evaluate_paper_e5(
+        stop_spec=spec_u2,
+        trading_dates=days_63[:62],
+        period_net_returns=rets[:62],
+        equity_curve=curve[:62],
+        initial_equity_usd=10_000.0,
+        cycle_slippages=cycles_6[:5],
+        risk_free_returns=rf[:62],
+    )
+    assert v_pend.status == "pending"
+    assert not v_pend.e5_eligible
+
+    # 3. Fail-fast during pending on reconciliation error.
+    v_fast = paper.evaluate_paper_e5(
+        stop_spec=spec_u2,
+        trading_dates=days_63[:10],
+        period_net_returns=rets[:10],
+        equity_curve=curve[:10],
+        initial_equity_usd=10_000.0,
+        cycle_slippages=cycles_6[:1],
+        risk_free_returns=rf[:10],
+        reconciliation_errors=1,
+    )
+    assert v_fast.status == "fail"
+    assert "reconciliation_errors_nonzero" in v_fast.fail_reasons
+
+    # 4. Dropping a single NYSE trading day breaks calendar continuity -> Layer 1 fail.
+    dropped_days = days_63[:20] + days_63[21:] + [nyse_days[63]]
+    v_drop = paper.evaluate_paper_e5(
+        stop_spec=spec_u2,
+        trading_dates=dropped_days,
+        period_net_returns=rets,
+        equity_curve=curve,
+        initial_equity_usd=10_000.0,
+        cycle_slippages=[
+            paper.CycleSlippageRecord(
+                cycle_id=f"U2-D{i}",
+                as_of_date=dropped_days[i * 10],
+                executed_notional_usd=5000.0,
+                realized_slippage_bps=1.0,
+                budgeted_slippage_bps=3.0,
+                fill_ratio=1.0,
+            )
+            for i in range(6)
+        ],
+        risk_free_returns=rf,
+    )
+    assert v_drop.status == "fail"
+    assert v_drop.missing_calendar_days == 1
+    assert "missing_trading_calendar_days" in v_drop.fail_reasons
+
+    # 5. Slippage mean slightly BELOW budget, but noisy variance pushes
+    # Student-t CI95 upper > 0 -> fail.
+    noisy_cycles = [
+        paper.CycleSlippageRecord(
+            cycle_id=f"U2-N{i}",
+            as_of_date=days_63[i * 10],
+            executed_notional_usd=5000.0,
+            realized_slippage_bps=val,
+            budgeted_slippage_bps=3.0,
+            fill_ratio=1.0,
+        )
+        for i, val in enumerate([0.5, 5.2, 0.4, 5.1, 0.6, 5.0])  # mean 2.8 < 3.0, high sd
+    ]
+    v_slip = paper.evaluate_paper_e5(
+        stop_spec=spec_u2,
+        trading_dates=days_63,
+        period_net_returns=rets,
+        equity_curve=curve,
+        initial_equity_usd=10_000.0,
+        cycle_slippages=noisy_cycles,
+        risk_free_returns=rf,
+    )
+    assert v_slip.status == "fail"
+    assert v_slip.layer2_slippage_passed is False
+    assert "slippage_ci95_exceeds_budget" in v_slip.fail_reasons
+
+    # 6. Zero-variance flat excess returns -> fail closed.
+    flat_rets = [0.0001] * 63
+    eq = 10_000.0
+    flat_curve = []
+    for r in flat_rets:
+        eq *= 1.0 + r
+        flat_curve.append(eq)
+    v_flat = paper.evaluate_paper_e5(
+        stop_spec=spec_u2,
+        trading_dates=days_63,
+        period_net_returns=flat_rets,
+        equity_curve=flat_curve,
+        initial_equity_usd=10_000.0,
+        cycle_slippages=cycles_6,
+        risk_free_returns=rf,
+    )
+    assert v_flat.status == "fail"
+    assert "zero_return_variance" in v_flat.fail_reasons
+
+    # 7. Missing risk_free_returns on excess_over_risk_free raises ValueError.
+    with pytest.raises(ValueError, match="risk_free_returns"):
+        paper.evaluate_paper_e5(
+            stop_spec=spec_u2,
+            trading_dates=days_63,
+            period_net_returns=rets,
+            equity_curve=curve,
+            initial_equity_usd=10_000.0,
+            cycle_slippages=cycles_6,
+            risk_free_returns=None,
+        )
+
+    # 8. Inconsistent equity_curve vs period_net_returns triggers equity_return_mismatch.
+    bad_curve = list(curve)
+    bad_curve[10] = bad_curve[10] * 1.05
+    v_mismatch = paper.evaluate_paper_e5(
+        stop_spec=spec_u2,
+        trading_dates=days_63,
+        period_net_returns=rets,
+        equity_curve=bad_curve,
+        initial_equity_usd=10_000.0,
+        cycle_slippages=cycles_6,
+        risk_free_returns=rf,
+    )
+    assert v_mismatch.status == "fail"
+    assert "equity_return_mismatch" in v_mismatch.fail_reasons
+
+
+def test_e5_u1_dual_clock_self_financing_exposure_and_warn_band() -> None:
+    days_180 = list(
+        calendar.expected_segment_dates(
+            "crypto_utc_daily", date(2027, 2, 1), date(2027, 7, 30), frequency="daily"
+        )
+    )
+    assert len(days_180) == 180
+    spec_u1 = paper.StopConditionsSpec(
+        strategy_id="u1-h0009-paper",
+        universe="U1",
+        return_basis="self_financing_long_short",
+        expected_annual_vol=0.15,
+    )
+    rets, curve = _build_synthetic_returns(180, mean=0.0005, sd=0.004, seed=19)
+    cycles_26 = [
+        paper.CycleSlippageRecord(
+            cycle_id=f"U1-W{i}",
+            as_of_date=days_180[i * 7],
+            executed_notional_usd=2000.0,
+            realized_slippage_bps=3.5 + (0.2 if i % 2 == 0 else -0.2),
+            budgeted_slippage_bps=5.0,
+            fill_ratio=0.98,
+        )
+        for i in range(26)
+    ]
+
+    v_ok = paper.evaluate_paper_e5(
+        stop_spec=spec_u1,
+        trading_dates=days_180,
+        period_net_returns=rets,
+        equity_curve=curve,
+        initial_equity_usd=10_000.0,
+        cycle_slippages=cycles_26,
+        net_exposure_ratios=[0.002] * 180,
+    )
+    assert v_ok.status == "pass"
+    assert v_ok.e5_eligible
+
+    # Net exposure > 1% violates self-financing long-short rule.
+    bad_exp = [0.002] * 180
+    bad_exp[50] = 0.03
+    v_exp = paper.evaluate_paper_e5(
+        stop_spec=spec_u1,
+        trading_dates=days_180,
+        period_net_returns=rets,
+        equity_curve=curve,
+        initial_equity_usd=10_000.0,
+        cycle_slippages=cycles_26,
+        net_exposure_ratios=bad_exp,
+    )
+    assert v_exp.status == "fail"
+    assert "self_financing_net_exposure_breach" in v_exp.fail_reasons
+
+    # Find deterministic series in (-1.645, -1.28] warn band -> warn_extend (never pass).
+    # Alternating residuals around calibrated negative mean keep t_hac in (-1.55, -1.35).
+    base_noise = [0.004 if i % 2 == 0 else -0.004 for i in range(180)]
+    warn_rets = [x - 0.00043 for x in base_noise]
+    eq = 10_000.0
+    warn_curve: list[float] = []
+    for r in warn_rets:
+        eq *= 1.0 + r
+        warn_curve.append(eq)
+    v_warn = paper.evaluate_paper_e5(
+        stop_spec=spec_u1,
+        trading_dates=days_180,
+        period_net_returns=warn_rets,
+        equity_curve=warn_curve,
+        initial_equity_usd=10_000.0,
+        cycle_slippages=cycles_26,
+        net_exposure_ratios=[0.0] * 180,
+    )
+    assert v_warn.t_hac_zero is not None
+    assert -1.645 < v_warn.t_hac_zero <= -1.28
+    assert v_warn.status == "warn_extend"
+    assert not v_warn.e5_eligible
+    assert "t_hac_warn" in v_warn.warn_reasons
+
+
+# --- 5. Append-Only Hash-Chained Store, Tampering Detection & Rule-3-Clean CLI ---
+
+
+def test_store_hash_chain_tampering_halt_latch_and_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = storage.LocalStore(tmp_path)
+    spec = paper.StopConditionsSpec(
+        strategy_id="u2-cli-test",
+        universe="U2",
+        return_basis="excess_over_risk_free",
+        expected_annual_vol=0.12,
+    )
+    spec_key, _ = paper.init_paper_session_store(
+        store,
+        spec,
+        initial_equity_usd=10_000.0,
+        accounting_mode="cash_and_holdings",
+        created_at_utc=_utc(2027, 2, 1, 0, 0),
+        code_commit=_COMMIT_40,
+    )
+    # Create-only spec refuses overwrite.
+    with pytest.raises(storage.ObjectExists):
+        paper.init_paper_session_store(
+            store,
+            spec,
+            initial_equity_usd=10_000.0,
+            accounting_mode="cash_and_holdings",
+            created_at_utc=_utc(2027, 2, 1, 0, 0),
+        )
+
+    nyse_days = list(
+        calendar.expected_segment_dates(
+            "nyse_trading_days", date(2027, 2, 1), date(2027, 6, 30), frequency="daily"
+        )
+    )[:63]
+    rets, curve = _build_synthetic_returns(63, mean=0.0009, sd=0.005, seed=31)
+    peak = 10_000.0
+    for idx, (day, ret, eq) in enumerate(zip(nyse_days, rets, curve, strict=True)):
+        peak = max(peak, eq)
+        dd = max(0.0, (peak - eq) / peak)
+        cyc = None
+        if idx % 10 == 0 and idx < 60:
+            cyc = paper.CycleSlippageRecord(
+                cycle_id=f"C-{idx // 10 + 1}",
+                as_of_date=day,
+                executed_notional_usd=4000.0,
+                realized_slippage_bps=1.1,
+                budgeted_slippage_bps=3.0,
+                fill_ratio=1.0,
+            )
+        paper.append_paper_day_record(
+            store,
+            spec.strategy_id,
+            day=day,
+            as_of_utc=datetime(day.year, day.month, day.day, 21, 0, tzinfo=UTC),
+            equity_usd=eq,
+            period_net_return=ret,
+            drawdown_pct=dd,
+            risk_free_return=0.0001,
+            rebalance_cycle=cyc,
+            code_commit=_COMMIT_40,
+        )
+
+    # CLI evaluates cleanly, writes private report, exits 0, and leaks ZERO numerical metrics.
+    rc = cli.main(
+        [
+            "paper",
+            "evaluate",
+            "--strategy",
+            spec.strategy_id,
+            "--local",
+            str(tmp_path),
+            "--code-commit",
+            _COMMIT_40,
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "状态=pass" in out
+    assert "E5 达标=是" in out
+    assert "完整数值报告已写入私有存储：derived/paper/u2-cli-test/e5-reports/" in out
+    # Rule 3: no numerical PnL/Sharpe/t_hac/slippage values printed on stdout.
+    for forbidden in ("sharpe", "t_hac", "slippage_bps", "drawdown_pct", "10000"):
+        assert forbidden not in out.lower()
+
+    # Re-evaluating appends revision `.r2.json` without overwriting base report.
+    rc2 = cli.main(
+        [
+            "paper",
+            "evaluate",
+            "--strategy",
+            spec.strategy_id,
+            "--local",
+            str(tmp_path),
+            "--code-commit",
+            _COMMIT_40,
+        ]
+    )
+    assert rc2 == 0
+    out2 = capsys.readouterr().out
+    assert ".r2.json" in out2
+
+    # Tampering one byte inside a stored daily JSON triggers PaperIntegrityError -> CLI exit 1.
+    day10_file = tmp_path / paper.paper_day_key(spec.strategy_id, nyse_days[10])
+    doc = json.loads(day10_file.read_text("utf-8"))
+    doc["period_net_return"] = 0.02
+    day10_file.write_text(json.dumps(doc), "utf-8")
+    rc_tamper = cli.main(
+        [
+            "paper",
+            "evaluate",
+            "--strategy",
+            spec.strategy_id,
+            "--local",
+            str(tmp_path),
+            "--no-write",
+        ]
+    )
+    assert rc_tamper == 1
+    assert "SHA-256 哈希校验失败" in capsys.readouterr().out
+
+    # Test irreversible halt refusal on append in a fresh strategy store.
+    spec_h = paper.StopConditionsSpec(
+        strategy_id="u2-halted-test",
+        universe="U2",
+        return_basis="excess_over_risk_free",
+        expected_annual_vol=0.12,
+    )
+    paper.init_paper_session_store(
+        store,
+        spec_h,
+        initial_equity_usd=10_000.0,
+        accounting_mode="cash_and_holdings",
+        created_at_utc=_utc(2027, 2, 1, 0, 0),
+    )
+    paper.append_paper_day_record(
+        store,
+        spec_h.strategy_id,
+        day=nyse_days[0],
+        as_of_utc=datetime(
+            nyse_days[0].year, nyse_days[0].month, nyse_days[0].day, 21, 0, tzinfo=UTC
+        ),
+        equity_usd=9_400.0,
+        period_net_return=-0.06,
+        drawdown_pct=0.06,
+        risk_free_return=0.0001,
+        halted=True,
+        halt_reasons=("daily_loss_breach",),
+    )
+    with pytest.raises(RuntimeError, match="不可逆硬停机"):
+        paper.append_paper_day_record(
+            store,
+            spec_h.strategy_id,
+            day=nyse_days[1],
+            as_of_utc=datetime(
+                nyse_days[1].year, nyse_days[1].month, nyse_days[1].day, 21, 0, tzinfo=UTC
+            ),
+            equity_usd=9_500.0,
+            period_net_return=0.0106383,
+            drawdown_pct=0.05,
+            risk_free_return=0.0001,
+        )
+    rc_fail = cli.main(
+        [
+            "paper",
+            "evaluate",
+            "--strategy",
+            spec_h.strategy_id,
+            "--local",
+            str(tmp_path),
+            "--no-write",
+        ]
+    )
+    assert rc_fail == 2
+    assert "状态=fail" in capsys.readouterr().out
+    assert store.exists(spec_key)
+
+
+def test_self_audit_adversarial_edge_cases(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. Unsorted fill_time inside PaperPortfolio.step_period raises ValueError.
+    port = paper.PaperPortfolio(
+        initial_cash_usd=10_000.0,
+        start_time_utc=_utc(2027, 2, 1, 0, 0),
+        accounting_mode="cash_and_holdings",
+    )
+    f_late = paper.FillEvent(
+        intent_id="late",
+        symbol="SPY",
+        side="buy",
+        execution_style="market",
+        fill_time=_utc(2027, 2, 1, 15, 0),
+        quantity=10.0,
+        fill_price=100.0,
+        reference_price=100.0,
+        notional_usd=1000.0,
+        reference_notional_usd=1000.0,
+        fee_usd=0.35,
+        slippage_bps=0.0,
+    )
+    f_early = paper.FillEvent(
+        intent_id="early",
+        symbol="SPY",
+        side="buy",
+        execution_style="market",
+        fill_time=_utc(2027, 2, 1, 14, 0),
+        quantity=10.0,
+        fill_price=100.0,
+        reference_price=100.0,
+        notional_usd=1000.0,
+        reference_notional_usd=1000.0,
+        fee_usd=0.35,
+        slippage_bps=0.0,
+    )
+    with pytest.raises(ValueError, match="时间非降序"):
+        port.step_period(
+            as_of_utc=_utc(2027, 2, 2, 0, 0),
+            fills=[f_late, f_early],
+            mark_prices={"SPY": 100.0},
+        )
+
+    # 2. Constant negative excess return triggers hard stop in StopMonitor & E5,
+    #    while flat 0 excess return (risk-off T-bills) during pending stays pending.
+    nyse_25 = list(
+        calendar.expected_segment_dates(
+            "nyse_trading_days", date(2027, 2, 1), date(2027, 3, 31), frequency="daily"
+        )
+    )[:25]
+    spec = paper.StopConditionsSpec(
+        strategy_id="u2-flat-edge",
+        universe="U2",
+        return_basis="excess_over_risk_free",
+        expected_annual_vol=0.12,
+    )
+    mon_bleed = paper.StopMonitor(spec)
+    last_chk = None
+    for d in nyse_25:
+        last_chk = mon_bleed.check_step(
+            as_of_utc=datetime(d.year, d.month, d.day, 21, 0, tzinfo=UTC),
+            period_net_return=-0.002,
+            period_excess_return=-0.002,
+            drawdown_pct=0.04,
+        )
+    assert last_chk is not None and last_chk.halted
+    assert "constant_negative_return" in last_chk.hard_stop_reasons
+
+    # Risk-off T-bills (0 excess return) during pending -> NOT falsely halted or failed.
+    eq = 10_000.0
+    rf_curve: list[float] = []
+    for _ in nyse_25:
+        eq *= 1.0001
+        rf_curve.append(eq)
+    v_cash = paper.evaluate_paper_e5(
+        stop_spec=spec,
+        trading_dates=nyse_25,
+        period_net_returns=[0.0001] * 25,
+        equity_curve=rf_curve,
+        initial_equity_usd=10_000.0,
+        cycle_slippages=[],
+        risk_free_returns=[0.0001] * 25,
+    )
+    assert v_cash.status == "pending"
+
+    # 3. Multiple rebalance_cycles on one day + CLI pending exit code 3.
+    store = storage.LocalStore(tmp_path)
+    paper.init_paper_session_store(
+        store,
+        spec,
+        initial_equity_usd=10_000.0,
+        accounting_mode="cash_and_holdings",
+        created_at_utc=_utc(2027, 2, 1, 0, 0),
+    )
+    c_a = paper.CycleSlippageRecord(
+        cycle_id="C-A",
+        as_of_date=nyse_25[0],
+        executed_notional_usd=1000.0,
+        realized_slippage_bps=1.0,
+        budgeted_slippage_bps=3.0,
+        fill_ratio=1.0,
+    )
+    c_b = paper.CycleSlippageRecord(
+        cycle_id="C-B",
+        as_of_date=nyse_25[0],
+        executed_notional_usd=1500.0,
+        realized_slippage_bps=1.5,
+        budgeted_slippage_bps=3.0,
+        fill_ratio=1.0,
+    )
+    paper.append_paper_day_record(
+        store,
+        spec.strategy_id,
+        day=nyse_25[0],
+        as_of_utc=datetime(nyse_25[0].year, nyse_25[0].month, nyse_25[0].day, 21, 0, tzinfo=UTC),
+        equity_usd=10_001.0,
+        period_net_return=0.0001,
+        drawdown_pct=0.0,
+        risk_free_return=0.0001,
+        rebalance_cycles=(c_a, c_b),
+    )
+    rc_pend = cli.main(
+        [
+            "paper",
+            "evaluate",
+            "--strategy",
+            spec.strategy_id,
+            "--local",
+            str(tmp_path),
+            "--no-write",
+        ]
+    )
+    assert rc_pend == 3
+    out_pend = capsys.readouterr().out
+    assert "状态=pending" in out_pend
+    assert "2/6 次调仓" in out_pend
+
+    # 4. Forged post-halt record with recomputed valid SHA-256 hash chain is rejected.
+    spec_post = paper.StopConditionsSpec(
+        strategy_id="u2-post-halt-forge",
+        universe="U2",
+        return_basis="excess_over_risk_free",
+        expected_annual_vol=0.12,
+    )
+    paper.init_paper_session_store(
+        store,
+        spec_post,
+        initial_equity_usd=10_000.0,
+        accounting_mode="cash_and_holdings",
+        created_at_utc=_utc(2027, 2, 1, 0, 0),
+    )
+    _, h1 = paper.append_paper_day_record(
+        store,
+        spec_post.strategy_id,
+        day=nyse_25[0],
+        as_of_utc=datetime(nyse_25[0].year, nyse_25[0].month, nyse_25[0].day, 21, 0, tzinfo=UTC),
+        equity_usd=9_400.0,
+        period_net_return=-0.06,
+        drawdown_pct=0.06,
+        risk_free_return=0.0001,
+        halted=True,
+        halt_reasons=("daily_loss_breach",),
+    )
+    forged_body: dict[str, object] = {
+        "schema_version": paper.PAPER_SCHEMA_VERSION,
+        "seq": 2,
+        "strategy_id": spec_post.strategy_id,
+        "day": nyse_25[1].isoformat(),
+        "as_of_utc": datetime(
+            nyse_25[1].year, nyse_25[1].month, nyse_25[1].day, 21, 0, tzinfo=UTC
+        ).isoformat(),
+        "stop_spec_sha256": spec_post.spec_sha256(),
+        "code_commit": "",
+        "prev_sha256": h1,
+        "equity_usd": 9_500.0,
+        "period_net_return": 100.0 / 9_400.0,
+        "risk_free_return": 0.0001,
+        "net_exposure_ratio": None,
+        "drawdown_pct": 0.05,
+        "reconciliation_errors": 0,
+        "runtime_errors": 0,
+        "data_gap": False,
+        "halted": False,
+        "halt_reasons": [],
+        "rebalance_cycles": [],
+    }
+    import hashlib
+
+    raw_forged = json.dumps(
+        forged_body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    forged_doc = dict(forged_body)
+    forged_doc["record_sha256"] = hashlib.sha256(raw_forged).hexdigest()
+    store.put(
+        paper.paper_day_key(spec_post.strategy_id, nyse_25[1]),
+        json.dumps(forged_doc, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+    )
+    with pytest.raises(paper.PaperIntegrityError, match="不可逆硬停机之后"):
+        paper.load_paper_session(store, spec_post.strategy_id)
