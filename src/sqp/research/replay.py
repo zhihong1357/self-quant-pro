@@ -168,6 +168,7 @@ def prepare_adjudication_inputs(
     store: Store,
     universe_card: dict,
     segment: str,
+    hypothesis_card: dict | None = None,
 ) -> PreparedAdjudication:
     """Validate study `Outcome.adjudication` and compute runner-side excess returns (Gate E3)."""
     if type(adjudication_raw) is not dict:
@@ -208,11 +209,20 @@ def prepare_adjudication_inputs(
 
     cal_id = calendar.parse_universe_calendar(universe_card)
     ppy = calendar.canonical_periods_per_year(cal_id, freq)
-    segments = universe_card.get("segments") or {}
-    seg_def = segments.get(segment) or {}
-    seg_start = seg_def.get("start")
-    if type(seg_start) is not date:
-        raise ValueError(f"研究宇宙缺少合法分段起点 segments.{segment}.start")
+    if segment == "forward":
+        if not isinstance(hypothesis_card, dict):
+            raise ValueError("前向分段准备裁决输入必须提供假说卡 hypothesis_card（决策 0058）")
+        seg_start = (hypothesis_card.get("registration") or {}).get("planned_forward_start_date")
+        if type(seg_start) is not date:
+            raise ValueError(
+                "前向假说卡缺少合法的 registration.planned_forward_start_date（决策 0058）"
+            )
+    else:
+        segments = universe_card.get("segments") or {}
+        seg_def = segments.get(segment) or {}
+        seg_start = seg_def.get("start")
+        if type(seg_start) is not date:
+            raise ValueError(f"研究宇宙缺少合法分段起点 segments.{segment}.start")
 
     dates = _parse_iso_dates(adjudication_raw.get("return_dates"))
     n = len(dates)
@@ -467,10 +477,15 @@ def load_store_peers_for_adjudication(
     universe: str,
     segment: str,
     candidate_len: int,
+    candidate_dates_sha256: str | None = None,
     replay_adjudicated_at: str | None = None,
     replay_included_peers: set[str] | None = None,
 ) -> tuple[list[list[float]], int, list[str]]:
     """Load and SHA-256-verify all prior same-(universe, segment) peer series from `store` (E2)."""
+    if segment == "forward" and candidate_dates_sha256 is None:
+        raise ValueError(
+            "前向分段加载同族序列必须提供 candidate_dates_sha256（门禁 E2，决策 0058）"
+        )
     ledger_text = (repo_root / trials.TRIALS).read_text(encoding="utf-8")
     if broken := ledger.verify(ledger_text):
         raise ValueError("试验账本哈希链损坏：" + "；".join(broken))
@@ -546,7 +561,10 @@ def load_store_peers_for_adjudication(
             p_intra_vals.append(arm_vals)
 
         included_ids.append(item.id)
-        if len(p_vals) == candidate_len:
+        same_window = (
+            segment != "forward" or comp.get("return_dates_sha256") == candidate_dates_sha256
+        )
+        if len(p_vals) == candidate_len and same_window:
             peers.append(p_vals)
             peers.extend(p_intra_vals)
         else:
@@ -654,7 +672,14 @@ def _recompute_in_current_process(store: Store, tid: str) -> bytes:
         )
         cal_id = calendar.parse_universe_calendar(ucard)
         rf_cfg = calendar.parse_universe_risk_free(ucard)
-        seg_start = ucard["segments"][segment]["start"]
+        if segment == "forward":
+            seg_start = (hcard.get("registration") or {}).get("planned_forward_start_date")
+            if type(seg_start) is not date:
+                raise ReplayMismatchError(
+                    "前向假说卡缺少合法的 registration.planned_forward_start_date（决策 0058）"
+                )
+        else:
+            seg_start = ucard["segments"][segment]["start"]
         rec_rf_parts = rdoc.get("rf_part_hashes")
         pinned_keys: list[str] | None = None
         if rec_rf_parts is not None:
@@ -721,6 +746,7 @@ def _recompute_in_current_process(store: Store, tid: str) -> bytes:
         universe=universe,
         segment=segment,
         candidate_len=n,
+        candidate_dates_sha256=actual_dates_sha,
         replay_adjudicated_at=replay_adj_at,
         replay_included_peers=replay_inc,
     )
@@ -748,7 +774,8 @@ def _recompute_in_current_process(store: Store, tid: str) -> bytes:
             ):
                 raise ReplayMismatchError(f"第 {idx} 臂重算超额收益与 returns.json 不一致")
 
-    # Verify runner-side CSCV PBO floor & S1 clone tripwire for multi-arm cards (Decision 0044).
+    # Verify runner-side CSCV PBO floor & S1 clone tripwire for multi-arm / cross-peer cards
+    # (Decision 0044, Decision 0058).
     if intra_peers:
         _reject_near_clone_intra_peers(vals, intra_peers, exc_cls=ReplayMismatchError)
         if n >= 16:
@@ -757,6 +784,13 @@ def _recompute_in_current_process(store: Store, tid: str) -> bytes:
                 raise ReplayMismatchError(
                     f"多臂试验记录的 PBO ({pbo_val!r}) 低于运行器 CSCV 实算下限 ({runner_pbo:.4f})"
                 )
+    if cross_peers and n >= 16:
+        runner_cross_pbo = calibration.compute_pbo_cscv([vals, *cross_peers, *intra_peers]).pbo
+        if pbo_val is None or pbo_val < runner_cross_pbo - 1e-12:
+            raise ReplayMismatchError(
+                f"同窗多试验记录的 PBO ({pbo_val!r}) "
+                f"低于运行器 CSCV 实算下限 ({runner_cross_pbo:.4f})"
+            )
 
     # Determine missing intra-card trials if current card has tests > 1.
     curr_tests = int(curr_card.record.get("tests", 1))

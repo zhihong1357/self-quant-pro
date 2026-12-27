@@ -69,9 +69,9 @@ U1 的边界继承自第二代：探索 2019-12-01 至 2024-01-31，确认 2024-
 | 成本加倍 | 仍为正 | 必检（倍率不低于规程与假说卡中的较高者） |
 | 去掉收益最好的 2 期 | 仍为正 | 按评估频率去掉收益最好的 2 期后，累计收益仍须为正；若某类策略确须按笔检验须另立定义并补做校准 |
 | 参数扰动 | 上下 20% 内符号不变 | 必检，结论不依赖某个精确的参数值 |
-| 分段与交易日历（[决策 0043](decisions/0043-gate-e-runner-binding-and-replay.md)） | 4 个等长子时期至少 3 个为正；≥ 52 期且**逐日/逐期精确等于冻结交易日历** | 防单波行情暴利与删日子挑样本（门禁 E1，零缺口零首尾松弛）；前向裁决在决策 0030 计划长度与单次锁落地前暂闭（决策 0039） |
+| 分段与交易日历（[决策 0043](decisions/0043-gate-e-runner-binding-and-replay.md)、[决策 0058](decisions/0058-forward-adjudication-g6-length-and-global-tooling.md)） | 4 个等长子时期至少 3 个为正；≥ 52 期且**逐日/逐期精确等于冻结交易日历** | 防单波行情暴利与删日子挑样本（门禁 E1，零缺口零首尾松弛）；前向裁决（`segment = "forward"`）已由[决策 0058](decisions/0058-forward-adjudication-g6-length-and-global-tooling.md)正式解锁：采用双低频 `max(Bartlett, EWC(12), EWC(6))`、按档自动升档（`M=1 → 2.20`、`M=2..3 → 2.85`、`M≥4 → 3.00`）、事前预锁窗口（不少于 1 年，月频不少于 52 期）、`PointInTime` 窗口上界与单次不可逆锁 |
 
-上述阈值与运行器绑定已通过 G3 5,000 轮校准、[决策 0039](decisions/0039-verdict-hardening-and-lrr-guard.md)、[决策 0041](decisions/0041-gate-d-ewc-variance-floor.md)（门禁 D）与[决策 0043](decisions/0043-gate-e-runner-binding-and-replay.md)（门禁 E）全部冻结：受保护普通分段（确认/金库）一律由 `run.py` 强制调用唯一生产裁决入口 `adjudicate_protocol`（严禁研究代码自报判定），留存完整 `returns.json`、`verdict.json` 及全部输入内容哈希，并支持 `sqp trial replay <T>` 在干净独立子进程中按记录提交号逐字节重放验真；公开假说卡状态升至 `confirmed` 时由 `sqp check` 强检完整非数值 `[adjudication]` 指纹记录。后续改动 `config/protocol.toml` 或宇宙卡冻结字段必须附新决策记录。
+上述阈值与运行器绑定已通过 G3 5,000 轮校准、[决策 0039](decisions/0039-verdict-hardening-and-lrr-guard.md)、[决策 0041](decisions/0041-gate-d-ewc-variance-floor.md)（门禁 D）、[决策 0043](decisions/0043-gate-e-runner-binding-and-replay.md)（门禁 E）与[决策 0058](decisions/0058-forward-adjudication-g6-length-and-global-tooling.md)全部冻结：受保护普通分段（确认/金库/前向）一律由 `run.py` 强制调用唯一生产裁决入口 `adjudicate_protocol`（严禁研究代码自报判定），留存完整 `returns.json`、`verdict.json` 及全部输入内容哈希，并支持 `sqp trial replay <T>` 在干净独立子进程中按记录提交号逐字节重放验真；公开假说卡状态升至 `confirmed` 时由 `sqp check` 强检完整非数值 `[adjudication]` 指纹记录。后续改动 `config/protocol.toml` 或宇宙卡冻结字段必须附新决策记录。
 
 ## 6. 试验记账
 

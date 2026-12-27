@@ -919,3 +919,56 @@ def test_protocol_toml_g3_freeze_complete_and_wired() -> None:
         min_winning_fraction=reg["min_winning_fraction"],
         min_eligible_regimes=reg["min_eligible_regimes"],
     ).passed
+
+
+def test_evaluate_return_series_extra_ewc_nus() -> None:
+    # Default extra_ewc_nus=() leaves historical Gate D output completely unchanged.
+    rng = random.Random(20261224)
+    n = 252
+    # Construct slow-drift series where EWC(6) exceeds EWC(12) and Bartlett LRR.
+    vals = []
+    x = 0.0
+    for _ in range(n):
+        x = 0.92 * x + rng.gauss(0.0, 0.01)
+        vals.append(0.001 + x)
+
+    base = calibration.evaluate_return_series(
+        vals, periods_per_year=252.0, trials=1, drop_best_periods=2, ewc_nu=12
+    )
+    assert base.ewc_short_long_run_ratio is None
+
+    dual = calibration.evaluate_return_series(
+        vals,
+        periods_per_year=252.0,
+        trials=1,
+        drop_best_periods=2,
+        ewc_nu=12,
+        extra_ewc_nus=(6,),
+    )
+    assert dual.ewc_short_long_run_ratio is not None
+    assert dual.ewc_long_run_ratio is not None
+    expected_ewc6 = engine.ewc_long_run_ratio(vals, 6)
+    assert dual.ewc_short_long_run_ratio == pytest.approx(expected_ewc6)
+    assert dual.autocorrelation_factor == pytest.approx(
+        max(base.bartlett_long_run_ratio, dual.ewc_long_run_ratio, expected_ewc6)
+    )
+    assert dual.autocorrelation_factor >= base.autocorrelation_factor
+    assert abs(dual.t_stat_hac) <= abs(base.t_stat_hac) + 1e-12
+    assert dual.ewc_long_run_ratio == pytest.approx(base.ewc_long_run_ratio)
+
+    # Degenerate constant series populates ewc_short_long_run_ratio = 1.0 when requested.
+    flat = calibration.evaluate_return_series(
+        [0.0] * 60, periods_per_year=252.0, trials=1, ewc_nu=12, extra_ewc_nus=(6,)
+    )
+    assert flat.ewc_short_long_run_ratio == pytest.approx(1.0)
+
+    # Invalid extra_ewc_nus fail closed.
+    for bad in ((0,), (-2,), (True,), "6"):
+        with pytest.raises(ValueError, match="extra_ewc_nus"):
+            calibration.evaluate_return_series(
+                vals,
+                periods_per_year=252.0,
+                trials=1,
+                ewc_nu=12,
+                extra_ewc_nus=bad,  # type: ignore[arg-type]
+            )

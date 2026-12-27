@@ -64,7 +64,7 @@
 - **时间**：2026-12-02 启动（时间盒 3 周，至 2026-12-23），2026-12-07 按模型 B 第 25 轮建议的“改良版路径 2”提前 16 天验收并如实登记全部局限。
 - **从 G3 附带生效的三项硬条件与新增门禁（全部关闭）**：
   1. **条件 A & C**（[决策 0039](decisions/0039-verdict-hardening-and-lrr-guard.md)）、**条件 B**（[决策 0040](decisions/0040-u2-12-slot-membership-freeze.md)）、**门禁 D**（[决策 0041](decisions/0041-gate-d-ewc-variance-floor.md)）、**门禁 B′**（[决策 0042](decisions/0042-u2-slot-historical-names-and-b-prime.md)）、**门禁 E**（[决策 0043](decisions/0043-gate-e-runner-binding-and-replay.md)）均已合入 `main` 并经独立复审签字。
-- **从 G2 移过来的**（[决策 0030](decisions/0030-h0009-waits-for-the-model.md)）：信号准入规则已冻结落地（[决策 0044](decisions/0044-g4-unified-model-costs-capacity-and-admission.md)、[决策 0045](decisions/0045-g4-mandatory-rf-for-admission-and-gate-e.md)）；前向裁决继续暂闭，待专门前向门槛纯噪声校准决策解锁。
+- **从 G2 移过来的**（[决策 0030](decisions/0030-h0009-waits-for-the-model.md)）：信号准入规则已冻结落地（[决策 0044](decisions/0044-g4-unified-model-costs-capacity-and-admission.md)、[决策 0045](decisions/0045-g4-mandatory-rf-for-admission-and-gate-e.md)）；前向裁决在 G4 验收时暂闭，随后已由[决策 0058](decisions/0058-forward-adjudication-g6-length-and-global-tooling.md)经纯噪声校准正式解锁。
 - **交付与验收现状（如实记录三点，见[决策 0047](decisions/0047-g4-accepted.md)）**：
   1. **机制全部完成**：统一组合模型、双端成本/税/容量曲线引擎、信号准入闸门、多源 PIT 与同源无风险利率 IPC 全部落地；
   2. **U1（`H-0009`）**：`T-0008` 完成预承诺池准入并产出真实固定本金容量曲线，但在冻结零违规容忍度下因历史下架/停牌合约零成交额离场导致自动化地标输出“无”（不重跑、不改容忍度，改为以[决策 0046](decisions/0046-u1-delisting-risk-control-and-g5-spread-measurement.md) 把每日退市风控与盘口实测列为 G5 硬前置）；
@@ -76,7 +76,7 @@
 - **启动硬前置（[决策 0046](decisions/0046-u1-delisting-risk-control-and-g5-spread-measurement.md)）**：
   1. **每日退市/低流动性提前清仓风控**：每日检查 U1 持仓状态与滞后成交额，满足下架/状态异常或流动性枯竭条件即在下一个可交易时点提前清仓；前向裁决仍以冻结 `T-0006` 原版为准，风控可执行版并列列示；
   2. **合规实测盘口价差与深度**：由谷歌云东京区（`asia-northeast1`，沿用[决策 0027](decisions/0027-api-recording-in-tokyo.md)，零绕过地区限制）在计划调仓与提前清仓时点采集公开只读 `bookTicker`/`depth`，辅以 `data.binance.vision` `bookDepth` 归档核验；
-  3. **暂停 Binance 实盘 G6/G7 工程**：在确认合规交易渠道并另立决策前，绝不为 Binance 实盘投入 G6/G7 下单工程。
+  3. **暂停 Binance 实盘 G6/G7 工程**：在确认合规交易渠道并另立决策前，绝不为 Binance 实盘投入 G6/G7 下单工程（[决策 0058](decisions/0058-forward-adjudication-g6-length-and-global-tooling.md)第 3 条明确：公开数据零真钱通用 G6 模拟盘基础设施不暂停，仅 G7 实盘下单继续暂停）。
 - **交付**：谷歌云东京区每日定时影子作业（取数、跑模型、盘口实测、写入只增前向账本与私有桶预测）；经 GitHub Actions `production` 环境审批部署（规则 10）。
 - **验收**：连续 30 天无人工干预；盘口价差与风控日志完整；月花费在 10 美元上限之内。
 - **E4 的前向数据从这里开始积累（`H-0009` 前向时钟已于 2026-12-01 启动）。**

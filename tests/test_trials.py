@@ -456,14 +456,36 @@ def test_a_card_that_cannot_run_is_refused_without_blocking_the_rest(repo, lake,
 # --- found by the independent review of PR #17 -------------------------------
 
 
-def test_a_forward_card_cannot_read_the_confirmation_segment(repo, lake, studies):
-    # Gate E4 / M2 (Decisions 0039 & 0043): forward standard cards fail closed before starting
-    # until Decision 0030 forward rules land (leaving started.json & confirmation untouched).
+def test_a_forward_card_cannot_read_the_confirmation_segment(repo, lake, studies, monkeypatch):
+    # Decision 0058: un-prelocked forward cards fail closed cleanly before starting.
     register(repo, trial(hypothesis="H-0004", segment="forward", params={"mode": "confirmation"}))
-    with pytest.raises(run.TrialRefused, match="前向裁决规则尚未由决策定义"):
+    with pytest.raises(run.TrialRefused, match="planned_forward_start_date"):
         run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert not lake.exists(run.started_key("T-0001"))
     assert not lake.exists("ledger/confirmations/U1/H-0004.json")
+    assert not lake.exists("ledger/forwards/U1/H-0004.json")
+
+    # Even with a valid pre-locked window and elapsed end date, PointInTime blocks confirmation.
+    prelocked = card_text("H-0006", universe="U1", registered=True).replace(
+        'segments = ["confirmation"]',
+        'segments = ["confirmation", "forward"]\n'
+        "planned_forward_start_date = 2026-11-25\n"
+        "planned_forward_end_date = 2027-11-25",
+    )
+    (repo / "registry/hypotheses/H-0006.toml").write_text(prelocked, encoding="utf-8")
+    _merge(repo)
+    register(repo, trial(hypothesis="H-0006", segment="forward", params={"mode": "confirmation"}))
+    real_dt = run.datetime
+
+    class _AfterWindowDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return real_dt(2027, 11, 26, 1, 0, tzinfo=tz or UTC)
+
+    monkeypatch.setattr(run, "datetime", _AfterWindowDT)
+    with pytest.raises(AccessRefused, match="只登记了"):
+        run.run_trial(repo, lake, "T-0002", package=studies, isolation="subprocess")
+    assert not lake.exists("ledger/confirmations/U1/H-0006.json")
 
 
 def test_a_confirmation_card_cannot_read_forward_data(repo, lake, studies):
@@ -472,11 +494,36 @@ def test_a_confirmation_card_cannot_read_forward_data(repo, lake, studies):
         run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
 
 
-def test_a_forward_card_is_refused_until_decision_0030(repo, lake, studies):
+def test_a_forward_card_requires_prelocked_elapsed_window_and_is_single_shot(repo, lake, studies):
+    # Un-prelocked forward card refused cleanly before started.json / forward lock.
     register(repo, trial(hypothesis="H-0004", segment="forward", params={"mode": "forward"}))
-    with pytest.raises(run.TrialRefused, match="前向裁决规则尚未由决策定义"):
+    with pytest.raises(run.TrialRefused, match="planned_forward_start_date"):
         run.run_trial(repo, lake, "T-0001", package=studies, isolation="subprocess")
     assert not lake.exists(run.started_key("T-0001"))
+    assert not lake.exists("ledger/forwards/U1/H-0004.json")
+
+    # Properly pre-locked forward card whose planned_forward_end_date is in the future MUST fail
+    # closed before starting (anti-peeking / no early graduation, Decision 0058).
+    future_card = card_text("H-0007", universe="U1", registered=True).replace(
+        'segments = ["confirmation"]',
+        'segments = ["forward"]\n'
+        "planned_forward_start_date = 2026-11-25\n"
+        "planned_forward_end_date = 2027-11-25",
+    )
+    (repo / "registry/hypotheses/H-0007.toml").write_text(future_card, encoding="utf-8")
+    _merge(repo)
+    register(repo, trial(hypothesis="H-0007", segment="forward", params={"mode": "forward"}))
+    with pytest.raises(run.TrialRefused, match="尚未完整结束"):
+        run.run_trial(repo, lake, "T-0002", package=studies, isolation="subprocess")
+    assert not lake.exists(run.started_key("T-0002"))
+    assert not lake.exists("ledger/forwards/U1/H-0007.json")
+
+    # Duplicate forward trial card for same hypothesis rejected by trials.problems.
+    dup_text = ledger_text(
+        trial(hypothesis="H-0007", segment="forward"),
+        trial(hypothesis="H-0007", segment="forward"),
+    )
+    assert any("已经有前向检验" in msg for msg in trials.problems(dup_text, lambda p: None))
 
 
 def test_a_card_for_a_rejected_hypothesis_is_refused_before_any_marker(repo, lake, studies):

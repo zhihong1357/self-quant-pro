@@ -63,8 +63,8 @@
 1. **第 16 天演练（已完成，2026-12-24，Actions 运行 `51561620906`）**：
    - 参数：`mode=rehearsal`、`start_date=2026-12-08`、`end_date=2026-12-23`、`expected_commit=5b096e3758682eec22621e642474e80f69dc6fd3`、对账日期留空。
    - 结果：全绿通过（CLI 退出码 `3`，不作正式结算；N16 机检 16 天零缺日且全部来自 `815d69d`；硬错误 `0`、缺归档 `0`、已下架跳过 `7`、三档外生流动性分组与双数据源全过、单合约不通过 `0`；报告隔离写入 `derived/shadow/u1-h0009/rehearsal/`）。
-2. **演练通过后登记唯一结算提交号（PR #63 进行中，2026-12-24）**：
-   - PR #63 仅向 `registry/ledger/approvals.jsonl` 追加 `seq = 3`（`type = "g5_settlement_commit"`，`commit = "5b096e3758682eec22621e642474e80f69dc6fd3"`，`rehearsal_run_id = "51561620906"`），独立复核签字后以 `Create a merge commit` 合并进 `main`（合并后 `mode=formal` 解锁）。
+2. **演练通过后登记唯一结算提交号（已完成，2026-12-24，PR #63 合并提交 `323ceeaeaeee64a1ef50994e2da7b4abe29f6f7f`）**：
+   - 已向 `registry/ledger/approvals.jsonl` 追加 `seq = 3`（`type = "g5_settlement_commit"`，`commit = "5b096e3758682eec22621e642474e80f69dc6fd3"`，`rehearsal_run_id = "51561620906"`），独立复核签字后已以 `Create a merge commit` 合并进 `main`，`mode=formal` 已解锁。
 3. **第一阶段临时结算（约 2027-01-07/08，先确认 2027-01-05 的 `data-sync` 是绿勾）**：
    - `mode` 选 `formal`
    - `start_date` 填 `2026-12-08`，`end_date` 填 `2027-01-06`

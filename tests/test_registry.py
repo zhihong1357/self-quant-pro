@@ -122,3 +122,151 @@ def test_hypotheses_cannot_be_deleted(sandbox):
     base = sandbox.commit()
     sandbox.remove(CARD)
     assert "no-delete" in sandbox.rules(base)
+
+
+def test_forward_only_card_threshold_and_window_rules(sandbox):
+    fwd_universe = (
+        UNIVERSE
+        + """
+[calendar]
+id = "crypto_utc_daily"
+
+[risk_free]
+series_id = "us_treasury_3m_cmt"
+dataset = "datasets/us-treasury/ust-par-yield-curve/v1"
+column = "3 Mo"
+day_count = 365.0
+max_staleness_days = 10
+"""
+    )
+    sandbox.write("registry/universes/U9.toml", fwd_universe)
+    fwd_card = (
+        DRAFT.replace('status = "draft"', 'status = "registered"')
+        + """
+[registration]
+registered_at = 2022-01-01
+segments = ["forward"]
+planned_forward_start_date = 2022-01-01
+planned_forward_end_date = 2023-01-01
+min_effect_sharpe = 1.5
+test_plan = "纯前向冻结方案"
+literature_exposure = "无暴露"
+
+[thresholds]
+t_stat = 2.20
+deflated_sharpe = 0.95
+pbo = 0.10
+cost_multiplier = 2.0
+"""
+    )
+    sandbox.write(CARD, fwd_card)
+    assert sandbox.rules() == set()
+
+    # Too low (< 2.20) rejected even on forward-only.
+    sandbox.write(CARD, fwd_card.replace("t_stat = 2.20", "t_stat = 2.19"))
+    assert "hypothesis-schema" in sandbox.rules()
+
+    # Missing pre-locked window rejected on forward-only.
+    no_win = fwd_card.replace("planned_forward_start_date = 2022-01-01\n", "").replace(
+        "planned_forward_end_date = 2023-01-01\n", ""
+    )
+    sandbox.write(CARD, no_win)
+    assert "hypothesis-schema" in sandbox.rules()
+
+    # Mixed segments ["confirmation", "forward"] MUST NOT use t_stat = 2.20.
+    sandbox.write(
+        CARD, fwd_card.replace('segments = ["forward"]', 'segments = ["confirmation", "forward"]')
+    )
+    assert "hypothesis-schema" in sandbox.rules()
+
+    # Short window (< 365 crypto daily days) rejected.
+    sandbox.write(
+        CARD,
+        fwd_card.replace(
+            "planned_forward_end_date = 2023-01-01", "planned_forward_end_date = 2022-06-01"
+        ),
+    )
+    assert "hypothesis-schema" in sandbox.rules()
+
+    # Hindsight registration (registered_at > start) rejected without allowlist.
+    sandbox.write(
+        CARD, fwd_card.replace("registered_at = 2022-01-01", "registered_at = 2022-01-02")
+    )
+    assert "hypothesis-schema" in sandbox.rules()
+
+    # Retired blind-replication card with confirmation+vault+forward and t_stat=3.0 keeps passing.
+    retired_blind = REGISTERED.replace('status = "registered"', 'status = "retired"').replace(
+        'segments = ["confirmation"]', 'segments = ["confirmation", "vault", "forward"]'
+    )
+    sandbox.write(CARD, retired_blind)
+    assert sandbox.rules() == set()
+
+    # P2-1: Non-retired mixed-segment card with "forward" MUST declare planned_forward_* window
+    # (prevents Rule-7 permanent deadlock after merge).
+    mixed_no_win = REGISTERED.replace(
+        'segments = ["confirmation"]', 'segments = ["confirmation", "forward"]'
+    )
+    sandbox.write(CARD, mixed_no_win)
+    assert "hypothesis-schema" in sandbox.rules()
+
+    # P2-2: planned_evaluation_frequency = "monthly" requires >= 52 calendar months at registration.
+    short_monthly = fwd_card.replace(
+        "planned_forward_end_date = 2023-01-01",
+        'planned_forward_end_date = 2023-12-31\nplanned_evaluation_frequency = "monthly"',
+    )
+    sandbox.write(CARD, short_monthly)
+    assert "hypothesis-schema" in sandbox.rules()
+
+    long_monthly = fwd_card.replace(
+        "planned_forward_end_date = 2023-01-01",
+        'planned_forward_end_date = 2026-12-31\nplanned_evaluation_frequency = "monthly"',
+    )
+    sandbox.write(CARD, long_monthly)
+    assert sandbox.rules() == set()
+
+    bad_freq = fwd_card.replace(
+        "planned_forward_end_date = 2023-01-01",
+        'planned_forward_end_date = 2023-01-01\nplanned_evaluation_frequency = "hourly"',
+    )
+    sandbox.write(CARD, bad_freq)
+    assert "hypothesis-schema" in sandbox.rules()
+
+    # P1-2: Precommitted clock H-0009 registered after max_registered_at (2027-02-28) is rejected.
+    h9_path = "registry/hypotheses/H-0009.toml"
+    sandbox.remove(CARD)
+    h9_base = (
+        DRAFT.replace('id = "H-0001"', 'id = "H-0009"').replace(
+            'status = "draft"', 'status = "registered"'
+        )
+        + """
+[registration]
+registered_at = 2027-02-28
+segments = ["forward"]
+planned_forward_start_date = 2026-12-01
+planned_forward_end_date = 2027-11-30
+precommitted_clock_decision = "0030"
+min_effect_sharpe = 1.0
+test_plan = "H-0009 precommitted"
+literature_exposure = "无暴露"
+
+[thresholds]
+t_stat = 2.20
+deflated_sharpe = 0.95
+pbo = 0.10
+cost_multiplier = 2.0
+"""
+    )
+    sandbox.write(h9_path, h9_base)
+    assert sandbox.rules() == set()
+    sandbox.write(
+        h9_path, h9_base.replace("registered_at = 2027-02-28", "registered_at = 2027-03-01")
+    )
+    assert "hypothesis-schema" in sandbox.rules()
+    sandbox.remove(h9_path)
+
+    # P2-1 fail-closed: missing [forward] in config/protocol.toml emits a config violation.
+    sandbox.write(CARD, fwd_card)
+    proto_orig = (sandbox.root / "config/protocol.toml").read_text(encoding="utf-8")
+    proto_no_fwd = proto_orig.split("[forward]")[0]
+    sandbox.write("config/protocol.toml", proto_no_fwd)
+    assert "config" in sandbox.rules()

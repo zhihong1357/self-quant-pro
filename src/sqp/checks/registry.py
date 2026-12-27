@@ -130,7 +130,13 @@ def _exposure(repo: Repo, cfg: Governance, path: str, card: dict) -> list[Violat
     return found
 
 
-def _thresholds(path: str, thresholds: dict, registration: dict, default: dict) -> list[Violation]:
+def _is_forward_only(registration: dict) -> bool:
+    segments = registration.get("segments")
+    return isinstance(segments, list) and len(segments) > 0 and set(segments) == {"forward"}
+
+
+def _thresholds(path: str, thresholds: dict, registration: dict, protocol: dict) -> list[Violation]:
+    default = protocol["thresholds"]
     found = []
     for key in THRESHOLD_KEYS:
         if not _is_number(thresholds.get(key)):
@@ -138,7 +144,26 @@ def _thresholds(path: str, thresholds: dict, registration: dict, default: dict) 
     if found:
         return found
     t_stat = thresholds["t_stat"]
-    if t_stat < default["t_stat"]:
+    fwd_cfg = protocol.get("forward")
+    if _is_forward_only(registration) and isinstance(fwd_cfg, dict):
+        fwd_floor = fwd_cfg["t_stat_single_trial"]
+        if t_stat < default["t_stat"]:
+            has_window = (
+                type(registration.get("planned_forward_start_date")) is date
+                and type(registration.get("planned_forward_end_date")) is date
+            )
+            if t_stat < fwd_floor:
+                found.append(Violation("hypothesis-schema", path, f"t_stat 不能低于 {fwd_floor}"))
+            elif not has_window:
+                found.append(
+                    Violation(
+                        "hypothesis-schema",
+                        path,
+                        f"纯前向假说 t_stat 低于 {default['t_stat']} 时，"
+                        "必须冻结 planned_forward_start_date 与 planned_forward_end_date",
+                    )
+                )
+    elif t_stat < default["t_stat"]:
         exception = registration.get("mechanism_exception")
         if t_stat < default["t_stat_with_mechanism"]:
             found.append(
@@ -292,6 +317,7 @@ def _hypothesis(
     path: str,
     card: dict,
     universes: set[str],
+    universe_cards: dict[str, dict],
     protocol: dict,
     ledger_trials_by_id: dict[str, trials_mod.Trial],
     forbidden_keys: tuple[str, ...],
@@ -351,9 +377,42 @@ def _hypothesis(
                 "有没有报告过本假说在确认集时段的表现（决策 0014）",
             )
         )
+    fwd_cfg = protocol.get("forward")
+    has_fwd_fields = any(
+        k in registration
+        for k in (
+            "planned_forward_start_date",
+            "planned_forward_end_date",
+            "precommitted_clock_decision",
+            "planned_evaluation_frequency",
+        )
+    )
+    plans_forward = isinstance(segments, list) and "forward" in segments
+    need_fwd_check = has_fwd_fields or (card["status"] != "retired" and plans_forward)
+    ucard = universe_cards.get(card["universe"])
+    if need_fwd_check and ucard is not None:
+        if not isinstance(fwd_cfg, dict):
+            found.append(
+                Violation(
+                    "config", PROTOCOL_PATH, "config/protocol.toml 缺少 [forward]（决策 0058）"
+                )
+            )
+        else:
+            try:
+                cal_mod.validate_forward_window(
+                    card,
+                    ucard,
+                    min_daily_nyse=int(fwd_cfg["min_daily_periods_nyse"]),
+                    min_daily_crypto=int(fwd_cfg["min_daily_periods_crypto"]),
+                    min_weekly=int(fwd_cfg["min_weekly_periods"]),
+                    min_monthly=int(fwd_cfg["min_monthly_periods"]),
+                    precommitted_clocks=cal_mod.parse_precommitted_clocks(fwd_cfg),
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                found.append(Violation("hypothesis-schema", path, str(exc)))
     return (
         found
-        + _thresholds(path, thresholds, registration, protocol["thresholds"])
+        + _thresholds(path, thresholds, registration, protocol)
         + _adjudication(path, card, ledger_trials_by_id, forbidden_keys)
     )
 
@@ -371,12 +430,14 @@ def check(repo: Repo, cfg: Governance, paths: list[str]) -> list[Violation]:
         )
 
     universes: set[str] = set()
+    universe_cards: dict[str, dict] = {}
     for path in (p for p in paths if matches(p, (cfg.universes_glob,))):
         card, problems = _load(repo, path, "universe-schema")
         if card is not None:
             problems = _universe(path, card)
             if not problems:
                 universes.add(card["id"])
+                universe_cards[card["id"]] = card
                 problems = _exposure(repo, cfg, path, card)
         found += problems
 
@@ -395,6 +456,7 @@ def check(repo: Repo, cfg: Governance, paths: list[str]) -> list[Violation]:
                 path,
                 card,
                 universes,
+                universe_cards,
                 load_protocol(protocol_text),
                 ledger_trials_by_id,
                 cfg.derived_forbidden_keys,
