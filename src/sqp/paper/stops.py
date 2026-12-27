@@ -1,10 +1,18 @@
-"""Pre-committed strategy stop conditions for G6 paper trading (Decision 0059, roadmap G6).
+"""Pre-committed strategy stop & rebalance-schedule spec for G6 paper trading (Decision 0059).
 
-Every strategy entering G6 must freeze a `StopConditionsSpec` BEFORE the paper-trading
-session starts and anchor its `spec_sha256()` inside every append-only daily record:
-- Thresholds may only be EQUAL TO or STRICTER than `config/protocol.toml [paper_trading]`.
-- Drawdown in sigma units uses the pre-committed ex-ante `expected_annual_vol` so a sudden
-  volatility spike during a crash cannot mask a `3.5σ` hard drawdown breach.
+Every strategy entering G6 must freeze a `StopConditionsSpec` BEFORE Day 1 and anchor its
+`spec_sha256()` inside every append-only daily record:
+- Thresholds may only be EQUAL TO or STRICTER than frozen `config/protocol.toml`
+  (`[paper_trading]`, `[kill_switch]`, and `[parsimony]`).
+- Layer 2 Page CUSUM (`cusum_spec`) is MANDATORY (cannot be omitted to bypass monitoring)
+  and validated against frozen `[kill_switch]` (`haircut >= 0.50`, `slack_fraction == 0.50`,
+  `warn_h <= 0.70 * retire_h`, and matching daily `periods_per_year`).
+- Pre-committed rebalance schedule (`rebalance_cadence`, optional `rebalance_weekday`,
+  `min_cycle_fill_ratio` defaulting to `1.0`, and `max_incomplete_cycles` defaulting to `0`)
+  defines what qualifies as a complete rebalance cycle for dual-clock E5 accounting.
+- Drawdown in sigma units and G6 daily CUSUM standardization use pre-committed ex-ante
+  `expected_annual_vol` so monitoring is active from Day 1 and crash-time volatility spikes
+  cannot mask drawdowns or decay.
 - Once any hard stop triggers, `StopMonitor` latches `halted = True` irreversibly.
 """
 
@@ -15,18 +23,23 @@ import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Literal
 
+from sqp import config
 from sqp.paper.simulator import (
     _require_nonempty_str,
     _require_pos_float,
     _require_utc,
 )
-from sqp.research import calibration, gates, verdict
+from sqp.research import calendar, calibration, gates, verdict
 
 UniverseId = Literal["U1", "U2"]
 ReturnBasis = Literal["excess_over_risk_free", "self_financing_long_short"]
+RebalanceCadence = Literal["daily", "weekly", "monthly"]
+
+_DEFAULT_PROTOCOL_FILE = Path(__file__).resolve().parents[3] / config.PROTOCOL_PATH
 
 
 def _require_int_in_range(value: int, label: str, *, lo: int, hi: int | None = None) -> int:
@@ -38,9 +51,7 @@ def _require_int_in_range(value: int, label: str, *, lo: int, hi: int | None = N
     return value
 
 
-def _cusum_to_dict(spec: gates.CusumSpec | None) -> dict[str, float] | None:
-    if spec is None:
-        return None
+def _cusum_to_dict(spec: gates.CusumSpec) -> dict[str, float]:
     return {
         "baseline_sharpe_annual": float(spec.baseline_sharpe_annual),
         "periods_per_year": float(spec.periods_per_year),
@@ -51,11 +62,9 @@ def _cusum_to_dict(spec: gates.CusumSpec | None) -> dict[str, float] | None:
     }
 
 
-def _cusum_from_dict(raw: object) -> gates.CusumSpec | None:
-    if raw is None:
-        return None
+def _cusum_from_dict(raw: object) -> gates.CusumSpec:
     if not isinstance(raw, dict):
-        raise ValueError("cusum_spec 必须是字典或 null")
+        raise ValueError("cusum_spec 必填且必须是 JSON 字典（规程 [kill_switch] 强制启用）")
     return gates.CusumSpec(
         baseline_sharpe_annual=_require_pos_float(
             raw.get("baseline_sharpe_annual"), "cusum_spec.baseline_sharpe_annual"
@@ -72,21 +81,75 @@ def _cusum_from_dict(raw: object) -> gates.CusumSpec | None:
     )
 
 
+def scheduled_rebalance_dates(
+    calendar_id: str,
+    start: date,
+    end: date,
+    cadence: RebalanceCadence,
+    rebalance_weekday: int | None = None,
+) -> tuple[date, ...]:
+    """Return canonical scheduled rebalance trading dates inside `[start, end]`.
+
+    - `daily`, `monthly`, or `weekly` with `rebalance_weekday=None`: uses the frozen
+      `sqp.research.calendar.expected_segment_dates` schedule.
+    - `weekly` with `rebalance_weekday` in `0..6` (Mon=0..Sun=6): for every ISO week
+      overlapping `[start, end]`, picks that exact weekday if it is a trading day, otherwise
+      the next trading day in the same ISO week (or last earlier trading day if none follows),
+      then keeps only dates lying within `[start, end]`.
+    """
+    if cadence not in ("daily", "weekly", "monthly"):
+        raise ValueError(f"不支持的调仓频率：{cadence!r}")
+    if rebalance_weekday is not None:
+        if cadence != "weekly":
+            raise ValueError("只有 weekly 调仓频率才能指定 rebalance_weekday")
+        _require_int_in_range(rebalance_weekday, "rebalance_weekday", lo=0, hi=6)
+    if type(start) is not date or type(end) is not date or start > end:
+        raise ValueError(f"非法日期区间：[{start!r}, {end!r}]")
+
+    if cadence != "weekly" or rebalance_weekday is None:
+        return calendar.expected_segment_dates(calendar_id, start, end, frequency=cadence)
+
+    pad_start = start - timedelta(days=6)
+    pad_end = end + timedelta(days=6)
+    all_days = calendar.expected_segment_dates(calendar_id, pad_start, pad_end, frequency="daily")
+    by_week: dict[tuple[int, int], list[date]] = {}
+    for d in all_days:
+        iso = d.isocalendar()
+        by_week.setdefault((iso.year, iso.week), []).append(d)
+
+    picked: list[date] = []
+    for week_key in sorted(by_week):
+        week_days = by_week[week_key]
+        exact = [d for d in week_days if d.weekday() == rebalance_weekday]
+        if exact:
+            chosen = exact[0]
+        else:
+            after = [d for d in week_days if d.weekday() > rebalance_weekday]
+            chosen = after[0] if after else week_days[-1]
+        if start <= chosen <= end:
+            picked.append(chosen)
+    return tuple(picked)
+
+
 @dataclass(frozen=True)
 class StopConditionsSpec:
-    """Immutable, pre-committed stop rules for one G6 paper-trading strategy."""
+    """Immutable, pre-committed stop & rebalance-completion rules for one G6 strategy."""
 
     strategy_id: str
     universe: UniverseId
     return_basis: ReturnBasis
     expected_annual_vol: float
+    cusum_spec: gates.CusumSpec
+    rebalance_cadence: RebalanceCadence = "weekly"
+    rebalance_weekday: int | None = None
+    min_cycle_fill_ratio: float = 1.0
+    max_incomplete_cycles: int = 0
     hard_drawdown_cap_sigma: float = 3.5
     max_hard_drawdown_pct: float | None = None
     max_daily_loss_pct: float = 0.05
     max_reconciliation_errors: int = 0
     max_data_gap_periods: int = 1
     min_periods_for_t_hac_stop: int = 21
-    cusum_spec: gates.CusumSpec | None = None
 
     def __post_init__(self) -> None:
         sid = _require_nonempty_str(self.strategy_id, "strategy_id")
@@ -100,6 +163,23 @@ class StopConditionsSpec:
                 "（仅允许 excess_over_risk_free / self_financing_long_short）"
             )
         vol = _require_pos_float(self.expected_annual_vol, "expected_annual_vol")
+        if not isinstance(self.cusum_spec, gates.CusumSpec):
+            raise ValueError(
+                "cusum_spec 必填且必须是 CusumSpec 实例（规程 [kill_switch] 强制启用）"
+            )
+        if self.rebalance_cadence not in ("daily", "weekly", "monthly"):
+            raise ValueError(
+                f"不支持的调仓频率：{self.rebalance_cadence!r}（仅允许 daily / weekly / monthly）"
+            )
+        if self.rebalance_weekday is not None:
+            if self.rebalance_cadence != "weekly":
+                raise ValueError("只有 rebalance_cadence='weekly' 时才能设置 rebalance_weekday")
+            wd = _require_int_in_range(self.rebalance_weekday, "rebalance_weekday", lo=0, hi=6)
+            object.__setattr__(self, "rebalance_weekday", wd)
+        fill_min = _require_pos_float(self.min_cycle_fill_ratio, "min_cycle_fill_ratio")
+        if fill_min > 1.0:
+            raise ValueError("min_cycle_fill_ratio 不能大于 1.0")
+        max_inc = _require_int_in_range(self.max_incomplete_cycles, "max_incomplete_cycles", lo=0)
         dd_sig = _require_pos_float(self.hard_drawdown_cap_sigma, "hard_drawdown_cap_sigma")
         max_dd = self.max_hard_drawdown_pct
         if max_dd is not None:
@@ -117,11 +197,11 @@ class StopConditionsSpec:
         min_t_n = _require_int_in_range(
             self.min_periods_for_t_hac_stop, "min_periods_for_t_hac_stop", lo=20
         )
-        if self.cusum_spec is not None and not isinstance(self.cusum_spec, gates.CusumSpec):
-            raise ValueError("cusum_spec 必须是 CusumSpec 实例或 None")
 
         object.__setattr__(self, "strategy_id", sid)
         object.__setattr__(self, "expected_annual_vol", vol)
+        object.__setattr__(self, "min_cycle_fill_ratio", fill_min)
+        object.__setattr__(self, "max_incomplete_cycles", max_inc)
         object.__setattr__(self, "hard_drawdown_cap_sigma", dd_sig)
         object.__setattr__(self, "max_daily_loss_pct", daily_loss)
         object.__setattr__(self, "max_reconciliation_errors", recon_max)
@@ -134,6 +214,11 @@ class StopConditionsSpec:
             "universe": self.universe,
             "return_basis": self.return_basis,
             "expected_annual_vol": float(self.expected_annual_vol),
+            "cusum_spec": _cusum_to_dict(self.cusum_spec),
+            "rebalance_cadence": self.rebalance_cadence,
+            "rebalance_weekday": self.rebalance_weekday,
+            "min_cycle_fill_ratio": float(self.min_cycle_fill_ratio),
+            "max_incomplete_cycles": int(self.max_incomplete_cycles),
             "hard_drawdown_cap_sigma": float(self.hard_drawdown_cap_sigma),
             "max_hard_drawdown_pct": (
                 float(self.max_hard_drawdown_pct)
@@ -144,7 +229,6 @@ class StopConditionsSpec:
             "max_reconciliation_errors": int(self.max_reconciliation_errors),
             "max_data_gap_periods": int(self.max_data_gap_periods),
             "min_periods_for_t_hac_stop": int(self.min_periods_for_t_hac_stop),
-            "cusum_spec": _cusum_to_dict(self.cusum_spec),
         }
 
     @classmethod
@@ -156,13 +240,17 @@ class StopConditionsSpec:
             universe=raw.get("universe"),  # type: ignore[arg-type]
             return_basis=raw.get("return_basis"),  # type: ignore[arg-type]
             expected_annual_vol=raw.get("expected_annual_vol"),  # type: ignore[arg-type]
+            cusum_spec=_cusum_from_dict(raw.get("cusum_spec")),
+            rebalance_cadence=raw.get("rebalance_cadence", "weekly"),  # type: ignore[arg-type]
+            rebalance_weekday=raw.get("rebalance_weekday"),  # type: ignore[arg-type]
+            min_cycle_fill_ratio=raw.get("min_cycle_fill_ratio", 1.0),  # type: ignore[arg-type]
+            max_incomplete_cycles=raw.get("max_incomplete_cycles", 0),  # type: ignore[arg-type]
             hard_drawdown_cap_sigma=raw.get("hard_drawdown_cap_sigma", 3.5),  # type: ignore[arg-type]
             max_hard_drawdown_pct=raw.get("max_hard_drawdown_pct"),  # type: ignore[arg-type]
             max_daily_loss_pct=raw.get("max_daily_loss_pct", 0.05),  # type: ignore[arg-type]
             max_reconciliation_errors=raw.get("max_reconciliation_errors", 0),  # type: ignore[arg-type]
             max_data_gap_periods=raw.get("max_data_gap_periods", 1),  # type: ignore[arg-type]
             min_periods_for_t_hac_stop=raw.get("min_periods_for_t_hac_stop", 21),  # type: ignore[arg-type]
-            cusum_spec=_cusum_from_dict(raw.get("cusum_spec")),
         )
 
     def spec_sha256(self) -> str:
@@ -172,11 +260,31 @@ class StopConditionsSpec:
         return hashlib.sha256(canonical).hexdigest()
 
 
+def _load_kill_switch_and_cadences(
+    protocol_path: Path | None = None,
+) -> tuple[float, float, float, tuple[str, ...]]:
+    target = (protocol_path if protocol_path is not None else _DEFAULT_PROTOCOL_FILE).resolve()
+    proto = config.load_protocol(target.read_text("utf-8"))
+    ks = proto.get("kill_switch")
+    pars = proto.get("parsimony")
+    if not isinstance(ks, dict) or not isinstance(pars, dict):
+        raise ValueError("config/protocol.toml 缺少 [kill_switch] 或 [parsimony]")
+    haircut = _require_pos_float(ks.get("haircut"), "kill_switch.haircut")
+    slack = _require_pos_float(ks.get("slack_fraction"), "kill_switch.slack_fraction")
+    warn_ratio = _require_pos_float(ks.get("warn_ratio"), "kill_switch.warn_ratio")
+    raw_cadences = pars.get("canonical_rebalance_cadences")
+    if not isinstance(raw_cadences, list) or not all(isinstance(x, str) for x in raw_cadences):
+        raise ValueError("config/protocol.toml [parsimony].canonical_rebalance_cadences 非法")
+    return haircut, slack, warn_ratio, tuple(raw_cadences)
+
+
 def validate_stop_conditions(
     spec: StopConditionsSpec,
     protocol: verdict.ProtocolSpec,
+    *,
+    protocol_path: Path | None = None,
 ) -> None:
-    """Enforce `spec` is at least as strict as frozen `config/protocol.toml [paper_trading]`."""
+    """Enforce `spec` is at least as strict as frozen `config/protocol.toml`."""
     if spec.return_basis not in protocol.allowed_return_bases:
         raise ValueError(
             f"停止条件收益口径 {spec.return_basis!r} 不在规程允许清单 "
@@ -189,13 +297,34 @@ def validate_stop_conditions(
         )
     if spec.max_reconciliation_errors != 0:
         raise ValueError("停止条件 max_reconciliation_errors 必须严格为 0")
-    if spec.cusum_spec is not None:
-        expected_ppy = 365.0 if spec.universe == "U1" else 252.0
-        if not math.isclose(spec.cusum_spec.periods_per_year, expected_ppy, abs_tol=1e-9):
-            raise ValueError(
-                f"CUSUM periods_per_year ({spec.cusum_spec.periods_per_year:g}) "
-                f"与宇宙 {spec.universe} 日频标准 ({expected_ppy:g}) 不一致"
-            )
+
+    ks_haircut, ks_slack, ks_warn_ratio, canonical_cadences = _load_kill_switch_and_cadences(
+        protocol_path
+    )
+    if spec.rebalance_cadence not in canonical_cadences:
+        raise ValueError(
+            f"调仓频率 {spec.rebalance_cadence!r} 不在规程冻结清单 {canonical_cadences} 中"
+        )
+    cs = spec.cusum_spec
+    if not isinstance(cs, gates.CusumSpec):
+        raise ValueError("进入 G6 / E5 必须显式冻结单侧 Page CUSUM 规格（cusum_spec 不能为空）")
+    expected_ppy = 365.0 if spec.universe == "U1" else 252.0
+    if not math.isclose(cs.periods_per_year, expected_ppy, abs_tol=1e-9):
+        raise ValueError(
+            f"CUSUM periods_per_year ({cs.periods_per_year:g}) "
+            f"与宇宙 {spec.universe} 日频标准 ({expected_ppy:g}) 不一致"
+        )
+    if cs.haircut < ks_haircut - 1e-12:
+        raise ValueError(f"CUSUM haircut ({cs.haircut:g}) 不能低于冻结规程下限 ({ks_haircut:g})")
+    if not math.isclose(cs.slack_fraction, ks_slack, abs_tol=1e-9):
+        raise ValueError(
+            f"CUSUM slack_fraction ({cs.slack_fraction:g}) 必须等于冻结 SPRT 常数 ({ks_slack:g})"
+        )
+    if cs.warn_h > ks_warn_ratio * cs.retire_h + 1e-12:
+        raise ValueError(
+            f"CUSUM warn_h ({cs.warn_h:g}) 不能宽松于冻结警戒比 "
+            f"{ks_warn_ratio:g} * retire_h ({ks_warn_ratio * cs.retire_h:g})"
+        )
 
 
 @dataclass(frozen=True)
@@ -219,8 +348,8 @@ def evaluate_cusum_state(
     *,
     periods_per_year: float,
 ) -> str:
-    """Evaluate Layer 2 one-sided downward Page CUSUM using pre-committed ex-ante per-period vol."""
-    if spec.cusum_spec is None or not excess_returns:
+    """Evaluate mandatory Layer 2 downward Page CUSUM using pre-committed ex-ante period vol."""
+    if not excess_returns:
         return "normal"
     period_vol = spec.expected_annual_vol / math.sqrt(periods_per_year)
     z_vals = [float(r) / period_vol for r in excess_returns]
@@ -234,9 +363,13 @@ class StopMonitor:
         self,
         spec: StopConditionsSpec,
         protocol: verdict.ProtocolSpec | None = None,
+        *,
+        protocol_path: Path | None = None,
     ) -> None:
-        self.protocol = protocol if protocol is not None else verdict.load_protocol_spec()
-        validate_stop_conditions(spec, self.protocol)
+        self.protocol = (
+            protocol if protocol is not None else verdict.load_protocol_spec(protocol_path)
+        )
+        validate_stop_conditions(spec, self.protocol, protocol_path=protocol_path)
         self.spec = spec
         self.periods_per_year: float = 365.0 if spec.universe == "U1" else 252.0
         self.halted: bool = False

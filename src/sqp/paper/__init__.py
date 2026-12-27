@@ -5,6 +5,7 @@ code (Rule 1, Decision 0058, Decision 0059).
 """
 
 from sqp.paper.e5 import (
+    CycleKind,
     CycleSlippageRecord,
     E5Status,
     PaperE5Verdict,
@@ -27,12 +28,14 @@ from sqp.paper.simulator import (
     simulate_fill,
 )
 from sqp.paper.stops import (
+    RebalanceCadence,
     ReturnBasis,
     StopCheckResult,
     StopConditionsSpec,
     StopMonitor,
     UniverseId,
     evaluate_cusum_state,
+    scheduled_rebalance_dates,
     validate_stop_conditions,
 )
 from sqp.paper.store import (
@@ -54,6 +57,7 @@ __all__ = [
     "GENESIS_SHA256",
     "PAPER_SCHEMA_VERSION",
     "AccountingMode",
+    "CycleKind",
     "CycleSlippageRecord",
     "CycleSlippageSummary",
     "E5Status",
@@ -67,6 +71,7 @@ __all__ = [
     "PaperIntegrityError",
     "PaperPortfolio",
     "PeriodStepResult",
+    "RebalanceCadence",
     "ReturnBasis",
     "Side",
     "StopCheckResult",
@@ -85,6 +90,7 @@ __all__ = [
     "paper_days_prefix",
     "paper_reports_prefix",
     "paper_spec_key",
+    "scheduled_rebalance_dates",
     "signed_slippage_bps",
     "simulate_fill",
     "student_t_critical_95",

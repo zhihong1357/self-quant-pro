@@ -1,12 +1,18 @@
 """Conservative G6 paper-trading fill simulator (Decision 0059, roadmap G6).
 
-Strictly public-market, offline, zero-authentication simulation:
-- Market fills execute on the first tradable bar strictly at or after `decision_time`
-  (`bar.bar_start >= decision_time`) using the conservative adverse touch price plus optional
-  adverse market impact, capped by `max_participation_rate * bar.volume_base`.
-- Limit fills enforce a strict trade-through rule: buy limits fill only when
-  `bar.low_price < limit_price`, sell limits fill only when `bar.high_price > limit_price`
-  (exact touch never fills), conservatively at `limit_price` without assuming gap improvement.
+Strictly public-market, offline, zero-authentication simulation with strict causal separation
+between opening-known liquidity (`bar_start`) and bar-interval liquidity (`bar_end`):
+- Opening instant fills (`fill_time = bar.bar_start`) occur ONLY when explicit opening BBO
+  prices (`bid_price`/`ask_price`) AND opening touch sizes (`bid_size_base`/`ask_size_base`)
+  are supplied and `bar.bar_start <= valid_until`; they NEVER depend on future `bar.volume_base`.
+- Bar-interval fills using `bar.volume_base` require the entire observable bar to lie within
+  the validity window (`bar.bar_start >= decision_time` and `bar.bar_end <= valid_until`),
+  record conservative `fill_time = bar.bar_end`, and use conservative interval pricing:
+  - Market style: worse of interval open/touch vs close (plus `half_spread_bps` if no BBO)
+    worsened further by `adverse_impact_bps`, capped by `max_participation_rate * volume_base`.
+  - Limit style: strict trade-through (`bar.low_price < limit_price` for buy,
+    `bar.high_price > limit_price` for sell; exact touch never fills), conservatively at
+    `limit_price` without assuming favorable gap improvement.
 - Zero live exchange execution, zero credentials, zero fund-movement logic (Rule 1).
 """
 
@@ -60,7 +66,7 @@ def _require_nonempty_str(value: str, label: str) -> str:
 
 @dataclass(frozen=True)
 class ExecutionBar:
-    """Single subsequent tradable OHLCV (and optional BBO touch) bar for fill simulation."""
+    """Single subsequent tradable OHLCV (and optional opening BBO touch + size) bar."""
 
     symbol: str
     bar_start: datetime
@@ -73,6 +79,8 @@ class ExecutionBar:
     tradable: bool = True
     bid_price: float | None = None
     ask_price: float | None = None
+    bid_size_base: float | None = None
+    ask_size_base: float | None = None
     half_spread_bps: float = 0.0
 
     def __post_init__(self) -> None:
@@ -111,6 +119,20 @@ class ExecutionBar:
                 )
             object.__setattr__(self, "bid_price", bid_f)
             object.__setattr__(self, "ask_price", ask_f)
+
+        bid_sz = self.bid_size_base
+        ask_sz = self.ask_size_base
+        if (bid_sz is None) != (ask_sz is None):
+            raise ValueError("bar.bid_size_base 与 bar.ask_size_base 必须同时提供或同时省略")
+        if bid_sz is not None and ask_sz is not None:
+            if bid is None or ask is None:
+                raise ValueError("提供开盘挂单量时必须同时提供 bid_price 与 ask_price")
+            object.__setattr__(
+                self, "bid_size_base", _require_nonneg_float(bid_sz, "bar.bid_size_base")
+            )
+            object.__setattr__(
+                self, "ask_size_base", _require_nonneg_float(ask_sz, "bar.ask_size_base")
+            )
 
         object.__setattr__(self, "symbol", symbol)
         object.__setattr__(self, "bar_start", bar_start)
@@ -283,6 +305,27 @@ def _validate_bar_sequence(symbol: str, bars: Sequence[ExecutionBar]) -> None:
         prev_end = bar.bar_end
 
 
+def _make_fill_event(
+    intent: FillIntent, *, fill_time: datetime, quantity: float, fill_price: float
+) -> FillEvent:
+    notional = quantity * fill_price
+    ref_notional = quantity * intent.reference_price
+    return FillEvent(
+        intent_id=intent.intent_id,
+        symbol=intent.symbol,
+        side=intent.side,
+        execution_style=intent.execution_style,
+        fill_time=fill_time,
+        quantity=quantity,
+        fill_price=fill_price,
+        reference_price=intent.reference_price,
+        notional_usd=notional,
+        reference_notional_usd=ref_notional,
+        fee_usd=_compute_fee(notional, intent),
+        slippage_bps=signed_slippage_bps(intent.side, intent.reference_price, fill_price),
+    )
+
+
 def simulate_fill(
     intent: FillIntent,
     bars: Sequence[ExecutionBar],
@@ -292,17 +335,21 @@ def simulate_fill(
 ) -> FillResult:
     """Conservatively simulate execution of `intent` over subsequent `ExecutionBar`s.
 
-    Rules enforced:
-    1. Strict causality: only bars with `bar.bar_start >= intent.decision_time` are eligible
-       (the decision bar itself can never be used).
-    2. Market style: executes on the next tradable positive-volume bar with
-       `bar.bar_start <= valid_until` (if set), at conservative touch (`ask`/`bid` when BBO is
-       provided, else `open ± half_spread_bps`) worsened further by `adverse_impact_bps`.
-    3. Limit style: strict trade-through (`bar.low_price < limit_price` for buy,
-       `bar.high_price > limit_price` for sell; exact touch never fills), with
-       `bar.bar_end <= valid_until` (if set), conservatively filled at `limit_price` without
-       assuming gap price improvement.
-    4. Participation cap (`max_participation_rate * bar.volume_base`) and `min_trade_notional`.
+    Causal rules strictly enforced (Round 50 P1 fix):
+    1. Only bars with `bar.bar_start >= intent.decision_time` are considered.
+    2. Phase 1 (Opening touch at `fill_time = bar.bar_start`): runs ONLY when explicit opening
+       BBO prices (`bid_price`/`ask_price`) AND opening touch sizes
+       (`bid_size_base`/`ask_size_base`) are provided and `bar.bar_start <= valid_until`.
+       Quantity is bounded solely by the opening touch size — NEVER by future `bar.volume_base`.
+       For limits, requires strict opening quote cross (`ask < limit` for buy, `bid > limit`
+       for sell) and fills conservatively at `limit_price`.
+    3. Phase 2 (Bar interval at `fill_time = bar.bar_end`): uses full-bar `bar.volume_base`
+       ONLY when the entire bar lies within validity (`bar.bar_end <= valid_until` if set).
+       Market fills use conservative interval pricing (worse of open/touch vs close, plus
+       synthetic `half_spread_bps` if no BBO and `adverse_impact_bps`). Limit fills require
+       strict bar trade-through (`low < limit` for buy, `high > limit` for sell) and fill
+       conservatively at `limit_price`. Both are capped by `max_participation_rate * volume_base`
+       net of any Phase 1 opening fill on the same bar.
     """
     impact = _require_nonneg_float(adverse_impact_bps, "adverse_impact_bps")
     if impact >= 10_000.0:
@@ -315,9 +362,12 @@ def simulate_fill(
     dust_tol = 1e-12 * intent.quantity
     events: list[FillEvent] = []
     saw_eligible_bar = False
-    saw_tradable_volume_bar = False
+    saw_bar_spanning_expiry = False
+    saw_tradable_liquidity = False
     rejected_min_notional = False
     limit_crossed_any = False
+
+    impact_mult = 1.0 + impact / 10_000.0 if intent.side == "buy" else 1.0 - impact / 10_000.0
 
     for bar in bars:
         if remaining <= dust_tol:
@@ -325,77 +375,142 @@ def simulate_fill(
             break
         if bar.bar_start < intent.decision_time:
             continue
-        if intent.valid_until is not None:
-            if intent.execution_style == "market" and bar.bar_start > intent.valid_until:
-                break
-            if intent.execution_style == "limit" and bar.bar_end > intent.valid_until:
-                break
+        if intent.valid_until is not None and bar.bar_start > intent.valid_until:
+            break
 
-        saw_eligible_bar = True
-        if not bar.tradable or bar.volume_base <= 0.0:
+        opening_filled_qty = 0.0
+        has_opening_depth = (
+            bar.bid_price is not None
+            and bar.ask_price is not None
+            and bar.bid_size_base is not None
+            and bar.ask_size_base is not None
+        )
+        interval_in_window = intent.valid_until is None or bar.bar_end <= intent.valid_until
+
+        if has_opening_depth or interval_in_window:
+            saw_eligible_bar = True
+        else:
+            saw_bar_spanning_expiry = True
             continue
-        saw_tradable_volume_bar = True
 
+        if not bar.tradable:
+            continue
+
+        # --- Phase 1: Opening instant fill at bar.bar_start (zero dependence on volume_base) ---
+        if has_opening_depth:
+            assert bar.bid_price is not None and bar.ask_price is not None
+            assert bar.bid_size_base is not None and bar.ask_size_base is not None
+            opening_size = bar.ask_size_base if intent.side == "buy" else bar.bid_size_base
+            if opening_size > 0.0:
+                saw_tradable_liquidity = True
+                opening_px: float | None = None
+                if intent.execution_style == "market":
+                    touch = bar.ask_price if intent.side == "buy" else bar.bid_price
+                    cand_px = touch * impact_mult
+                    if cand_px <= 0.0 or not math.isfinite(cand_px):
+                        raise ValueError(f"开盘保守成交价无效：{cand_px}")
+                    opening_px = cand_px
+                else:
+                    assert intent.limit_price is not None
+                    lim = intent.limit_price
+                    if (intent.side == "buy" and bar.ask_price < lim) or (
+                        intent.side == "sell" and bar.bid_price > lim
+                    ):
+                        limit_crossed_any = True
+                        opening_px = lim
+
+                if opening_px is not None and (
+                    allow_partial_fills or remaining <= opening_size + dust_tol
+                ):
+                    slice_qty = min(remaining, opening_size)
+                    if slice_qty >= remaining - dust_tol:
+                        slice_qty = remaining
+                    notional = slice_qty * opening_px
+                    if notional < intent.min_trade_notional:
+                        if not events and intent.quantity * opening_px < intent.min_trade_notional:
+                            rejected_min_notional = True
+                            break
+                    else:
+                        events.append(
+                            _make_fill_event(
+                                intent,
+                                fill_time=bar.bar_start,
+                                quantity=slice_qty,
+                                fill_price=opening_px,
+                            )
+                        )
+                        opening_filled_qty = slice_qty
+                        remaining = max(0.0, remaining - slice_qty)
+                        if remaining <= dust_tol:
+                            remaining = 0.0
+                            break
+
+        # --- Phase 2: Full-bar interval fill at bar.bar_end (requires bar_end <= valid_until) ---
+        if not interval_in_window:
+            saw_bar_spanning_expiry = True
+            continue
+        if bar.volume_base <= 0.0:
+            continue
+        saw_tradable_liquidity = True
+
+        interval_px: float | None = None
         if intent.execution_style == "market":
             if bar.bid_price is not None and bar.ask_price is not None:
-                touch = bar.ask_price if intent.side == "buy" else bar.bid_price
+                base_px = (
+                    max(bar.ask_price, bar.close_price)
+                    if intent.side == "buy"
+                    else min(bar.bid_price, bar.close_price)
+                )
             else:
-                spread_mult = 1.0 + bar.half_spread_bps / 10_000.0
-                if intent.side == "sell":
-                    spread_mult = 1.0 - bar.half_spread_bps / 10_000.0
-                touch = bar.open_price * spread_mult
-            impact_mult = (
-                1.0 + impact / 10_000.0 if intent.side == "buy" else 1.0 - impact / 10_000.0
-            )
-            fill_price = touch * impact_mult
-            if fill_price <= 0.0 or not math.isfinite(fill_price):
-                raise ValueError(f"保守成交价无效：{fill_price}")
-            fill_time = bar.bar_start
+                spread_mult = (
+                    1.0 + bar.half_spread_bps / 10_000.0
+                    if intent.side == "buy"
+                    else 1.0 - bar.half_spread_bps / 10_000.0
+                )
+                ref_bar_px = (
+                    max(bar.open_price, bar.close_price)
+                    if intent.side == "buy"
+                    else min(bar.open_price, bar.close_price)
+                )
+                base_px = ref_bar_px * spread_mult
+            cand_px = base_px * impact_mult
+            if cand_px <= 0.0 or not math.isfinite(cand_px):
+                raise ValueError(f"区间保守成交价无效：{cand_px}")
+            interval_px = cand_px
         else:
             assert intent.limit_price is not None
-            limit_px = intent.limit_price
-            if intent.side == "buy":
-                if not (bar.low_price < limit_px):
-                    continue
-                fill_time = bar.bar_start if bar.open_price < limit_px else bar.bar_end
-            else:
-                if not (bar.high_price > limit_px):
-                    continue
-                fill_time = bar.bar_start if bar.open_price > limit_px else bar.bar_end
-            limit_crossed_any = True
-            fill_price = limit_px
+            lim = intent.limit_price
+            if (intent.side == "buy" and bar.low_price < lim) or (
+                intent.side == "sell" and bar.high_price > lim
+            ):
+                limit_crossed_any = True
+                interval_px = lim
 
-        bar_cap_qty = bar.volume_base * intent.max_participation_rate
+        if interval_px is None:
+            continue
+
+        bar_cap_qty = max(0.0, bar.volume_base * intent.max_participation_rate - opening_filled_qty)
+        if bar_cap_qty <= 0.0:
+            continue
         if not allow_partial_fills and remaining > bar_cap_qty + dust_tol:
             continue
         slice_qty = min(remaining, bar_cap_qty)
         if slice_qty >= remaining - dust_tol:
             slice_qty = remaining
 
-        notional = slice_qty * fill_price
+        notional = slice_qty * interval_px
         if notional < intent.min_trade_notional:
-            if not events and intent.quantity * fill_price < intent.min_trade_notional:
+            if not events and intent.quantity * interval_px < intent.min_trade_notional:
                 rejected_min_notional = True
                 break
             continue
 
-        ref_notional = slice_qty * intent.reference_price
-        fee_usd = _compute_fee(notional, intent)
-        slip_bps = signed_slippage_bps(intent.side, intent.reference_price, fill_price)
         events.append(
-            FillEvent(
-                intent_id=intent.intent_id,
-                symbol=intent.symbol,
-                side=intent.side,
-                execution_style=intent.execution_style,
-                fill_time=fill_time,
+            _make_fill_event(
+                intent,
+                fill_time=bar.bar_end,
                 quantity=slice_qty,
-                fill_price=fill_price,
-                reference_price=intent.reference_price,
-                notional_usd=notional,
-                reference_notional_usd=ref_notional,
-                fee_usd=fee_usd,
-                slippage_bps=slip_bps,
+                fill_price=interval_px,
             )
         )
         remaining = max(0.0, remaining - slice_qty)
@@ -430,10 +545,13 @@ def simulate_fill(
         if rejected_min_notional:
             status = "rejected_min_notional"
             reason = "below_min_trade_notional"
+        elif not saw_eligible_bar and saw_bar_spanning_expiry:
+            status = "unfilled"
+            reason = "window_expired_before_bar_close"
         elif not saw_eligible_bar:
             status = "unfilled"
             reason = "no_eligible_subsequent_bars"
-        elif not saw_tradable_volume_bar:
+        elif not saw_tradable_liquidity:
             status = "unfilled"
             reason = "halted_or_zero_volume"
         elif intent.execution_style == "limit" and not limit_crossed_any:

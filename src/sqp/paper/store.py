@@ -112,7 +112,7 @@ def init_paper_session_store(
 ) -> tuple[str, str]:
     """Persist immutable pre-committed session spec (create-only, refuses overwrite)."""
     protocol = verdict.load_protocol_spec(protocol_path)
-    validate_stop_conditions(stop_spec, protocol)
+    validate_stop_conditions(stop_spec, protocol, protocol_path=protocol_path)
     init_eq = _require_pos_float(initial_equity_usd, "initial_equity_usd")
     if accounting_mode not in ("cash_and_holdings", "perp_margin"):
         raise ValueError(f"不支持的记账模式：{accounting_mode!r}")
@@ -362,12 +362,17 @@ def append_paper_day_record(
 
     cycle_dicts: list[dict[str, object]] = []
     seen_ids: set[str] = set()
+    scheduled_count = 0
     for cyc in all_day_cycles:
         if cyc.as_of_date != day:
             raise ValueError("rebalance_cycle.as_of_date 必须等于当日日期 day")
         if cyc.cycle_id in seen_ids:
             raise ValueError(f"当日存在重复的调仓周期编号：{cyc.cycle_id!r}")
         seen_ids.add(cyc.cycle_id)
+        if cyc.cycle_kind == "scheduled":
+            scheduled_count += 1
+            if scheduled_count > 1:
+                raise ValueError(f"当日 {day.isoformat()} 不得重复登记多个 scheduled 调仓周期")
         cycle_dicts.append(
             {
                 "cycle_id": cyc.cycle_id,
@@ -376,6 +381,7 @@ def append_paper_day_record(
                 "realized_slippage_bps": cyc.realized_slippage_bps,
                 "budgeted_slippage_bps": cyc.budgeted_slippage_bps,
                 "fill_ratio": cyc.fill_ratio,
+                "cycle_kind": cyc.cycle_kind,
             }
         )
 
@@ -496,6 +502,9 @@ def evaluate_stored_paper_session(
                 cyc_date = date.fromisoformat(cyc_date_raw)
                 if cyc_date != d:
                     raise ValueError(f"周期日期 {cyc_date.isoformat()} 与日报日期 {day_str} 不一致")
+                cyc_kind_raw = cyc.get("cycle_kind")
+                if not isinstance(cyc_kind_raw, str):
+                    raise ValueError("cycle_kind 缺失或不是字符串")
                 cycles.append(
                     CycleSlippageRecord(
                         cycle_id=cyc.get("cycle_id"),  # type: ignore[arg-type]
@@ -504,6 +513,7 @@ def evaluate_stored_paper_session(
                         realized_slippage_bps=cyc.get("realized_slippage_bps"),  # type: ignore[arg-type]
                         budgeted_slippage_bps=cyc.get("budgeted_slippage_bps"),  # type: ignore[arg-type]
                         fill_ratio=cyc.get("fill_ratio"),  # type: ignore[arg-type]
+                        cycle_kind=cyc_kind_raw,  # type: ignore[arg-type]
                     )
                 )
             except ValueError as exc:

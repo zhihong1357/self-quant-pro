@@ -1,18 +1,23 @@
 """Deterministic G6 paper-trading E5 evaluator (Decision 0058 & Decision 0059).
 
-Reads frozen `[paper_trading]` parameters directly from `config/protocol.toml` via
-`sqp.research.verdict.load_protocol_spec` and enforces:
-- Gate 0 (Dual Clock): U2 >= 63 NYSE trading days & >= 6 rebalance cycles;
-  U1 >= 180 UTC calendar days & >= 26 rebalance cycles.
-- Layer 1 (Engineering & Continuity): zero reconciliation/runtime faults, unbroken frozen
-  trading calendar (`sqp.research.calendar`), valid append-only SHA-256 hash chain, no hard
-  stop/bust/daily-loss/self-financing-exposure breach.
-- Layer 2 (Realized Slippage CI95): per-cycle reference-notional weighted slippage excess
-  (`realized - budgeted`) satisfies `mean + t_{0.975, K-1} * se <= 0` using the exact
-  small-sample Student-t critical value (strictly more conservative than normal 1.96).
-- Layer 3 (Asymmetric Non-Collapse): Bartlett+EWC(12) `t_hac(0) > -1.645` (hard fail) and
-  `> -1.28` (warn/extend), ex-ante `drawdown <= 3.5σ`, positive return variance, and Layer 2
-  CUSUM not retired/warn.
+Reads frozen `[paper_trading]`, `[kill_switch]`, and `[parsimony]` parameters directly from
+`config/protocol.toml` and enforces:
+- Gate 0 (Dual Clock): U2 >= 63 NYSE trading days & >= 6 completed scheduled rebalance cycles;
+  U1 >= 180 UTC calendar days & >= 26 completed scheduled rebalance cycles. Only scheduled
+  cycles matching the pre-committed `rebalance_cadence` / `rebalance_weekday` (at most 1 per
+  scheduled date) AND meeting `fill_ratio >= stop_spec.min_cycle_fill_ratio` count toward the
+  dual clock; emergency risk exits and incomplete partial fills NEVER inflate the cycle count.
+- Layer 1 (Engineering & Continuity): zero reconciliation/runtime/data-gap faults, unbroken
+  frozen trading calendar (`sqp.research.calendar`), incomplete scheduled cycles <=
+  `stop_spec.max_incomplete_cycles` (default 0), valid append-only SHA-256 hash chain, equity/
+  return consistency, and no hard stop/bust/daily-loss/self-financing-exposure breach.
+- Layer 2 (Realized Slippage CI95): exact small-sample Student-t 95% upper confidence bound
+  (`mean + t_{0.975, K-1} * se <= 0`) evaluated conservatively as `max(all_executed_ci95_upper,
+  completed_scheduled_ci95_upper)` so neither hiding bad slippage in emergency/incomplete fills
+  nor diluting bad scheduled slippage with lucky emergency exits can pass.
+- Layer 3 (Asymmetric Non-Collapse): mandatory protocol-validated downward Page CUSUM (cannot
+  be omitted to bypass monitoring), Bartlett+EWC(12) `t_hac(0) > -1.645` (hard fail) and
+  `> -1.28` (warn/extend), ex-ante `drawdown <= 3.5σ`, and full-window positive return variance.
 """
 
 from __future__ import annotations
@@ -34,11 +39,13 @@ from sqp.paper.simulator import (
 from sqp.paper.stops import (
     StopConditionsSpec,
     evaluate_cusum_state,
+    scheduled_rebalance_dates,
     validate_stop_conditions,
 )
 from sqp.research import calendar, calibration, verdict
 
 E5Status = Literal["pass", "warn_extend", "pending", "fail"]
+CycleKind = Literal["scheduled", "emergency_risk"]
 _Z_975 = NormalDist().inv_cdf(0.975)
 
 
@@ -81,7 +88,6 @@ def student_t_critical_95(df: int) -> float:
     if isinstance(df, bool) or not isinstance(df, int) or df < 1:
         raise ValueError("自由度 df 必须是正整数")
     if df > 10_000:
-        # 2-term Cornish-Fisher asymptotic expansion (accurate to < 1e-12 for df > 10_000).
         z = _Z_975
         z3 = z * z * z
         z5 = z3 * z * z
@@ -102,7 +108,7 @@ def student_t_critical_95(df: int) -> float:
 
 @dataclass(frozen=True)
 class CycleSlippageRecord:
-    """Measured realized vs budgeted slippage for one completed rebalance cycle."""
+    """Measured realized vs budgeted slippage for one executed rebalance cycle."""
 
     cycle_id: str
     as_of_date: date
@@ -110,6 +116,7 @@ class CycleSlippageRecord:
     realized_slippage_bps: float
     budgeted_slippage_bps: float
     fill_ratio: float
+    cycle_kind: CycleKind = "scheduled"
 
     def __post_init__(self) -> None:
         cid = _require_nonempty_str(self.cycle_id, "cycle.cycle_id")
@@ -121,6 +128,10 @@ class CycleSlippageRecord:
         ratio = _require_pos_float(self.fill_ratio, "cycle.fill_ratio")
         if ratio > 1.0 + 1e-9:
             raise ValueError("cycle.fill_ratio 不能大于 1.0")
+        if self.cycle_kind not in ("scheduled", "emergency_risk"):
+            raise ValueError(
+                f"不支持的调仓周期类型：{self.cycle_kind!r}（仅允许 scheduled / emergency_risk）"
+            )
         object.__setattr__(self, "cycle_id", cid)
         object.__setattr__(self, "executed_notional_usd", notional)
         object.__setattr__(self, "realized_slippage_bps", realized)
@@ -147,6 +158,9 @@ class PaperE5Verdict:
     elapsed_days: int
     min_required_days: int
     completed_rebalance_cycles: int
+    incomplete_rebalance_cycles: int
+    emergency_risk_cycles: int
+    total_executed_cycles: int
     min_required_cycles: int
     dual_clock_met: bool
     missing_calendar_days: int
@@ -183,6 +197,9 @@ class PaperE5Verdict:
             "elapsed_days": self.elapsed_days,
             "min_required_days": self.min_required_days,
             "completed_rebalance_cycles": self.completed_rebalance_cycles,
+            "incomplete_rebalance_cycles": self.incomplete_rebalance_cycles,
+            "emergency_risk_cycles": self.emergency_risk_cycles,
+            "total_executed_cycles": self.total_executed_cycles,
             "min_required_cycles": self.min_required_cycles,
             "dual_clock_met": self.dual_clock_met,
             "missing_calendar_days": self.missing_calendar_days,
@@ -220,6 +237,19 @@ def _validate_float_seq(values: Sequence[float], label: str) -> list[float]:
     return [_require_finite_float(v, f"{label}[{idx}]") for idx, v in enumerate(values)]
 
 
+def _slippage_ci95_upper(
+    records: Sequence[CycleSlippageRecord],
+) -> tuple[float, float, float]:
+    """Return `(mean_excess_bps, t_critical, ci95_upper_bps)` for `len(records) >= 2`."""
+    k = len(records)
+    excess = [c.excess_slippage_bps for c in records]
+    mean_ex = sum(excess) / k
+    var_ex = sum((x - mean_ex) ** 2 for x in excess) / (k - 1)
+    se_ex = math.sqrt(max(0.0, var_ex)) / math.sqrt(k)
+    t_crit = student_t_critical_95(k - 1)
+    return mean_ex, t_crit, mean_ex + t_crit * se_ex
+
+
 def evaluate_paper_e5(
     *,
     stop_spec: StopConditionsSpec,
@@ -239,9 +269,9 @@ def evaluate_paper_e5(
     records_chain_head_sha256: str = "",
     protocol_path: Path | None = None,
 ) -> PaperE5Verdict:
-    """Deterministically adjudicate G6 paper-trading readiness for E5 under Decision 0058."""
+    """Deterministically adjudicate G6 paper-trading readiness for E5 under Decisions 0058/0059."""
     protocol = verdict.load_protocol_spec(protocol_path)
-    validate_stop_conditions(stop_spec, protocol)
+    validate_stop_conditions(stop_spec, protocol, protocol_path=protocol_path)
 
     init_eq = _require_pos_float(initial_equity_usd, "initial_equity_usd")
     n = len(trading_dates)
@@ -287,9 +317,10 @@ def evaluate_paper_e5(
     fail_reasons: list[str] = []
     warn_reasons: list[str] = []
 
-    # 1. Strict frozen trading-calendar continuity check.
+    # 1. Strict frozen trading-calendar continuity check & pre-committed rebalance schedule.
     missing_cal_days = 0
     date_set: set[date] = set()
+    sched_date_set: set[date] = set()
     if n > 0:
         for idx, d in enumerate(trading_dates):
             if type(d) is not date:
@@ -307,9 +338,23 @@ def evaluate_paper_e5(
         missing_cal_days = len(set(expected) - date_set)
         if missing_cal_days > 0:
             fail_reasons.append("missing_trading_calendar_days")
+        sched_date_set = set(
+            scheduled_rebalance_dates(
+                calendar_id,
+                trading_dates[0],
+                trading_dates[-1],
+                stop_spec.rebalance_cadence,
+                stop_spec.rebalance_weekday,
+            )
+        )
 
-    # Validate rebalance cycle records belong strictly to this session window and are unique.
+    # Validate rebalance cycles against pre-committed schedule, identity, and completion rule.
     seen_cycle_ids: set[str] = set()
+    seen_scheduled_dates: set[date] = set()
+    completed_scheduled: list[CycleSlippageRecord] = []
+    incomplete_scheduled: list[CycleSlippageRecord] = []
+    emergency_cycles: list[CycleSlippageRecord] = []
+
     for idx, cyc in enumerate(cycle_slippages):
         if cyc.cycle_id in seen_cycle_ids:
             raise ValueError(f"重复的调仓周期编号：{cyc.cycle_id!r}")
@@ -318,8 +363,25 @@ def evaluate_paper_e5(
             raise ValueError(
                 f"第 {idx} 条调仓滑点日期 {cyc.as_of_date.isoformat()} 不在本期交易日列表中"
             )
+        if cyc.cycle_kind == "scheduled":
+            if cyc.as_of_date not in sched_date_set:
+                raise ValueError(
+                    f"scheduled 调仓周期 {cyc.cycle_id!r} 的日期 {cyc.as_of_date.isoformat()} "
+                    f"不在事前约定的 {stop_spec.rebalance_cadence} 调仓日程内"
+                )
+            if cyc.as_of_date in seen_scheduled_dates:
+                raise ValueError(
+                    f"同一预定调仓日 {cyc.as_of_date.isoformat()} 不得重复登记多个 scheduled 周期"
+                )
+            seen_scheduled_dates.add(cyc.as_of_date)
+            if cyc.fill_ratio >= stop_spec.min_cycle_fill_ratio - 1e-9:
+                completed_scheduled.append(cyc)
+            else:
+                incomplete_scheduled.append(cyc)
+        else:
+            emergency_cycles.append(cyc)
 
-    # 2. Return basis & excess return construction (matching Decision 0045 / Gate E3).
+    # 2. Return basis & excess return construction (Decision 0045 / Gate E3).
     max_abs_net_exp: float | None = None
     if stop_spec.return_basis == "excess_over_risk_free":
         if risk_free_returns is None:
@@ -377,7 +439,7 @@ def evaluate_paper_e5(
     if any(r <= -stop_spec.max_daily_loss_pct for r in net_rets):
         fail_reasons.append("daily_loss_breach")
 
-    # 4. Layer 1: engineering, reconciliation, hash chain, halt latch.
+    # 4. Layer 1: engineering, reconciliation, incomplete cycles, hash chain, halt latch.
     if reconciliation_errors > stop_spec.max_reconciliation_errors:
         fail_reasons.append("reconciliation_errors_nonzero")
     if unhandled_runtime_errors > 0:
@@ -386,6 +448,8 @@ def evaluate_paper_e5(
         fail_reasons.append("data_gap_breach")
     elif data_gap_periods > 0:
         fail_reasons.append("data_gap_nonzero")
+    if len(incomplete_scheduled) > stop_spec.max_incomplete_cycles:
+        fail_reasons.append("incomplete_rebalance_cycle_breach")
     if not ledger_chain_valid:
         fail_reasons.append("ledger_chain_invalid")
     if halted_by_stop_condition:
@@ -398,11 +462,14 @@ def evaluate_paper_e5(
 
     layer1_passed = len(fail_reasons) == 0
 
-    # 5. Dual clock status.
-    completed_cycles = len(cycle_slippages)
-    dual_clock_met = (n >= min_days) and (completed_cycles >= min_cycles)
+    # 5. Dual clock status (ONLY completed scheduled cycles count toward min_required_cycles).
+    completed_cycles_n = len(completed_scheduled)
+    incomplete_cycles_n = len(incomplete_scheduled)
+    emergency_cycles_n = len(emergency_cycles)
+    total_executed_n = len(cycle_slippages)
+    dual_clock_met = (n >= min_days) and (completed_cycles_n >= min_cycles)
 
-    # 6. Layer 3: asymmetric non-collapse statistical checks (drawdown, CUSUM, HAC t_stat(0)).
+    # 6. Layer 3: asymmetric non-collapse statistical checks (drawdown, mandatory CUSUM, t_hac(0)).
     layer3_fails: list[str] = []
     if max_dd_sigma > stop_spec.hard_drawdown_cap_sigma:
         layer3_fails.append("hard_drawdown_sigma_breach")
@@ -444,7 +511,7 @@ def evaluate_paper_e5(
     fail_reasons.extend(layer3_fails)
     layer3_passed = len(layer3_fails) == 0
 
-    # 7. Layer 2: realized slippage excess mean + exact Student-t 95% upper CI <= 0.
+    # 7. Layer 2: conservative realized slippage Student-t 95% upper CI <= 0.
     mean_realized: float | None = None
     mean_budgeted: float | None = None
     mean_excess: float | None = None
@@ -453,18 +520,22 @@ def evaluate_paper_e5(
     mean_fill_ratio: float | None = None
     layer2_passed: bool | None = None
 
-    if completed_cycles > 0:
-        mean_realized = sum(c.realized_slippage_bps for c in cycle_slippages) / completed_cycles
-        mean_budgeted = sum(c.budgeted_slippage_bps for c in cycle_slippages) / completed_cycles
-        mean_fill_ratio = sum(c.fill_ratio for c in cycle_slippages) / completed_cycles
-        excess_list = [c.excess_slippage_bps for c in cycle_slippages]
-        mean_excess = sum(excess_list) / completed_cycles
-        if completed_cycles >= 2:
-            var_ex = sum((x - mean_excess) ** 2 for x in excess_list) / (completed_cycles - 1)
-            se_ex = math.sqrt(max(0.0, var_ex)) / math.sqrt(completed_cycles)
-            t_crit = student_t_critical_95(completed_cycles - 1)
-            ci95_upper = mean_excess + t_crit * se_ex
-            if completed_cycles >= min_cycles:
+    if total_executed_n > 0:
+        mean_realized = sum(c.realized_slippage_bps for c in cycle_slippages) / total_executed_n
+        mean_budgeted = sum(c.budgeted_slippage_bps for c in cycle_slippages) / total_executed_n
+        mean_fill_ratio = sum(c.fill_ratio for c in cycle_slippages) / total_executed_n
+        mean_excess = sum(c.excess_slippage_bps for c in cycle_slippages) / total_executed_n
+        if total_executed_n >= 2:
+            _, t_crit_all, ci_all = _slippage_ci95_upper(cycle_slippages)
+            ci_eff = ci_all
+            t_crit = t_crit_all
+            if completed_cycles_n >= 2:
+                _, t_crit_sched, ci_sched = _slippage_ci95_upper(completed_scheduled)
+                if ci_sched > ci_eff:
+                    ci_eff = ci_sched
+                    t_crit = t_crit_sched
+            ci95_upper = ci_eff
+            if completed_cycles_n >= min_cycles:
                 layer2_passed = ci95_upper <= 0.0
                 if (
                     dual_clock_met
@@ -500,7 +571,10 @@ def evaluate_paper_e5(
         records_chain_head_sha256=records_chain_head_sha256,
         elapsed_days=n,
         min_required_days=min_days,
-        completed_rebalance_cycles=completed_cycles,
+        completed_rebalance_cycles=completed_cycles_n,
+        incomplete_rebalance_cycles=incomplete_cycles_n,
+        emergency_risk_cycles=emergency_cycles_n,
+        total_executed_cycles=total_executed_n,
         min_required_cycles=min_cycles,
         dual_clock_met=dual_clock_met,
         missing_calendar_days=missing_cal_days,
