@@ -1434,7 +1434,7 @@ def test_store_hash_chain_tampering_halt_latch_and_cli(
 
 
 def test_self_audit_adversarial_edge_cases(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # 1. Unsorted fill_time inside PaperPortfolio.step_period raises ValueError.
     port = paper.PaperPortfolio(
@@ -1668,3 +1668,104 @@ def test_self_audit_adversarial_edge_cases(
     )
     with pytest.raises(paper.PaperIntegrityError, match="不可逆硬停机之后"):
         paper.load_paper_session(store, spec_post.strategy_id)
+
+    # 5. Strict strategy_id allowlist blocks '.', leading dot, control chars, '..', and >64 chars.
+    for bad_sid in (".", ".hidden", "bad\nline", "bad\rid", "bad\x00id", "foo..bar", "a" * 65):
+        with pytest.raises(ValueError, match="strategy_id"):
+            paper.StopConditionsSpec(
+                strategy_id=bad_sid,
+                universe="U2",
+                return_basis="excess_over_risk_free",
+                expected_annual_vol=0.12,
+                cusum_spec=_u2_cusum(),
+            )
+        with pytest.raises(ValueError, match="strategy_id"):
+            paper.paper_spec_key(bad_sid)
+
+    # 6. Boolean seq=True (True == 1 trap) & non-bool halted rejected even with valid SHA-256.
+    spec_bool = paper.StopConditionsSpec(
+        strategy_id="u2-bool-trap",
+        universe="U2",
+        return_basis="excess_over_risk_free",
+        expected_annual_vol=0.12,
+        cusum_spec=_u2_cusum(),
+    )
+    paper.init_paper_session_store(
+        store,
+        spec_bool,
+        initial_equity_usd=10_000.0,
+        accounting_mode="cash_and_holdings",
+        created_at_utc=_utc(2027, 2, 1, 0, 0),
+    )
+    bool_seq_body = dict(forged_body)
+    bool_seq_body["strategy_id"] = spec_bool.strategy_id
+    bool_seq_body["stop_spec_sha256"] = spec_bool.spec_sha256()
+    bool_seq_body["prev_sha256"] = paper.GENESIS_SHA256
+    bool_seq_body["day"] = nyse_25[0].isoformat()
+    bool_seq_body["seq"] = True  # True == 1 in Python; must be rejected!
+    raw_bool = json.dumps(
+        bool_seq_body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    bool_doc = dict(bool_seq_body)
+    bool_doc["record_sha256"] = hashlib.sha256(raw_bool).hexdigest()
+    day0_key = paper.paper_day_key(spec_bool.strategy_id, nyse_25[0])
+    store.put(day0_key, json.dumps(bool_doc, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    with pytest.raises(paper.PaperIntegrityError, match="序号"):
+        paper.load_paper_session(store, spec_bool.strategy_id)
+
+    # Replace day0 with non-boolean halted="true" and valid seq=1 -> must reject!
+    bad_halt_body = dict(bool_seq_body)
+    bad_halt_body["seq"] = 1
+    bad_halt_body["halted"] = "true"
+    raw_halt = json.dumps(
+        bad_halt_body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    bad_halt_doc = dict(bad_halt_body)
+    bad_halt_doc["record_sha256"] = hashlib.sha256(raw_halt).hexdigest()
+    (tmp_path / day0_key).write_bytes(
+        json.dumps(bad_halt_doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    with pytest.raises(paper.PaperIntegrityError, match="halted 必须是布尔值"):
+        paper.load_paper_session(store, spec_bool.strategy_id)
+
+    # 7. CLI honors --repo protocol_path and never echoes arbitrary RuntimeError numbers (Rule 3).
+    custom_repo = tmp_path / "custom_repo"
+    (custom_repo / "config").mkdir(parents=True)
+    rc_missing_proto = cli.main(
+        [
+            "paper",
+            "evaluate",
+            "--repo",
+            str(custom_repo),
+            "--strategy",
+            spec_daily.strategy_id,
+            "--local",
+            str(tmp_path),
+            "--no-write",
+        ]
+    )
+    assert rc_missing_proto == 1
+    out_missing_proto = capsys.readouterr().out
+    assert "config/protocol.toml" in out_missing_proto
+    assert "custom_repo" in out_missing_proto
+
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("derived_metric=9.8765")
+
+    monkeypatch.setattr(paper, "evaluate_stored_paper_session", _boom)
+    rc_boom = cli.main(
+        [
+            "paper",
+            "evaluate",
+            "--strategy",
+            spec_daily.strategy_id,
+            "--local",
+            str(tmp_path),
+            "--no-write",
+        ]
+    )
+    assert rc_boom == 1
+    out_boom = capsys.readouterr().out
+    assert "RuntimeError" in out_boom
+    assert "9.8765" not in out_boom
+    assert "derived_metric" not in out_boom

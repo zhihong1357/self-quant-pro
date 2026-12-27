@@ -16,8 +16,8 @@
      - **`portfolio.py`**：支持 U2 `cash_and_holdings` 与 U1 `perp_margin` 双模式，每期校验成交时间因果非降序、盯市价完整与精确权益守恒恒等式，爆仓后不可逆停机；
      - **`stops.py`（闭合第 50 轮 P2-1 与 P2-2）**：事前冻结 `StopConditionsSpec` 与规范 `spec_sha256()`，**强制必选**单侧 Page CUSUM（`cusum_spec` 不可省略，强检匹配冻结 `[kill_switch]` 的 `haircut >= 0.50`、`slack_fraction == 0.50`、`warn_h <= 0.70 * retire_h`）与事前调仓日程完成规则（`rebalance_cadence`、`rebalance_weekday`、`scheduled_rebalance_dates`、`min_cycle_fill_ratio = 1.0`、`max_incomplete_cycles = 0`）；
      - **`e5.py`（闭合第 50 轮 P2-1 与 P2-2）**：直接读冻结 `config/protocol.toml`（写入 `protocol_sha256`），核验双时钟仅计已完成且符合预定日程（单日最多 1 次）的 `scheduled` 周期（未完成与 `emergency_risk` 绝不虚增周期数）、冻结交易日历零缺日、净值/收益一致、双收益口径、双侧保守精确小样本 Student-t 95% 滑点超额置信上界 `max(all_executed, completed_scheduled) <= 0` 及必选 CUSUM + `Bartlett + EWC(12)` 非崩溃检验；
-     - **`store.py` & `cli.py`**：`Store.put` 只增写入 `derived/paper/<strategy_id>/` 全链 SHA-256 校验（含 `cycle_kind` 合法性、单日不重登记 `scheduled`、硬停机后禁续写）；`sqp paper evaluate` 严守规则 3 仅打印非数值治理摘要与指纹（退出码 `0/3/2/1`）；
-     - **`tests/test_paper_engine.py`**：13 组全覆盖及对抗回归测试（含有效期落于开盘/盘中/收盘及未来成交量不变性、CUSUM 缺配拒收与 `warn`/`retired` 转换、同日多 ID 拒收、极小成交比拦截、`emergency_risk` 不虚增周期且保留滑点审计等）。
+     - **`store.py` & `cli.py`**：`Store.put` 只增写入 `derived/paper/<strategy_id>/` 全链 SHA-256 校验（`strategy_id` 严控白名单正则防路径遍历/控制字符、强检 `schema_version`/`seq` 严格整数防 `True==1` 陷阱与 `halted` 布尔校验、`cycle_kind` 合法性、单日不重登记 `scheduled`、硬停机后禁续写）；`sqp paper evaluate` 严格透传 `--repo` 冻结规程路径并严守规则 3 仅打印非数值治理摘要/指纹与异常类名（退出码 `0/3/2/1`）；
+     - **`tests/test_paper_engine.py`**：13 组全覆盖及对抗回归测试（含有效期落于开盘/盘中/收盘及未来成交量不变性、CUSUM 缺配拒收与 `warn`/`retired` 转换、同日多 ID 拒收、极小成交比拦截、`emergency_risk` 不虚增周期且保留滑点审计，以及 `strategy_id` 白名单、`seq=True`/`halted="true"` 拒收与 `--repo` / 规则 3 异常脱敏回归）。
 
 **下一步**
 - 将 **第 51 轮修复复审包（`review_package_b51_pr65_round50_fixes.md`）** 交独立审查模型复审签字（同时可同步开展安全/合规复核）；

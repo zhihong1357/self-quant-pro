@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -40,6 +41,7 @@ ReturnBasis = Literal["excess_over_risk_free", "self_financing_long_short"]
 RebalanceCadence = Literal["daily", "weekly", "monthly"]
 
 _DEFAULT_PROTOCOL_FILE = Path(__file__).resolve().parents[3] / config.PROTOCOL_PATH
+_STRATEGY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def _require_int_in_range(value: int, label: str, *, lo: int, hi: int | None = None) -> int:
@@ -153,8 +155,11 @@ class StopConditionsSpec:
 
     def __post_init__(self) -> None:
         sid = _require_nonempty_str(self.strategy_id, "strategy_id")
-        if any(ch in sid for ch in ("/", "\\", "..", " ")):
-            raise ValueError("strategy_id 不能包含路径分隔符或空格")
+        if not _STRATEGY_ID_RE.match(sid) or ".." in sid:
+            raise ValueError(
+                "strategy_id 仅允许字母/数字开头，含字母、数字、点、下划线或连字符"
+                "（最长 64 位，且不含 ..）"
+            )
         if self.universe not in ("U1", "U2"):
             raise ValueError(f"不支持的研究宇宙：{self.universe!r}（仅允许 U1 / U2）")
         if self.return_basis not in ("excess_over_risk_free", "self_financing_long_short"):

@@ -35,6 +35,7 @@ PAPER_SCHEMA_VERSION = 1
 GENESIS_SHA256 = "0" * 64
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_STRATEGY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 class PaperIntegrityError(ValueError):
@@ -62,8 +63,11 @@ def _validate_commit(commit: str) -> str:
 
 def _validate_strategy_id(strategy_id: str) -> str:
     sid = _require_nonempty_str(strategy_id, "strategy_id")
-    if any(ch in sid for ch in ("/", "\\", "..", " ")):
-        raise ValueError("strategy_id 不能包含路径分隔符或空格")
+    if not _STRATEGY_ID_RE.match(sid) or ".." in sid:
+        raise ValueError(
+            "strategy_id 仅允许字母/数字开头，含字母、数字、点、下划线或连字符"
+            "（最长 64 位，且不含 ..）"
+        )
     return sid
 
 
@@ -159,8 +163,11 @@ def load_paper_session(store: storage.Store, strategy_id: str) -> StoredPaperSes
     spec_body = {k: v for k, v in spec_doc.items() if k != "spec_record_sha256"}
     if _sha256_dict(spec_body) != recorded_spec_hash:
         raise PaperIntegrityError("模拟盘规格哈希校验失败（疑似被篡改）")
-    if spec_doc.get("schema_version") != PAPER_SCHEMA_VERSION:
-        raise PaperIntegrityError(f"不支持的模拟盘规格版本：{spec_doc.get('schema_version')!r}")
+    if (
+        type(spec_doc.get("schema_version")) is not int
+        or spec_doc.get("schema_version") != PAPER_SCHEMA_VERSION
+    ):
+        raise PaperIntegrityError("不支持的模拟盘规格版本")
     if spec_doc.get("strategy_id") != sid:
         raise PaperIntegrityError("模拟盘规格 strategy_id 与请求不一致")
 
@@ -218,16 +225,17 @@ def load_paper_session(store: storage.Store, strategy_id: str) -> StoredPaperSes
         body = {k: v for k, v in doc.items() if k != "record_sha256"}
         if _sha256_dict(body) != rec_hash:
             raise PaperIntegrityError(f"日报 {key} SHA-256 哈希校验失败（疑似被篡改）")
-        if doc.get("schema_version") != PAPER_SCHEMA_VERSION:
+        if (
+            type(doc.get("schema_version")) is not int
+            or doc.get("schema_version") != PAPER_SCHEMA_VERSION
+        ):
             raise PaperIntegrityError(f"日报 {key} 版本不匹配")
         if doc.get("strategy_id") != sid:
             raise PaperIntegrityError(f"日报 {key} strategy_id 不一致")
         if doc.get("day") != file_day_str:
-            raise PaperIntegrityError(f"日报 {key} 内部日期 {doc.get('day')!r} 与文件名不一致")
-        if doc.get("seq") != expected_seq:
-            raise PaperIntegrityError(
-                f"日报 {key} 序号 {doc.get('seq')!r} 与期望 {expected_seq} 不连续"
-            )
+            raise PaperIntegrityError(f"日报 {key} 内部日期与文件名不一致")
+        if type(doc.get("seq")) is not int or doc.get("seq") != expected_seq:
+            raise PaperIntegrityError(f"日报 {key} 序号与期望 {expected_seq} 不连续")
         if doc.get("prev_sha256") != prev_hash:
             raise PaperIntegrityError(f"日报 {key} 前序哈希链断裂")
         if doc.get("stop_spec_sha256") != expected_spec_sha:
@@ -240,7 +248,10 @@ def load_paper_session(store: storage.Store, strategy_id: str) -> StoredPaperSes
             raise PaperIntegrityError(f"日报 {key} 日期无效：{exc}") from exc
         if prev_day is not None and parsed_day <= prev_day:
             raise PaperIntegrityError(f"日报 {key} 日期未严格递增")
-        if doc.get("halted") is True:
+        halted_raw = doc.get("halted")
+        if type(halted_raw) is not bool:
+            raise PaperIntegrityError(f"日报 {key} 字段 halted 必须是布尔值")
+        if halted_raw:
             seen_halt = True
         prev_day = parsed_day
         prev_hash = rec_hash
@@ -280,14 +291,14 @@ def _strict_optional_float_field(rec: dict[str, object], key: str, day: str) -> 
 def _strict_nonneg_int_field(rec: dict[str, object], key: str, day: str) -> int:
     val = rec.get(key, 0)
     if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-        raise PaperIntegrityError(f"日报 {day} 字段 {key} 必须是非负整数，实际为 {val!r}")
+        raise PaperIntegrityError(f"日报 {day} 字段 {key} 必须是非负整数")
     return val
 
 
 def _strict_bool_field(rec: dict[str, object], key: str, day: str) -> bool:
     val = rec.get(key, False)
     if type(val) is not bool:
-        raise PaperIntegrityError(f"日报 {day} 字段 {key} 必须是布尔值，实际为 {val!r}")
+        raise PaperIntegrityError(f"日报 {day} 字段 {key} 必须是布尔值")
     return val
 
 

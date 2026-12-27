@@ -554,6 +554,7 @@ def _shadow_reconcile_vision(args: argparse.Namespace) -> int:
 
 
 def _paper_evaluate(args: argparse.Namespace) -> int:
+    root = Path(args.repo)
     factory, _ = _store_factory(args)
     try:
         code_commit = _resolve_verify_code_commit(args)
@@ -561,13 +562,14 @@ def _paper_evaluate(args: argparse.Namespace) -> int:
             factory(),
             args.strategy,
             code_commit=code_commit,
+            protocol_path=root / config.PROTOCOL_PATH,
             write_report=not args.no_write,
         )
     except (paper.PaperIntegrityError, ValueError, FileExistsError, storage.ObjectExists) as exc:
         print(f"G6 模拟盘 E5 评估校验失败：{exc}")
         return 1
-    except Exception as exc:
-        print(f"G6 模拟盘 E5 评估异常：{type(exc).__name__}: {exc}"[:300])
+    except Exception as exc:  # only the type: a message may carry numbers (decision 0011)
+        print(f"G6 模拟盘 E5 评估异常：{_error_name(exc)}")
         return 1
 
     l1_txt = "通过" if verdict_obj.layer1_engineering_passed else "未通过"
