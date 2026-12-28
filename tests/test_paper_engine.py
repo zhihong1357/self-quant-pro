@@ -742,7 +742,7 @@ def test_cusum_warn_and_retired_transitions_in_monitor_and_e5() -> None:
             fill_ratio=1.0,
             cycle_kind="scheduled",
         )
-        for i, d in enumerate(sched[:8])
+        for i, d in enumerate(sched)
     ]
 
     # Mild positive series first 53 days, then steady small drawdown last 10 days so t_hac stays
@@ -851,7 +851,25 @@ def test_e5_u2_pass_pending_fail_fast_calendar_slippage_and_p2_rebalance_rules()
     )
     rets, curve = _build_synthetic_returns(63, mean=0.0008, sd=0.005, seed=7)
     rf = [0.0001] * 63
-    cycles_6 = [
+
+    def _complete_u2_cycles(
+        sched_dates: list[date],
+        executed_prefix: list[paper.CycleSlippageRecord],
+    ) -> list[paper.CycleSlippageRecord]:
+        covered = {c.as_of_date for c in executed_prefix if c.cycle_kind == "scheduled"}
+        holds = [
+            paper.CycleSlippageRecord(
+                cycle_id=f"U2-HOLD-{d.isoformat()}",
+                as_of_date=d,
+                cycle_kind="scheduled",
+                outcome="no_trade_hold",
+            )
+            for d in sched_dates
+            if d not in covered
+        ]
+        return [*executed_prefix, *holds]
+
+    cycles_6_exec = [
         paper.CycleSlippageRecord(
             cycle_id=f"U2-C{i}",
             as_of_date=sched_u2[i],
@@ -863,8 +881,9 @@ def test_e5_u2_pass_pending_fail_fast_calendar_slippage_and_p2_rebalance_rules()
         )
         for i in range(6)
     ]
+    cycles_6 = _complete_u2_cycles(sched_u2, cycles_6_exec)
 
-    # 1. Healthy U2 (63 NYSE days + 6 completed scheduled cycles + slippage CI95 < budget) -> pass.
+    # 1. Healthy U2 (63 NYSE days + 6 executed scheduled + remaining no_trade_hold) -> pass.
     v_pass = paper.evaluate_paper_e5(
         stop_spec=spec_u2,
         trading_dates=days_63,
@@ -877,7 +896,11 @@ def test_e5_u2_pass_pending_fail_fast_calendar_slippage_and_p2_rebalance_rules()
     assert v_pass.status == "pass"
     assert v_pass.e5_eligible
     assert v_pass.dual_clock_met
+    assert v_pass.expected_scheduled_cycles == len(sched_u2)
+    assert v_pass.missing_scheduled_cycles == 0
+    assert v_pass.missing_scheduled_dates == ()
     assert v_pass.completed_rebalance_cycles == 6
+    assert v_pass.no_trade_scheduled_cycles == len(sched_u2) - 6
     assert v_pass.incomplete_rebalance_cycles == 0
     assert v_pass.layer1_engineering_passed
     assert v_pass.layer2_slippage_passed is True
@@ -933,18 +956,21 @@ def test_e5_u2_pass_pending_fail_fast_calendar_slippage_and_p2_rebalance_rules()
 
     # 4. Round 50 P2-2: Almost-unfilled scheduled cycles (fill_ratio=0.01) do NOT count toward
     #    completed_rebalance_cycles and fail Layer 1 (incomplete_rebalance_cycle_breach).
-    tiny_fill_cycles = [
-        *cycles_6[:5],
-        paper.CycleSlippageRecord(
-            cycle_id="U2-TINY",
-            as_of_date=sched_u2[5],
-            executed_notional_usd=50.0,
-            realized_slippage_bps=0.1,
-            budgeted_slippage_bps=3.0,
-            fill_ratio=0.01,
-            cycle_kind="scheduled",
-        ),
-    ]
+    tiny_fill_cycles = _complete_u2_cycles(
+        sched_u2,
+        [
+            *cycles_6_exec[:5],
+            paper.CycleSlippageRecord(
+                cycle_id="U2-TINY",
+                as_of_date=sched_u2[5],
+                executed_notional_usd=50.0,
+                realized_slippage_bps=0.1,
+                budgeted_slippage_bps=3.0,
+                fill_ratio=0.01,
+                cycle_kind="scheduled",
+            ),
+        ],
+    )
     v_tiny = paper.evaluate_paper_e5(
         stop_spec=spec_u2,
         trading_dates=days_63,
@@ -956,24 +982,28 @@ def test_e5_u2_pass_pending_fail_fast_calendar_slippage_and_p2_rebalance_rules()
     )
     assert v_tiny.completed_rebalance_cycles == 5
     assert v_tiny.incomplete_rebalance_cycles == 1
+    assert v_tiny.missing_scheduled_cycles == 0
     assert not v_tiny.dual_clock_met
     assert v_tiny.status == "fail"
     assert "incomplete_rebalance_cycle_breach" in v_tiny.fail_reasons
 
     # 5. Round 50 P2-2: Emergency risk exit on same day does NOT inflate completed_rebalance_cycles,
     #    AND awful slippage inside emergency_risk still fails Layer 2!
-    emerg_bad_slip = [
-        *cycles_6[:5],
-        paper.CycleSlippageRecord(
-            cycle_id="U2-EMERG-1",
-            as_of_date=sched_u2[0],
-            executed_notional_usd=5000.0,
-            realized_slippage_bps=1.0,
-            budgeted_slippage_bps=3.0,
-            fill_ratio=1.0,
-            cycle_kind="emergency_risk",
-        ),
-    ]
+    emerg_bad_slip = _complete_u2_cycles(
+        sched_u2,
+        [
+            *cycles_6_exec[:5],
+            paper.CycleSlippageRecord(
+                cycle_id="U2-EMERG-1",
+                as_of_date=sched_u2[0],
+                executed_notional_usd=5000.0,
+                realized_slippage_bps=1.0,
+                budgeted_slippage_bps=3.0,
+                fill_ratio=1.0,
+                cycle_kind="emergency_risk",
+            ),
+        ],
+    )
     v_emerg_pend = paper.evaluate_paper_e5(
         stop_spec=spec_u2,
         trading_dates=days_63,
@@ -985,6 +1015,7 @@ def test_e5_u2_pass_pending_fail_fast_calendar_slippage_and_p2_rebalance_rules()
     )
     assert v_emerg_pend.completed_rebalance_cycles == 5
     assert v_emerg_pend.emergency_risk_cycles == 1
+    assert v_emerg_pend.missing_scheduled_cycles == 0
     assert v_emerg_pend.status == "pending"  # emergency cycle cannot spoof 6th scheduled cycle!
 
     # With 6 completed scheduled cycles + 1 awful emergency exit -> Layer 2 catches bad slippage.
@@ -1013,26 +1044,33 @@ def test_e5_u2_pass_pending_fail_fast_calendar_slippage_and_p2_rebalance_rules()
     assert "slippage_ci95_exceeds_budget" in v_emerg_fail.fail_reasons
 
     # 6. Dual clock unmet (62 days or 5 cycles) -> pending (never passes early).
+    sched_62 = list(
+        paper.scheduled_rebalance_dates("nyse_trading_days", days_63[0], days_63[61], "weekly")
+    )
     v_pend = paper.evaluate_paper_e5(
         stop_spec=spec_u2,
         trading_dates=days_63[:62],
         period_net_returns=rets[:62],
         equity_curve=curve[:62],
         initial_equity_usd=10_000.0,
-        cycle_slippages=cycles_6[:5],
+        cycle_slippages=_complete_u2_cycles(sched_62, cycles_6_exec[:5]),
         risk_free_returns=rf[:62],
     )
     assert v_pend.status == "pending"
+    assert v_pend.missing_scheduled_cycles == 0
     assert not v_pend.e5_eligible
 
     # 7. Fail-fast during pending on reconciliation error.
+    sched_10 = list(
+        paper.scheduled_rebalance_dates("nyse_trading_days", days_63[0], days_63[9], "weekly")
+    )
     v_fast = paper.evaluate_paper_e5(
         stop_spec=spec_u2,
         trading_dates=days_63[:10],
         period_net_returns=rets[:10],
         equity_curve=curve[:10],
         initial_equity_usd=10_000.0,
-        cycle_slippages=cycles_6[:1],
+        cycle_slippages=_complete_u2_cycles(sched_10, cycles_6_exec[:1]),
         risk_free_returns=rf[:10],
         reconciliation_errors=1,
     )
@@ -1057,14 +1095,14 @@ def test_e5_u2_pass_pending_fail_fast_calendar_slippage_and_p2_rebalance_rules()
         cycle_slippages=[
             paper.CycleSlippageRecord(
                 cycle_id=f"U2-D{i}",
-                as_of_date=sched_drop[i],
+                as_of_date=d,
                 executed_notional_usd=5000.0,
                 realized_slippage_bps=1.0,
                 budgeted_slippage_bps=3.0,
                 fill_ratio=1.0,
                 cycle_kind="scheduled",
             )
-            for i in range(6)
+            for i, d in enumerate(sched_drop)
         ],
         risk_free_returns=rf,
     )
@@ -1074,18 +1112,21 @@ def test_e5_u2_pass_pending_fail_fast_calendar_slippage_and_p2_rebalance_rules()
 
     # 9. Slippage mean slightly BELOW budget, but noisy variance pushes
     # Student-t CI95 upper > 0 -> fail.
-    noisy_cycles = [
-        paper.CycleSlippageRecord(
-            cycle_id=f"U2-N{i}",
-            as_of_date=sched_u2[i],
-            executed_notional_usd=5000.0,
-            realized_slippage_bps=val,
-            budgeted_slippage_bps=3.0,
-            fill_ratio=1.0,
-            cycle_kind="scheduled",
-        )
-        for i, val in enumerate([0.5, 5.2, 0.4, 5.1, 0.6, 5.0])
-    ]
+    noisy_cycles = _complete_u2_cycles(
+        sched_u2,
+        [
+            paper.CycleSlippageRecord(
+                cycle_id=f"U2-N{i}",
+                as_of_date=sched_u2[i],
+                executed_notional_usd=5000.0,
+                realized_slippage_bps=val,
+                budgeted_slippage_bps=3.0,
+                fill_ratio=1.0,
+                cycle_kind="scheduled",
+            )
+            for i, val in enumerate([0.5, 5.2, 0.4, 5.1, 0.6, 5.0])
+        ],
+    )
     v_slip = paper.evaluate_paper_e5(
         stop_spec=spec_u2,
         trading_dates=days_63,
@@ -1285,11 +1326,11 @@ def test_store_hash_chain_tampering_halt_latch_and_cli(
             "nyse_trading_days", date(2027, 2, 1), date(2027, 6, 30), frequency="daily"
         )
     )[:63]
-    sched_set = set(
-        paper.scheduled_rebalance_dates("nyse_trading_days", nyse_days[0], nyse_days[-1], "weekly")[
-            :6
-        ]
+    all_sched = list(
+        paper.scheduled_rebalance_dates("nyse_trading_days", nyse_days[0], nyse_days[-1], "weekly")
     )
+    exec_sched_set = set(all_sched[:6])
+    hold_sched_set = set(all_sched[6:])
     rets, curve = _build_synthetic_returns(63, mean=0.0009, sd=0.005, seed=31)
     peak = 10_000.0
     cyc_idx = 0
@@ -1297,7 +1338,7 @@ def test_store_hash_chain_tampering_halt_latch_and_cli(
         peak = max(peak, eq)
         dd = max(0.0, (peak - eq) / peak)
         cyc = None
-        if day in sched_set:
+        if day in exec_sched_set:
             cyc_idx += 1
             cyc = paper.CycleSlippageRecord(
                 cycle_id=f"C-{cyc_idx}",
@@ -1307,6 +1348,14 @@ def test_store_hash_chain_tampering_halt_latch_and_cli(
                 budgeted_slippage_bps=3.0,
                 fill_ratio=1.0,
                 cycle_kind="scheduled",
+            )
+        elif day in hold_sched_set:
+            cyc_idx += 1
+            cyc = paper.CycleSlippageRecord(
+                cycle_id=f"H-{cyc_idx}",
+                as_of_date=day,
+                cycle_kind="scheduled",
+                outcome="no_trade_hold",
             )
         paper.append_paper_day_record(
             store,
@@ -1509,16 +1558,31 @@ def test_self_audit_adversarial_edge_cases(
     for _ in nyse_25:
         eq *= 1.0001
         rf_curve.append(eq)
+    cash_sched = paper.scheduled_rebalance_dates(
+        "nyse_trading_days", nyse_25[0], nyse_25[-1], "weekly"
+    )
+    cash_holds = [
+        paper.CycleSlippageRecord(
+            cycle_id=f"CASH-HOLD-{d.isoformat()}",
+            as_of_date=d,
+            cycle_kind="scheduled",
+            outcome="no_trade_hold",
+        )
+        for d in cash_sched
+    ]
     v_cash = paper.evaluate_paper_e5(
         stop_spec=spec,
         trading_dates=nyse_25,
         period_net_returns=[0.0001] * 25,
         equity_curve=rf_curve,
         initial_equity_usd=10_000.0,
-        cycle_slippages=[],
+        cycle_slippages=cash_holds,
         risk_free_returns=[0.0001] * 25,
     )
     assert v_cash.status == "pending"
+    assert v_cash.missing_scheduled_cycles == 0
+    assert v_cash.no_trade_scheduled_cycles == len(cash_sched)
+    assert v_cash.completed_rebalance_cycles == 0
 
     # 3. Same-day 1 scheduled + 1 emergency_risk allowed in store, duplicate scheduled rejected;
     #    only the scheduled cycle increments completed_rebalance_cycles (1/6) and CLI exits 3.
@@ -1769,3 +1833,384 @@ def test_self_audit_adversarial_edge_cases(
     assert "RuntimeError" in out_boom
     assert "9.8765" not in out_boom
     assert "derived_metric" not in out_boom
+
+
+# --- 6. Round 51 P2 Regressions: Schedule Completeness & Window-End Invariance ---
+
+
+def test_r51_p2_schedule_completeness_no_trade_hold_unfilled_and_slippage_parity(
+    tmp_path: Path,
+) -> None:
+    """Round 51 P2-A: Every scheduled rebalance date must be accounted for; no cherry-picking."""
+    nyse_63 = list(
+        calendar.expected_segment_dates(
+            "nyse_trading_days", date(2027, 2, 1), date(2027, 6, 30), frequency="daily"
+        )
+    )[:63]
+    rets, curve = _build_synthetic_returns(63, mean=0.0009, sd=0.005, seed=77)
+    rf = [0.0001] * 63
+
+    # 1. CycleSlippageRecord outcome validation guards (fail-closed on forged combinations).
+    with pytest.raises(ValueError, match="scheduled"):
+        paper.CycleSlippageRecord(
+            cycle_id="BAD-EMERG-HOLD",
+            as_of_date=nyse_63[0],
+            cycle_kind="emergency_risk",
+            outcome="no_trade_hold",
+        )
+    with pytest.raises(ValueError, match="executed_notional_usd 必须为 0"):
+        paper.CycleSlippageRecord(
+            cycle_id="BAD-HOLD-NOTIONAL",
+            as_of_date=nyse_63[0],
+            executed_notional_usd=100.0,
+            cycle_kind="scheduled",
+            outcome="no_trade_hold",
+        )
+    with pytest.raises(ValueError, match="不得填写"):
+        paper.CycleSlippageRecord(
+            cycle_id="BAD-HOLD-SLIP",
+            as_of_date=nyse_63[0],
+            realized_slippage_bps=0.0,
+            cycle_kind="scheduled",
+            outcome="no_trade_hold",
+        )
+    with pytest.raises(ValueError, match="fill_ratio 必须为 0 或 None"):
+        paper.CycleSlippageRecord(
+            cycle_id="BAD-UNFILLED-RATIO",
+            as_of_date=nyse_63[0],
+            fill_ratio=0.1,
+            cycle_kind="scheduled",
+            outcome="unfilled",
+        )
+
+    # 2. Daily schedule reviewer repro: 63 NYSE days, only 6 executed records, 57 omitted ->
+    #    MUST NOT pass; Layer 1 fails with exact missing_scheduled_cycles == 57 & missing dates.
+    spec_daily = paper.StopConditionsSpec(
+        strategy_id="u2-daily-r51",
+        universe="U2",
+        return_basis="excess_over_risk_free",
+        expected_annual_vol=0.12,
+        cusum_spec=_u2_cusum(),
+        rebalance_cadence="daily",
+    )
+    only_6_daily = [
+        paper.CycleSlippageRecord(
+            cycle_id=f"D-{i}",
+            as_of_date=nyse_63[i],
+            executed_notional_usd=2000.0,
+            realized_slippage_bps=1.0 + 0.1 * (i % 3),
+            budgeted_slippage_bps=3.0,
+            fill_ratio=1.0,
+            cycle_kind="scheduled",
+            outcome="executed",
+        )
+        for i in range(6)
+    ]
+    v_missing_daily = paper.evaluate_paper_e5(
+        stop_spec=spec_daily,
+        trading_dates=nyse_63,
+        period_net_returns=rets,
+        equity_curve=curve,
+        initial_equity_usd=10_000.0,
+        cycle_slippages=only_6_daily,
+        risk_free_returns=rf,
+    )
+    assert v_missing_daily.status == "fail"
+    assert not v_missing_daily.e5_eligible
+    assert not v_missing_daily.layer1_engineering_passed
+    assert v_missing_daily.expected_scheduled_cycles == 63
+    assert v_missing_daily.missing_scheduled_cycles == 57
+    assert v_missing_daily.missing_scheduled_dates == tuple(d.isoformat() for d in nyse_63[6:])
+    assert "missing_scheduled_rebalance_records" in v_missing_daily.fail_reasons
+
+    # 3. Complete daily schedule: 6 executed + 57 explicit no_trade_hold -> pass!
+    #    AND slippage statistics are bit-for-bit identical to the 6 executed cycles alone.
+    full_daily_with_holds = [
+        *only_6_daily,
+        *[
+            paper.CycleSlippageRecord(
+                cycle_id=f"D-HOLD-{i}",
+                as_of_date=nyse_63[i],
+                cycle_kind="scheduled",
+                outcome="no_trade_hold",
+            )
+            for i in range(6, 63)
+        ],
+    ]
+    v_full_daily = paper.evaluate_paper_e5(
+        stop_spec=spec_daily,
+        trading_dates=nyse_63,
+        period_net_returns=rets,
+        equity_curve=curve,
+        initial_equity_usd=10_000.0,
+        cycle_slippages=full_daily_with_holds,
+        risk_free_returns=rf,
+    )
+    assert v_full_daily.status == "pass"
+    assert v_full_daily.e5_eligible
+    assert v_full_daily.expected_scheduled_cycles == 63
+    assert v_full_daily.missing_scheduled_cycles == 0
+    assert v_full_daily.missing_scheduled_dates == ()
+    assert v_full_daily.no_trade_scheduled_cycles == 57
+    assert v_full_daily.completed_rebalance_cycles == 6
+    assert v_full_daily.total_executed_cycles == 6
+    # Verify exact slippage parity: no_trade_hold never enters or dilutes slippage CI95!
+    assert v_full_daily.mean_realized_slippage_bps == pytest.approx(
+        v_missing_daily.mean_realized_slippage_bps, abs=1e-12
+    )
+    assert v_full_daily.slippage_excess_ci95_upper_bps == pytest.approx(
+        v_missing_daily.slippage_excess_ci95_upper_bps, abs=1e-12
+    )
+
+    # 4. All 63 scheduled days as no_trade_hold (0 executed) -> Layer 1 passes (0 missing),
+    #    but dual clock is unmet (0/6 completed executed cycles) -> pending, NEVER pass!
+    all_holds_daily = [
+        paper.CycleSlippageRecord(
+            cycle_id=f"D-ONLYHOLD-{i}",
+            as_of_date=d,
+            cycle_kind="scheduled",
+            outcome="no_trade_hold",
+        )
+        for i, d in enumerate(nyse_63)
+    ]
+    v_all_holds = paper.evaluate_paper_e5(
+        stop_spec=spec_daily,
+        trading_dates=nyse_63,
+        period_net_returns=rets,
+        equity_curve=curve,
+        initial_equity_usd=10_000.0,
+        cycle_slippages=all_holds_daily,
+        risk_free_returns=rf,
+    )
+    assert v_all_holds.layer1_engineering_passed
+    assert v_all_holds.missing_scheduled_cycles == 0
+    assert v_all_holds.no_trade_scheduled_cycles == 63
+    assert v_all_holds.completed_rebalance_cycles == 0
+    assert v_all_holds.total_executed_cycles == 0
+    assert v_all_holds.slippage_excess_ci95_upper_bps is None
+    assert not v_all_holds.dual_clock_met
+    assert v_all_holds.status == "pending"
+
+    # 5. Scheduled unfilled (fill_ratio=0) + partial executed (fill_ratio=0.5) ->
+    #    both count as incomplete_rebalance_cycles (fail Layer 1), partial enters slippage CI95
+    #    while unfilled does not!
+    mixed_fail = [
+        *only_6_daily,
+        paper.CycleSlippageRecord(
+            cycle_id="D-PARTIAL",
+            as_of_date=nyse_63[6],
+            executed_notional_usd=1000.0,
+            realized_slippage_bps=9.0,  # ugly partial slippage MUST enter all_executed CI95
+            budgeted_slippage_bps=3.0,
+            fill_ratio=0.5,
+            cycle_kind="scheduled",
+            outcome="executed",
+        ),
+        paper.CycleSlippageRecord(
+            cycle_id="D-UNFILLED",
+            as_of_date=nyse_63[7],
+            cycle_kind="scheduled",
+            outcome="unfilled",
+        ),
+        *[
+            paper.CycleSlippageRecord(
+                cycle_id=f"D-H-{i}",
+                as_of_date=nyse_63[i],
+                cycle_kind="scheduled",
+                outcome="no_trade_hold",
+            )
+            for i in range(8, 63)
+        ],
+    ]
+    v_mixed = paper.evaluate_paper_e5(
+        stop_spec=spec_daily,
+        trading_dates=nyse_63,
+        period_net_returns=rets,
+        equity_curve=curve,
+        initial_equity_usd=10_000.0,
+        cycle_slippages=mixed_fail,
+        risk_free_returns=rf,
+    )
+    assert v_mixed.status == "fail"
+    assert v_mixed.missing_scheduled_cycles == 0
+    assert v_mixed.completed_rebalance_cycles == 6
+    assert v_mixed.incomplete_rebalance_cycles == 2
+    assert v_mixed.total_executed_cycles == 7  # 6 completed + 1 partial; unfilled excluded
+    assert "incomplete_rebalance_cycle_breach" in v_mixed.fail_reasons
+    assert "slippage_ci95_exceeds_budget" in v_mixed.fail_reasons
+
+    # 6. Unfilled emergency_risk fails Layer 1 explicitly.
+    emerg_unfilled = [
+        *full_daily_with_holds,
+        paper.CycleSlippageRecord(
+            cycle_id="E-UNFILLED",
+            as_of_date=nyse_63[10],
+            cycle_kind="emergency_risk",
+            outcome="unfilled",
+        ),
+    ]
+    v_emerg_unf = paper.evaluate_paper_e5(
+        stop_spec=spec_daily,
+        trading_dates=nyse_63,
+        period_net_returns=rets,
+        equity_curve=curve,
+        initial_equity_usd=10_000.0,
+        cycle_slippages=emerg_unfilled,
+        risk_free_returns=rf,
+    )
+    assert v_emerg_unf.status == "fail"
+    assert v_emerg_unf.emergency_risk_cycles == 1
+    assert v_emerg_unf.total_executed_cycles == 6
+    assert "unfilled_emergency_risk_cycle" in v_emerg_unf.fail_reasons
+
+    # 7. Store round-trip for outcome="no_trade_hold" / "unfilled" & rejection of missing outcome.
+    store = storage.LocalStore(tmp_path)
+    paper.init_paper_session_store(
+        store,
+        spec_daily,
+        initial_equity_usd=10_000.0,
+        accounting_mode="cash_and_holdings",
+        created_at_utc=_utc(2027, 2, 1, 0, 0),
+    )
+    paper.append_paper_day_record(
+        store,
+        spec_daily.strategy_id,
+        day=nyse_63[0],
+        as_of_utc=datetime(nyse_63[0].year, nyse_63[0].month, nyse_63[0].day, 21, 0, tzinfo=UTC),
+        equity_usd=10_001.0,
+        period_net_return=0.0001,
+        drawdown_pct=0.0,
+        risk_free_return=0.0001,
+        rebalance_cycle=paper.CycleSlippageRecord(
+            cycle_id="STORE-HOLD-0",
+            as_of_date=nyse_63[0],
+            cycle_kind="scheduled",
+            outcome="no_trade_hold",
+        ),
+    )
+    v_store_hold, _, _ = paper.evaluate_stored_paper_session(
+        store, spec_daily.strategy_id, write_report=False
+    )
+    assert v_store_hold.status == "pending"
+    assert v_store_hold.missing_scheduled_cycles == 0
+    assert v_store_hold.no_trade_scheduled_cycles == 1
+    assert v_store_hold.completed_rebalance_cycles == 0
+
+    # Stored record missing "outcome" (even with valid SHA-256) raises PaperIntegrityError.
+    day0_path = tmp_path / paper.paper_day_key(spec_daily.strategy_id, nyse_63[0])
+    raw_doc = json.loads(day0_path.read_text("utf-8"))
+    del raw_doc["rebalance_cycles"][0]["outcome"]
+    body_no_out = {k: v for k, v in raw_doc.items() if k != "record_sha256"}
+    raw_doc["record_sha256"] = hashlib.sha256(
+        json.dumps(body_no_out, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+    day0_path.write_text(json.dumps(raw_doc, sort_keys=True, separators=(",", ":")), "utf-8")
+    with pytest.raises(paper.PaperIntegrityError, match="outcome"):
+        paper.evaluate_stored_paper_session(store, spec_daily.strategy_id, write_report=False)
+
+
+def test_r51_p2_scheduled_rebalance_dates_window_end_invariance_and_holidays() -> None:
+    """Round 51 P2-B: Weekly/monthly schedules must be invariant to rolling window end date."""
+    # 1. Reviewer's exact crypto weekly repro (2027-02-01 is Mon, 2027-02-07 is Sun):
+    #    mid-week end 2027-02-04 MUST NOT emit 2027-02-04 as a weekly rebalance date!
+    assert (
+        paper.scheduled_rebalance_dates(
+            "crypto_utc_daily", date(2027, 2, 1), date(2027, 2, 4), "weekly"
+        )
+        == ()
+    )
+    assert paper.scheduled_rebalance_dates(
+        "crypto_utc_daily", date(2027, 2, 1), date(2027, 2, 7), "weekly"
+    ) == (date(2027, 2, 7),)
+    assert paper.scheduled_rebalance_dates(
+        "crypto_utc_daily", date(2027, 2, 1), date(2027, 2, 10), "weekly"
+    ) == (date(2027, 2, 7),)
+
+    # 2. NYSE weekly across weekend & Good Friday holiday (2027-03-26 is Good Friday ->
+    #    actual last trading day of that ISO week is Thu 2027-03-25).
+    assert not calendar.is_trading_day("nyse_trading_days", date(2027, 3, 26))
+    assert (
+        paper.scheduled_rebalance_dates(
+            "nyse_trading_days", date(2027, 3, 22), date(2027, 3, 24), "weekly"
+        )
+        == ()
+    )
+    assert paper.scheduled_rebalance_dates(
+        "nyse_trading_days", date(2027, 3, 22), date(2027, 3, 25), "weekly"
+    ) == (date(2027, 3, 25),)
+    assert paper.scheduled_rebalance_dates(
+        "nyse_trading_days", date(2027, 3, 22), date(2027, 3, 31), "weekly"
+    ) == (date(2027, 3, 25),)
+
+    # 3. NYSE monthly across mid-month end, weekend month-end (Feb 2027 -> Fri 2027-02-26),
+    #    and holiday month-end (May 2027 ends on Mon 2027-05-31 Memorial Day -> Fri 2027-05-28).
+    assert not calendar.is_trading_day("nyse_trading_days", date(2027, 5, 31))
+    assert (
+        paper.scheduled_rebalance_dates(
+            "nyse_trading_days", date(2027, 2, 1), date(2027, 2, 15), "monthly"
+        )
+        == ()
+    )
+    assert paper.scheduled_rebalance_dates(
+        "nyse_trading_days", date(2027, 2, 1), date(2027, 2, 26), "monthly"
+    ) == (date(2027, 2, 26),)
+    assert paper.scheduled_rebalance_dates(
+        "nyse_trading_days", date(2027, 2, 1), date(2027, 3, 15), "monthly"
+    ) == (date(2027, 2, 26),)
+    assert paper.scheduled_rebalance_dates(
+        "nyse_trading_days", date(2027, 2, 1), date(2027, 3, 31), "monthly"
+    ) == (date(2027, 2, 26), date(2027, 3, 31))
+    assert (
+        paper.scheduled_rebalance_dates(
+            "nyse_trading_days", date(2027, 5, 3), date(2027, 5, 27), "monthly"
+        )
+        == ()
+    )
+    assert paper.scheduled_rebalance_dates(
+        "nyse_trading_days", date(2027, 5, 3), date(2027, 5, 28), "monthly"
+    ) == (date(2027, 5, 28),)
+    assert paper.scheduled_rebalance_dates(
+        "nyse_trading_days", date(2027, 5, 3), date(2027, 6, 15), "monthly"
+    ) == (date(2027, 5, 28),)
+
+    # 4. Explicit rebalance_weekday behavior preserved across holidays:
+    #    - NYSE Monday (weekday=0) on Memorial Day 2027-05-31 rolls forward to Tue 2027-06-01.
+    #    - NYSE Friday (weekday=4) on Good Friday 2027-03-26 rolls back to Thu 2027-03-25.
+    assert paper.scheduled_rebalance_dates(
+        "nyse_trading_days", date(2027, 5, 31), date(2027, 6, 4), "weekly", rebalance_weekday=0
+    ) == (date(2027, 6, 1),)
+    assert paper.scheduled_rebalance_dates(
+        "nyse_trading_days", date(2027, 3, 22), date(2027, 3, 26), "weekly", rebalance_weekday=4
+    ) == (date(2027, 3, 25),)
+
+    # 5. Exhaustive prefix-stability property across 90 rolling end dates for BOTH calendars
+    #    and ALL schedule modes: extending end never alters or drops prior scheduled dates.
+    start = date(2027, 2, 1)
+    full_end = date(2027, 6, 10)
+    for cal_id in ("crypto_utc_daily", "nyse_trading_days"):
+        for cadence, wd in (
+            ("daily", None),
+            ("weekly", None),
+            ("weekly", 2),
+            ("monthly", None),
+        ):
+            full_sched = paper.scheduled_rebalance_dates(
+                cal_id, start, full_end, cadence, rebalance_weekday=wd
+            )
+            for offset in range(1, 95, 3):
+                sub_end = start + timedelta(days=offset)
+                sub_sched = paper.scheduled_rebalance_dates(
+                    cal_id, start, sub_end, cadence, rebalance_weekday=wd
+                )
+                expected_prefix = tuple(d for d in full_sched if d <= sub_end)
+                assert sub_sched == expected_prefix, (
+                    f"Prefix instability for {cal_id}/{cadence}/{wd} at {sub_end}: "
+                    f"{sub_sched} != {expected_prefix}"
+                )
+
+    # 6. Shared calendar.expected_segment_dates semantics for fixed segments remain untouched.
+    assert calendar.expected_segment_dates(
+        "crypto_utc_daily", date(2027, 2, 1), date(2027, 2, 4), frequency="weekly"
+    ) == (date(2027, 2, 4),)

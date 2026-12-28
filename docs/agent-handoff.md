@@ -2,25 +2,25 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
-## 2026-12-27（PR #65，决策 0059：闭合第 47 轮 P3-2 原文条款审计 + 第 50 轮全部 P1/P2/P3 收口 + G6 公开数据零真钱模拟盘与 E5 评估引擎）· Antigravity · 零改冻结文件、零触碰东京区 `815d69d` 与 G5 结算提交 `5b096e3`
+## 2026-12-28（PR #65，决策 0059：闭合第 47 轮 P3-2 原文条款审计 + 第 50/51 轮全部业务 P1/P2/P3 收口 + 安全加固 + G6 公开数据零真钱模拟盘与 E5 评估引擎）· Antigravity · 零改冻结文件、零触碰东京区 `815d69d` 与 G5 结算提交 `5b096e3`
 
 **进展**
 - **PR #64（决策 0058）已获独立复审签字并由所有者以 merge commit 合并进 `main`（`add01ac`）**。
-- **本 PR #65（分支 `antigravity/pr65-u2-audit-and-g6-paper-engine`，基于 `main@add01ac`，新增 [决策 0059](decisions/0059-u2-zero-cost-audit-and-g6-paper-engine.md)，零修改任何冻结文件、`STAGE`、`config/`、`.github/workflows/`、`registry/`、`src/sqp/shadow/` 或已合并决策 `0001..0058`，零新增第三方依赖）落地两项核心交付，并闭合第 50 轮独立业务复审提出的全部 1 个 P1 + 2 个 P2 + 1 个 P3 及可核验官方条款链接要求**：
+- **本 PR #65（分支 `antigravity/pr65-u2-audit-and-g6-paper-engine`，基于 `main@add01ac`，新增 [决策 0059](decisions/0059-u2-zero-cost-audit-and-g6-paper-engine.md)，零修改任何冻结文件、`STAGE`、`config/`、`.github/workflows/`、`registry/`、`src/sqp/shadow/` 或已合并决策 `0001..0058`，零新增第三方依赖）落地两项核心交付，并依次闭合第 50 轮（1 P1 + 2 P2 + 1 P3）与第 51 轮（2 P2）全部业务复审问题及主动安全加固**：
   1. **闭合第 47 轮 P3-2 合规前置审计 & 第 50 轮 P3（`docs/compliance.md`、`docs/decisions/0059-*.md`）**：
-     - **Alpaca Market Data（排除出永久只增桶）**：附完整可复核官方 PDF 链接、版本日期、SHA-256 指纹与页码条文（`Alpaca+-+Market+Data+-+Master+Services+Agreement.pdf` 2026-10-19 版第 20(d)/20(c)/1/7(b)/9(i) 条、`TermsAndConditions.pdf` 第 2 页及 2016 起点缺口）；仓库不登记不拉取，所有者可清理未使用的 `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` 仓库密钥；
+     - **Alpaca Market Data（排除出永久只增桶）**：附完整可复核官方 PDF 链接、版本日期、SHA-256 指纹与页码条文（`Alpaca+-+Market+Data+-+Master+Services+Agreement.pdf` 2026-10-19 版第 20(d)/20(c)/1/2(b)/7(b)/9(i) 条、`TermsAndConditions.pdf` 第 2–3 页及 2016 起点缺口）；仓库不登记不拉取，所有者可清理未使用的 `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` 仓库密钥；
      - **Sharadar（免费 `tickers` 排除出永久只增桶；补记年付留存条文）**：逐字核读 `sharadar.com/terms` 第 10 条（终止后 30 天内全系统及备份强制删除，仅满年付/12 月付费且未违约享有 `Retained Copy`）与第 4 条（AI 仅限摘录）；
      - **SEC EDGAR `Form N-CEN`（收窄法律表述并按规则 13 暂缓建管）**：按第 50 轮 P3 更正为“SEC 公开数据可免费访问与再使用，具体字段及第三方内容权利须在接入前另核对（申报文件不自动构成 `17 U.S.C. § 105` 政府作品）”；因始于 `2018 Q3`、缺基准指数全称、不含 1933 年法案商品信托且暂无合法 0 美元 ETF 价量源配对，暂不提前写闲置管道。
   2. **提前落地 G6 公开数据零真钱模拟盘核心引擎与 E5 确定性评估器（`src/sqp/paper/`、`src/sqp/cli.py`、`tests/test_paper_engine.py`、`docs/roadmap.md`）**：
-     - **`simulator.py`（闭合第 50 轮 P1）**：严格区分开盘即时成交（`fill_time = bar.bar_start`，仅当同时提供开盘 BBO 价与开盘挂单量 `bid_size_base`/`ask_size_base` 时触发，100% 独立于未来 `bar.volume_base` 与收盘价）与整根 K 线区间成交（`fill_time = bar.bar_end`，强制要求整根区间完全落在有效期内 `bar.bar_end <= valid_until`，市价取区间保守价、限价强制严格穿透 `< / >` 且不假定跳空价格改善）；
+     - **`simulator.py`（闭合第 50 轮 P1，第 51 轮已确认关闭）**：严格区分开盘即时成交（`fill_time = bar.bar_start`，仅当同时提供开盘 BBO 价与开盘挂单量 `bid_size_base`/`ask_size_base` 时触发，100% 独立于未来 `bar.volume_base` 与收盘价）与整根 K 线区间成交（`fill_time = bar.bar_end`，强制要求整根区间完全落在有效期内 `bar.bar_end <= valid_until`，市价取区间保守价、限价强制严格穿透 `< / >` 且不假定跳空价格改善）；
      - **`portfolio.py`**：支持 U2 `cash_and_holdings` 与 U1 `perp_margin` 双模式，每期校验成交时间因果非降序、盯市价完整与精确权益守恒恒等式，爆仓后不可逆停机；
-     - **`stops.py`（闭合第 50 轮 P2-1 与 P2-2）**：事前冻结 `StopConditionsSpec` 与规范 `spec_sha256()`，**强制必选**单侧 Page CUSUM（`cusum_spec` 不可省略，强检匹配冻结 `[kill_switch]` 的 `haircut >= 0.50`、`slack_fraction == 0.50`、`warn_h <= 0.70 * retire_h`）与事前调仓日程完成规则（`rebalance_cadence`、`rebalance_weekday`、`scheduled_rebalance_dates`、`min_cycle_fill_ratio = 1.0`、`max_incomplete_cycles = 0`）；
-     - **`e5.py`（闭合第 50 轮 P2-1 与 P2-2）**：直接读冻结 `config/protocol.toml`（写入 `protocol_sha256`），核验双时钟仅计已完成且符合预定日程（单日最多 1 次）的 `scheduled` 周期（未完成与 `emergency_risk` 绝不虚增周期数）、冻结交易日历零缺日、净值/收益一致、双收益口径、双侧保守精确小样本 Student-t 95% 滑点超额置信上界 `max(all_executed, completed_scheduled) <= 0` 及必选 CUSUM + `Bartlett + EWC(12)` 非崩溃检验；
-     - **`store.py` & `cli.py`**：`Store.put` 只增写入 `derived/paper/<strategy_id>/` 全链 SHA-256 校验（`strategy_id` 严控白名单正则防路径遍历/控制字符、强检 `schema_version`/`seq` 严格整数防 `True==1` 陷阱与 `halted` 布尔校验、`cycle_kind` 合法性、单日不重登记 `scheduled`、硬停机后禁续写）；`sqp paper evaluate` 严格透传 `--repo` 冻结规程路径并严守规则 3 仅打印非数值治理摘要/指纹与异常类名（退出码 `0/3/2/1`）；
-     - **`tests/test_paper_engine.py`**：13 组全覆盖及对抗回归测试（含有效期落于开盘/盘中/收盘及未来成交量不变性、CUSUM 缺配拒收与 `warn`/`retired` 转换、同日多 ID 拒收、极小成交比拦截、`emergency_risk` 不虚增周期且保留滑点审计，以及 `strategy_id` 白名单、`seq=True`/`halted="true"` 拒收与 `--repo` / 规则 3 异常脱敏回归）。
+     - **`stops.py`（闭合第 50 轮 P2-1/P2-2 与第 51 轮 P2-B）**：事前冻结 `StopConditionsSpec` 与规范 `spec_sha256()`，**强制必选**单侧 Page CUSUM（`cusum_spec` 不可省略，强检匹配冻结 `[kill_switch]` 的 `haircut >= 0.50`、`slack_fraction == 0.50`、`warn_h <= 0.70 * retire_h`）；`scheduled_rebalance_dates` 先按完整自然 ISO 周 / 完整自然月计算实际周期末交易日（自动处理周末与 NYSE 节假日，不改动共用 `calendar.expected_segment_dates`），再筛选 `[start, end]`，保证滚动窗口严格前缀稳定、周期末绝不随评估结束日漂移；
+     - **`e5.py`（闭合第 50 轮 P2-1/P2-2 与第 51 轮 P2-A）**：直接读冻结 `config/protocol.toml`（写入 `protocol_sha256`），强制核对**每个预定调仓日必须有且仅有 1 条显式 `scheduled` 记录**（`outcome` 为 `executed` / `no_trade_hold` / `unfilled`），任何漏记均输出 `missing_scheduled_cycles`/`missing_scheduled_dates` 并判 Layer 1 失败（`missing_scheduled_rebalance_records`）；`no_trade_hold` 满足日程齐全性但不虚增完成周期且不进入滑点样本，`unfilled` 与部分成交计入 `incomplete_rebalance_cycles`；双时钟与 Layer 2 预定滑点共用唯一“已完成 `executed` 预定周期”口径（Layer 2 取 `max(all_executed, completed_scheduled)` Student-t 95% 上界 `<= 0`）；
+     - **`store.py` & `cli.py`**：`Store.put` 只增写入 `derived/paper/<strategy_id>/` 全链 SHA-256 校验（`strategy_id` 严控白名单正则防路径遍历/控制字符、强检 `schema_version`/`seq` 严格整数防 `True==1` 与 `halted` 布尔校验、`cycle_kind` 与 `outcome` 必存强检、单日不重登记 `scheduled`、硬停机后禁续写）；`sqp paper evaluate` 严格透传 `--repo` 冻结规程路径并严守规则 3 仅打印非数值治理摘要/指纹（含缺预定调仓记录计数）与异常类名（退出码 `0/3/2/1`）；
+     - **`tests/test_paper_engine.py`**：15 组全覆盖及对抗回归测试（含第 50 轮 P1/P2、安全加固回归，以及第 51 轮 P2-A 日程漏记 57/63 拦截/`no_trade_hold` 滑点等价性/`unfilled`/紧急单与 P2-B 加密周中/NYSE 耶稣受难日/阵亡将士纪念日/90 日前缀稳定性回归）。
 
 **下一步**
-- 将 **第 51 轮修复复审包（`review_package_b51_pr65_round50_fixes.md`）** 交独立审查模型复审签字（同时可同步开展安全/合规复核）；
+- 将 **第 52 轮修复复审包（`review_package_b52_pr65_round51_fixes.md`）** 交独立审查模型复审业务 P2 闭合（并提醒所有者：第 50/51 轮均注明未覆盖安全专项，合并前需完成安全专项审查或一并审签）；
 - 签字后所有者以 **`Create a merge commit`** 合并 PR #65（继续零触碰东京区 `815d69d`），并可顺手删除仓库 Secrets 里未使用的 `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`；
 - **G5 关键运营日程与硬死线不变**：
   1. **2027-01-05**：确认每月 `data-sync` 绿勾；

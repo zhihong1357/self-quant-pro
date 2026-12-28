@@ -393,6 +393,7 @@ def append_paper_day_record(
                 "budgeted_slippage_bps": cyc.budgeted_slippage_bps,
                 "fill_ratio": cyc.fill_ratio,
                 "cycle_kind": cyc.cycle_kind,
+                "outcome": cyc.outcome,
             }
         )
 
@@ -516,6 +517,9 @@ def evaluate_stored_paper_session(
                 cyc_kind_raw = cyc.get("cycle_kind")
                 if not isinstance(cyc_kind_raw, str):
                     raise ValueError("cycle_kind 缺失或不是字符串")
+                cyc_outcome_raw = cyc.get("outcome")
+                if not isinstance(cyc_outcome_raw, str):
+                    raise ValueError("outcome 缺失或不是字符串")
                 cycles.append(
                     CycleSlippageRecord(
                         cycle_id=cyc.get("cycle_id"),  # type: ignore[arg-type]
@@ -525,6 +529,7 @@ def evaluate_stored_paper_session(
                         budgeted_slippage_bps=cyc.get("budgeted_slippage_bps"),  # type: ignore[arg-type]
                         fill_ratio=cyc.get("fill_ratio"),  # type: ignore[arg-type]
                         cycle_kind=cyc_kind_raw,  # type: ignore[arg-type]
+                        outcome=cyc_outcome_raw,  # type: ignore[arg-type]
                     )
                 )
             except ValueError as exc:

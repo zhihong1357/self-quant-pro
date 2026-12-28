@@ -588,7 +588,8 @@ def _paper_evaluate(args: argparse.Namespace) -> int:
     print(
         f"双时钟进度：{verdict_obj.elapsed_days}/{verdict_obj.min_required_days} 天，"
         f"{verdict_obj.completed_rebalance_cycles}/{verdict_obj.min_required_cycles} 次调仓"
-        f"（缺交易日 {verdict_obj.missing_calendar_days}）"
+        f"（缺交易日 {verdict_obj.missing_calendar_days}，"
+        f"缺预定调仓记录 {verdict_obj.missing_scheduled_cycles}）"
     )
     print(f"三层门禁：工程与连续性={l1_txt}，滑点CI95={l2_txt}，非崩溃={l3_txt}")
     print(

@@ -6,6 +6,7 @@ code (Rule 1, Decision 0058, Decision 0059).
 
 from sqp.paper.e5 import (
     CycleKind,
+    CycleOutcome,
     CycleSlippageRecord,
     E5Status,
     PaperE5Verdict,
@@ -58,6 +59,7 @@ __all__ = [
     "PAPER_SCHEMA_VERSION",
     "AccountingMode",
     "CycleKind",
+    "CycleOutcome",
     "CycleSlippageRecord",
     "CycleSlippageSummary",
     "E5Status",

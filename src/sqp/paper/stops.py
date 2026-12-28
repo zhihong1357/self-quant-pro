@@ -18,6 +18,7 @@ Every strategy entering G6 must freeze a `StopConditionsSpec` BEFORE Day 1 and a
 
 from __future__ import annotations
 
+import calendar as pycalendar
 import hashlib
 import json
 import math
@@ -90,14 +91,23 @@ def scheduled_rebalance_dates(
     cadence: RebalanceCadence,
     rebalance_weekday: int | None = None,
 ) -> tuple[date, ...]:
-    """Return canonical scheduled rebalance trading dates inside `[start, end]`.
+    """Return canonical, window-end-invariant scheduled rebalance dates inside `[start, end]`.
 
-    - `daily`, `monthly`, or `weekly` with `rebalance_weekday=None`: uses the frozen
-      `sqp.research.calendar.expected_segment_dates` schedule.
-    - `weekly` with `rebalance_weekday` in `0..6` (Mon=0..Sun=6): for every ISO week
+    Unlike `calendar.expected_segment_dates` (which marks the end of a fixed research segment),
+    G6 paper trading evaluates an expanding rolling window `[start, end]`. To guarantee strict
+    prefix stability (advancing `end` never shifts or invalidates prior scheduled dates):
+    - `daily`: every frozen trading day in `[start, end]`.
+    - `weekly` with `rebalance_weekday=None`: for every COMPLETE ISO week `[Mon..Sun]`
+      overlapping `[start, end]`, picks the actual last trading day of that full ISO week
+      (e.g. Sunday for crypto, Friday or pre-holiday Thursday for NYSE), then keeps only dates
+      inside `[start, end]`. Incomplete trailing weeks are NOT emitted prematurely.
+    - `weekly` with `rebalance_weekday` in `0..6` (Mon=0..Sun=6): for every COMPLETE ISO week
       overlapping `[start, end]`, picks that exact weekday if it is a trading day, otherwise
       the next trading day in the same ISO week (or last earlier trading day if none follows),
-      then keeps only dates lying within `[start, end]`.
+      then keeps only dates inside `[start, end]`.
+    - `monthly`: for every COMPLETE calendar month overlapping `[start, end]`, picks the actual
+      last trading day of that full calendar month (accounting for weekends and holidays), then
+      keeps only dates inside `[start, end]`. Incomplete trailing months are NOT emitted early.
     """
     if cadence not in ("daily", "weekly", "monthly"):
         raise ValueError(f"不支持的调仓频率：{cadence!r}")
@@ -108,26 +118,48 @@ def scheduled_rebalance_dates(
     if type(start) is not date or type(end) is not date or start > end:
         raise ValueError(f"非法日期区间：[{start!r}, {end!r}]")
 
-    if cadence != "weekly" or rebalance_weekday is None:
-        return calendar.expected_segment_dates(calendar_id, start, end, frequency=cadence)
+    if cadence == "daily":
+        return calendar.expected_segment_dates(calendar_id, start, end, frequency="daily")
 
-    pad_start = start - timedelta(days=6)
-    pad_end = end + timedelta(days=6)
+    if cadence == "weekly":
+        pad_start = start - timedelta(days=start.weekday())
+        pad_end = end + timedelta(days=6 - end.weekday())
+        all_days = calendar.expected_segment_dates(
+            calendar_id, pad_start, pad_end, frequency="daily"
+        )
+        by_week: dict[tuple[int, int], list[date]] = {}
+        for d in all_days:
+            iso = d.isocalendar()
+            by_week.setdefault((iso.year, iso.week), []).append(d)
+
+        picked: list[date] = []
+        for week_key in sorted(by_week):
+            week_days = by_week[week_key]
+            if rebalance_weekday is None:
+                chosen = week_days[-1]
+            else:
+                exact = [d for d in week_days if d.weekday() == rebalance_weekday]
+                if exact:
+                    chosen = exact[0]
+                else:
+                    after = [d for d in week_days if d.weekday() > rebalance_weekday]
+                    chosen = after[0] if after else week_days[-1]
+            if start <= chosen <= end:
+                picked.append(chosen)
+        return tuple(picked)
+
+    # cadence == "monthly": evaluate full calendar months covering [start, end]
+    pad_start = date(start.year, start.month, 1)
+    last_dom = pycalendar.monthrange(end.year, end.month)[1]
+    pad_end = date(end.year, end.month, last_dom)
     all_days = calendar.expected_segment_dates(calendar_id, pad_start, pad_end, frequency="daily")
-    by_week: dict[tuple[int, int], list[date]] = {}
+    by_month: dict[tuple[int, int], list[date]] = {}
     for d in all_days:
-        iso = d.isocalendar()
-        by_week.setdefault((iso.year, iso.week), []).append(d)
+        by_month.setdefault((d.year, d.month), []).append(d)
 
-    picked: list[date] = []
-    for week_key in sorted(by_week):
-        week_days = by_week[week_key]
-        exact = [d for d in week_days if d.weekday() == rebalance_weekday]
-        if exact:
-            chosen = exact[0]
-        else:
-            after = [d for d in week_days if d.weekday() > rebalance_weekday]
-            chosen = after[0] if after else week_days[-1]
+    picked = []
+    for month_key in sorted(by_month):
+        chosen = by_month[month_key][-1]
         if start <= chosen <= end:
             picked.append(chosen)
     return tuple(picked)
