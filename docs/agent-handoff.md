@@ -2,6 +2,36 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-30（PR #65，决策 0059：闭合第 52 轮独立复审 P65-01/P65-02/P65-03 + 第 47/50/51 轮全部收口 + G6 模拟盘核心引擎）· Antigravity · 零改冻结文件、零触碰东京区 `815d69d` 与 G5 结算提交 `5b096e3`
+
+**进展**
+- **PR #64（决策 0058）已获独立复审签字并由所有者以 merge commit 合并进 `main`（`add01ac`）**。
+- **本 PR #65（分支 `antigravity/pr65-u2-audit-and-g6-paper-engine`，基于 `main@add01ac`，新增 [决策 0059](decisions/0059-u2-zero-cost-audit-and-g6-paper-engine.md)，零修改任何冻结文件、`STAGE`、`config/`、`.github/workflows/`、`registry/`、`src/sqp/shadow/` 或已合并决策 `0001..0058`，零新增第三方依赖）已完成全部交付并闭合第 50/51/52 轮全部独立复审项**：
+  1. **闭合第 52 轮独立复审 P65-01 / P65-02 / P65-03**：
+     - **P65-01（`src/sqp/paper/portfolio.py`）**：将期初持仓上一期盯市价（禁止回退到 `avg_entry_prices`）与本期全部必选标的盯市价预检前移至任何状态变更之前，全部成交、现金流与恒等式校验均在临时副本上执行；一旦缺价或触发仓位/对账约束违例即 fail-closed 抛 `ValueError`，保证全部 12 项账户状态 100% 原子不变，补齐行情后可从原 `last_as_of_utc` 无损继续且精确对账（覆盖 `cash_and_holdings` 与 `perp_margin`）；
+     - **P65-02（`src/sqp/paper/stops.py`、`src/sqp/paper/store.py`）**：`StopMonitor` 新增 `last_as_of_utc`，在任何内部状态修改前（含已停机后调用）强制 `as_of_utc > last_as_of_utc` 且全量校验标量参数，内部计数与 `_excess_returns` 采用临时副本并在全部检查完成后原子提交；停机后仅接受严格更晚时间戳并返回锁存停机态（零新增样本）；同步在 `store.py` 强制 `as_of_utc` 与交易日 `day` 双层严格递增，避免两层矛盾；
+     - **P65-03（`docs/compliance.md`）**：删除由东京服务器位置推导使用资格的表述，将 **Binance Vision 历史归档**、**公开免鉴权只读行情 API（`fapi.binance.com`）** 与 **账户/鉴权交易 API 实盘服务** 明确拆分为三层，显式注明服务器所在地区绝不证明使用者居住地资格或监管许可，列明 2026-12-30 复核的一手官方链接与多实体结构，并将未核清的服务法律实体、独立开发者条款全文与属地边界诚实标为“尚未确认 / 不得据此认定已获授权”。
+  2. **闭合第 47 轮 P3-2 合规前置审计 & 第 50 轮 P3（`docs/compliance.md`、`docs/decisions/0059-*.md`）**：
+     - **Alpaca Market Data（排除出永久只增桶）**：附完整可复核官方 PDF 链接、版本日期、SHA-256 指纹与页码条文（`Alpaca+-+Market+Data+-+Master+Services+Agreement.pdf` 2026-10-19 版第 20(d)/20(c)/1/2(b)/7(b)/9(i) 条、`TermsAndConditions.pdf` 第 2–3 页及 2016 起点缺口）；仓库不登记不拉取，所有者可清理未使用的 `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` 仓库密钥；
+     - **Sharadar（免费 `tickers` 排除出永久只增桶；补记年付留存条文）**：逐字核读 `sharadar.com/terms` 第 10 条（终止后 30 天内全系统及备份强制删除，仅满年付/12 月付费且未违约享有 `Retained Copy`）与第 4 条（AI 仅限摘录）；
+     - **SEC EDGAR `Form N-CEN`（收窄法律表述并按规则 13 暂缓建管）**：按第 50 轮 P3 更正为“SEC 公开数据可免费访问与再使用，具体字段及第三方内容权利须在接入前另核对（申报文件不自动构成 `17 U.S.C. § 105` 政府作品）”；因始于 `2018 Q3`、缺基准指数全称、不含 1933 年法案商品信托且暂无合法 0 美元 ETF 价量源配对，暂不提前写闲置管道。
+  3. **提前落地 G6 公开数据零真钱模拟盘核心引擎与 E5 确定性评估器（`src/sqp/paper/`、`src/sqp/cli.py`、`tests/test_paper_engine.py`、`docs/roadmap.md`）**：
+     - **`simulator.py`（闭合第 50 轮 P1）**：严格区分开盘即时成交（`fill_time = bar.bar_start`，仅当同时提供开盘 BBO 价与开盘挂单量 `bid_size_base`/`ask_size_base` 时触发，100% 独立于未来 `bar.volume_base` 与收盘价）与整根 K 线区间成交（`fill_time = bar.bar_end`，强制要求整根区间完全落在有效期内 `bar.bar_end <= valid_until`，市价取区间保守价、限价强制严格穿透 `< / >` 且不假定跳空价格改善）；
+     - **`portfolio.py`（闭合第 52 轮 P65-01）**：支持 U2 `cash_and_holdings` 与 U1 `perp_margin` 双模式，每期预检期初/期末盯市价、成交时间因果非降序与精确权益守恒恒等式，任何缺价或约束违例原子拒收不污染状态，爆仓后不可逆停机；
+     - **`stops.py`（闭合第 50 轮 P2-1/P2-2、第 51 轮 P2-B 与第 52 轮 P65-02）**：事前冻结 `StopConditionsSpec` 与规范 `spec_sha256()`，**强制必选**单侧 Page CUSUM，`StopMonitor` 强检 `as_of_utc` 严格递增并原子提交；`scheduled_rebalance_dates` 按完整自然 ISO 周 / 完整自然月计算周期末交易日，保证滚动窗口严格前缀稳定；
+     - **`e5.py`（闭合第 50 轮 P2-1/P2-2 与第 51 轮 P2-A）**：直接读冻结 `config/protocol.toml`（写入 `protocol_sha256`），强制核对每个预定调仓日有且仅有 1 条显式 `scheduled` 记录（`executed` / `no_trade_hold` / `unfilled`），漏记即判 Layer 1 失败；双时钟与 Layer 2 预定滑点共用唯一“已完成 `executed` 预定周期”口径；
+     - **`store.py` & `cli.py`**：`Store.put` 只增写入 `derived/paper/<strategy_id>/` 全链 SHA-256 校验（含交易日与 `as_of_utc` 双层严格递增、防 `True==1`、单日不重登记 `scheduled`、硬停机后禁续写）；`sqp paper evaluate` 严守规则 3 仅打印非数值治理摘要与指纹；
+     - **`tests/test_paper_engine.py`**：19 组全覆盖及对抗回归测试（含第 52 轮 P65-01 双模式原子性/多资产/期初缺价/恢复、P65-02 重复/倒序/停机后时间戳与 store 对齐、P65-03 合规分层边界机检，以及第 50/51 轮全部回归）。
+
+**下一步**
+- 交独立审查模型复验 PR #65（P65-01/P65-02/P65-03 全部闭合）与下游 PR #66；
+- 签字后所有者以 **`Create a merge commit`** 先合并 PR #65、再合并 PR #66（继续零触碰东京区 `815d69d`），并可顺手删除仓库 Secrets 里未使用的 `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`；
+- **G5 关键运营日程与硬死线不变**：
+  1. **2027-01-05**：确认每月 `data-sync` 绿勾；
+  2. **2027-01-07/08**：手动跑 `g5-settlement` 第一阶段正式结算（`mode=formal`、`expected_commit=5b096e3758682eec22621e642474e80f69dc6fd3`），留存 2 份截图（Cloud Run 执行页 + GCP 12 月账单页）；
+  3. **2027 年 2 月初**：跑 G5 第二阶段最终结算 → 推进 `STAGE` 至 `G6` 并启动 U1 G6 模拟盘；
+  4. **⚠️ `2027-02-28` 硬截止日**：完成 `H-0009` 前向假说卡注册（填 `precommitted_clock_decision = "0030"` 与显式 `planned_evaluation_frequency`），否则预承诺时钟作废。
+
 ## 2026-12-24（PR #64，决策 0058：解锁 `forward` 前向裁决 + 双 `EWC(6,12)` + 冻结 G6 双时钟 + 全球性开源工具原则 + 第 47/48 轮全部 P1/P2/P3 收口）· Antigravity · 东京区 `815d69d` 与 G5 结算提交 `5b096e3` 零改动
 
 **进展**
