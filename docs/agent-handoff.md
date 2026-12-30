@@ -5,7 +5,7 @@
 ## 2026-12-30（PR #66，决策 0060，叠加于 PR #65：阶段 0 组合引擎两项真实缺陷修复 + 现代横截面风控/成本升级 + 存储上限放宽至 20 GB）· Antigravity · 零触碰 `STAGE`/`config/protocol.toml`/东京区 `815d69d`/G5 结算提交 `5b096e3`
 
 **进展**
-- **基于所有者批准的第一性原理重塑蓝图（`profitability_100x_blueprint.md`），在待合并 PR #65（`antigravity/pr65-u2-audit-and-g6-paper-engine@14fd5aa`）之上叠开分支 `antigravity/pr66-stage0-engine-fixes-and-storage`，新增 [决策 0060](decisions/0060-stage0-engine-fixes-portfolio-construction-and-storage.md) 并落地阶段 0 全部工程交付（唯一修改的冻结文件为 `config/storage.toml`，零新增第三方依赖，零改动 `STAGE`/`config/protocol.toml`/`.github/workflows/`/`registry/`/`src/sqp/shadow/`/已合并决策 `0001..0059`）**：
+- **基于所有者批准的第一性原理重塑蓝图（`profitability_100x_blueprint.md`），在待合并 PR #65（`antigravity/pr65-u2-audit-and-g6-paper-engine@0209a49`）之上叠开分支 `antigravity/pr66-stage0-engine-fixes-and-storage`，新增 [决策 0060](decisions/0060-stage0-engine-fixes-portfolio-construction-and-storage.md) 并落地阶段 0 全部工程交付（唯一修改的冻结文件为 `config/storage.toml`，零新增第三方依赖，零改动 `STAGE`/`config/protocol.toml`/`.github/workflows/`/`registry/`/`src/sqp/shadow/`/已合并决策 `0001..0059`）**：
   1. **私有存储桶容量上限放宽（`config/storage.toml`）**：`[limits].max_bucket_bytes` 由 `4_500_000_000`（`4.5 GB`）上调至 `20_000_000_000`（`20 GB`，超 5 GB 免费线部分满载月费约 `$0.30`，完全覆盖于现有每月 `$10` 谷歌云赠金，自掏腰包 `$0`）。
   2. **零 I/O 共享冻结交易日历核（`src/sqp/research/_calendars.py`、`src/sqp/research/calendar.py`）**：将纯标准库交易日历判定函数（含 NYSE 节假日与历史特殊休市表）抽至零 I/O 模块 `_calendars.py` 并由 `calendar.py` 原样对外导出，供纯数学模块 `model.py` 单一权威复用，零引入 `polars`/`Store`。
   3. **修复 `src/sqp/research/model.py` 两项现场复现缺陷并接线高阶风控（100% 保持严格因果与 B3/B4 资本不变性）**：
@@ -31,26 +31,30 @@
   2. 在 U1 探索集批量验证 3 条现成免费数据信号（S1 `H-0009` 逆波+贝塔中性+缓冲带+小资金浓缩升级版、S2 `um-klines-1h` 主动买盘占比/现货-永续基差/标记价偏离、S3 挂单版 `H-0003` 流动性反转）与 `sqp data inventory --inspect-gen1` 盘点东京 30m OI 和 Deribit 期权链；
   3. **G5 运营日程不变**：2027-01-05 核对月度 `data-sync` 绿勾；2027-01-07/08 跑第一阶段正式结算 `g5-settlement`（`expected_commit=5b096e3758682eec22621e642474e80f69dc6fd3`）；2027-02 初完成 G5 最终结算；**2027-02-20 前拍板 `H-0009` 单测 vs 多策略合包 `M=1` 注册（硬死线 `2027-02-28`）**。
 
-## 2026-12-28（PR #65，决策 0059：闭合第 47 轮 P3-2 原文条款审计 + 第 50/51 轮全部业务 P1/P2/P3 收口 + 安全加固 + G6 公开数据零真钱模拟盘与 E5 评估引擎）· Antigravity · 零改冻结文件、零触碰东京区 `815d69d` 与 G5 结算提交 `5b096e3`
+## 2026-12-30（PR #65，决策 0059：闭合第 52 轮独立复审 P65-01/P65-02/P65-03 + 第 47/50/51 轮全部收口 + G6 模拟盘核心引擎）· Antigravity · 零改冻结文件、零触碰东京区 `815d69d` 与 G5 结算提交 `5b096e3`
 
 **进展**
 - **PR #64（决策 0058）已获独立复审签字并由所有者以 merge commit 合并进 `main`（`add01ac`）**。
-- **本 PR #65（分支 `antigravity/pr65-u2-audit-and-g6-paper-engine`，基于 `main@add01ac`，新增 [决策 0059](decisions/0059-u2-zero-cost-audit-and-g6-paper-engine.md)，零修改任何冻结文件、`STAGE`、`config/`、`.github/workflows/`、`registry/`、`src/sqp/shadow/` 或已合并决策 `0001..0058`，零新增第三方依赖）落地两项核心交付，并依次闭合第 50 轮（1 P1 + 2 P2 + 1 P3）与第 51 轮（2 P2）全部业务复审问题及主动安全加固**：
-  1. **闭合第 47 轮 P3-2 合规前置审计 & 第 50 轮 P3（`docs/compliance.md`、`docs/decisions/0059-*.md`）**：
+- **本 PR #65（分支 `antigravity/pr65-u2-audit-and-g6-paper-engine`，基于 `main@add01ac`，新增 [决策 0059](decisions/0059-u2-zero-cost-audit-and-g6-paper-engine.md)，零修改任何冻结文件、`STAGE`、`config/`、`.github/workflows/`、`registry/`、`src/sqp/shadow/` 或已合并决策 `0001..0058`，零新增第三方依赖）已完成全部交付并闭合第 50/51/52 轮全部独立复审项**：
+  1. **闭合第 52 轮独立复审 P65-01 / P65-02 / P65-03**：
+     - **P65-01（`src/sqp/paper/portfolio.py`）**：将期初持仓上一期盯市价（禁止回退到 `avg_entry_prices`）与本期全部必选标的盯市价预检前移至任何状态变更之前，全部成交、现金流与恒等式校验均在临时副本上执行；一旦缺价或触发仓位/对账约束违例即 fail-closed 抛 `ValueError`，保证全部 12 项账户状态 100% 原子不变，补齐行情后可从原 `last_as_of_utc` 无损继续且精确对账（覆盖 `cash_and_holdings` 与 `perp_margin`）；
+     - **P65-02（`src/sqp/paper/stops.py`、`src/sqp/paper/store.py`）**：`StopMonitor` 新增 `last_as_of_utc`，在任何内部状态修改前（含已停机后调用）强制 `as_of_utc > last_as_of_utc` 且全量校验标量参数，内部计数与 `_excess_returns` 采用临时副本并在全部检查完成后原子提交；停机后仅接受严格更晚时间戳并返回锁存停机态（零新增样本）；同步在 `store.py` 强制 `as_of_utc` 与交易日 `day` 双层严格递增，避免两层矛盾；
+     - **P65-03（`docs/compliance.md`）**：删除由东京服务器位置推导使用资格的表述，将 **Binance Vision 历史归档**、**公开免鉴权只读行情 API（`fapi.binance.com`）** 与 **账户/鉴权交易 API 实盘服务** 明确拆分为三层，显式注明服务器所在地区绝不证明使用者居住地资格或监管许可，列明 2026-12-30 复核的一手官方链接与多实体结构，并将未核清的服务法律实体、独立开发者条款全文与属地边界诚实标为“尚未确认 / 不得据此认定已获授权”。
+  2. **闭合第 47 轮 P3-2 合规前置审计 & 第 50 轮 P3（`docs/compliance.md`、`docs/decisions/0059-*.md`）**：
      - **Alpaca Market Data（排除出永久只增桶）**：附完整可复核官方 PDF 链接、版本日期、SHA-256 指纹与页码条文（`Alpaca+-+Market+Data+-+Master+Services+Agreement.pdf` 2026-10-19 版第 20(d)/20(c)/1/2(b)/7(b)/9(i) 条、`TermsAndConditions.pdf` 第 2–3 页及 2016 起点缺口）；仓库不登记不拉取，所有者可清理未使用的 `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` 仓库密钥；
      - **Sharadar（免费 `tickers` 排除出永久只增桶；补记年付留存条文）**：逐字核读 `sharadar.com/terms` 第 10 条（终止后 30 天内全系统及备份强制删除，仅满年付/12 月付费且未违约享有 `Retained Copy`）与第 4 条（AI 仅限摘录）；
      - **SEC EDGAR `Form N-CEN`（收窄法律表述并按规则 13 暂缓建管）**：按第 50 轮 P3 更正为“SEC 公开数据可免费访问与再使用，具体字段及第三方内容权利须在接入前另核对（申报文件不自动构成 `17 U.S.C. § 105` 政府作品）”；因始于 `2018 Q3`、缺基准指数全称、不含 1933 年法案商品信托且暂无合法 0 美元 ETF 价量源配对，暂不提前写闲置管道。
-  2. **提前落地 G6 公开数据零真钱模拟盘核心引擎与 E5 确定性评估器（`src/sqp/paper/`、`src/sqp/cli.py`、`tests/test_paper_engine.py`、`docs/roadmap.md`）**：
-     - **`simulator.py`（闭合第 50 轮 P1，第 51 轮已确认关闭）**：严格区分开盘即时成交（`fill_time = bar.bar_start`，仅当同时提供开盘 BBO 价与开盘挂单量 `bid_size_base`/`ask_size_base` 时触发，100% 独立于未来 `bar.volume_base` 与收盘价）与整根 K 线区间成交（`fill_time = bar.bar_end`，强制要求整根区间完全落在有效期内 `bar.bar_end <= valid_until`，市价取区间保守价、限价强制严格穿透 `< / >` 且不假定跳空价格改善）；
-     - **`portfolio.py`**：支持 U2 `cash_and_holdings` 与 U1 `perp_margin` 双模式，每期校验成交时间因果非降序、盯市价完整与精确权益守恒恒等式，爆仓后不可逆停机；
-     - **`stops.py`（闭合第 50 轮 P2-1/P2-2 与第 51 轮 P2-B）**：事前冻结 `StopConditionsSpec` 与规范 `spec_sha256()`，**强制必选**单侧 Page CUSUM（`cusum_spec` 不可省略，强检匹配冻结 `[kill_switch]` 的 `haircut >= 0.50`、`slack_fraction == 0.50`、`warn_h <= 0.70 * retire_h`）；`scheduled_rebalance_dates` 先按完整自然 ISO 周 / 完整自然月计算实际周期末交易日（自动处理周末与 NYSE 节假日，不改动共用 `calendar.expected_segment_dates`），再筛选 `[start, end]`，保证滚动窗口严格前缀稳定、周期末绝不随评估结束日漂移；
-     - **`e5.py`（闭合第 50 轮 P2-1/P2-2 与第 51 轮 P2-A）**：直接读冻结 `config/protocol.toml`（写入 `protocol_sha256`），强制核对**每个预定调仓日必须有且仅有 1 条显式 `scheduled` 记录**（`outcome` 为 `executed` / `no_trade_hold` / `unfilled`），任何漏记均输出 `missing_scheduled_cycles`/`missing_scheduled_dates` 并判 Layer 1 失败（`missing_scheduled_rebalance_records`）；`no_trade_hold` 满足日程齐全性但不虚增完成周期且不进入滑点样本，`unfilled` 与部分成交计入 `incomplete_rebalance_cycles`；双时钟与 Layer 2 预定滑点共用唯一“已完成 `executed` 预定周期”口径（Layer 2 取 `max(all_executed, completed_scheduled)` Student-t 95% 上界 `<= 0`）；
-     - **`store.py` & `cli.py`**：`Store.put` 只增写入 `derived/paper/<strategy_id>/` 全链 SHA-256 校验（`strategy_id` 严控白名单正则防路径遍历/控制字符、强检 `schema_version`/`seq` 严格整数防 `True==1` 与 `halted` 布尔校验、`cycle_kind` 与 `outcome` 必存强检、单日不重登记 `scheduled`、硬停机后禁续写）；`sqp paper evaluate` 严格透传 `--repo` 冻结规程路径并严守规则 3 仅打印非数值治理摘要/指纹（含缺预定调仓记录计数）与异常类名（退出码 `0/3/2/1`）；
-     - **`tests/test_paper_engine.py`**：15 组全覆盖及对抗回归测试（含第 50 轮 P1/P2、安全加固回归，以及第 51 轮 P2-A 日程漏记 57/63 拦截/`no_trade_hold` 滑点等价性/`unfilled`/紧急单与 P2-B 加密周中/NYSE 耶稣受难日/阵亡将士纪念日/90 日前缀稳定性回归）。
+  3. **提前落地 G6 公开数据零真钱模拟盘核心引擎与 E5 确定性评估器（`src/sqp/paper/`、`src/sqp/cli.py`、`tests/test_paper_engine.py`、`docs/roadmap.md`）**：
+     - **`simulator.py`（闭合第 50 轮 P1）**：严格区分开盘即时成交（`fill_time = bar.bar_start`，仅当同时提供开盘 BBO 价与开盘挂单量 `bid_size_base`/`ask_size_base` 时触发，100% 独立于未来 `bar.volume_base` 与收盘价）与整根 K 线区间成交（`fill_time = bar.bar_end`，强制要求整根区间完全落在有效期内 `bar.bar_end <= valid_until`，市价取区间保守价、限价强制严格穿透 `< / >` 且不假定跳空价格改善）；
+     - **`portfolio.py`（闭合第 52 轮 P65-01）**：支持 U2 `cash_and_holdings` 与 U1 `perp_margin` 双模式，每期预检期初/期末盯市价、成交时间因果非降序与精确权益守恒恒等式，任何缺价或约束违例原子拒收不污染状态，爆仓后不可逆停机；
+     - **`stops.py`（闭合第 50 轮 P2-1/P2-2、第 51 轮 P2-B 与第 52 轮 P65-02）**：事前冻结 `StopConditionsSpec` 与规范 `spec_sha256()`，**强制必选**单侧 Page CUSUM，`StopMonitor` 强检 `as_of_utc` 严格递增并原子提交；`scheduled_rebalance_dates` 按完整自然 ISO 周 / 完整自然月计算周期末交易日，保证滚动窗口严格前缀稳定；
+     - **`e5.py`（闭合第 50 轮 P2-1/P2-2 与第 51 轮 P2-A）**：直接读冻结 `config/protocol.toml`（写入 `protocol_sha256`），强制核对每个预定调仓日有且仅有 1 条显式 `scheduled` 记录（`executed` / `no_trade_hold` / `unfilled`），漏记即判 Layer 1 失败；双时钟与 Layer 2 预定滑点共用唯一“已完成 `executed` 预定周期”口径；
+     - **`store.py` & `cli.py`**：`Store.put` 只增写入 `derived/paper/<strategy_id>/` 全链 SHA-256 校验（含交易日与 `as_of_utc` 双层严格递增、防 `True==1`、单日不重登记 `scheduled`、硬停机后禁续写）；`sqp paper evaluate` 严守规则 3 仅打印非数值治理摘要与指纹；
+     - **`tests/test_paper_engine.py`**：19 组全覆盖及对抗回归测试（含第 52 轮 P65-01 双模式原子性/多资产/期初缺价/恢复、P65-02 重复/倒序/停机后时间戳与 store 对齐、P65-03 合规分层边界机检，以及第 50/51 轮全部回归）。
 
 **下一步**
-- 将 **第 52 轮修复复审包（`review_package_b52_pr65_round51_fixes.md`）** 交独立审查模型复审业务 P2 闭合（并提醒所有者：第 50/51 轮均注明未覆盖安全专项，合并前需完成安全专项审查或一并审签）；
-- 签字后所有者以 **`Create a merge commit`** 合并 PR #65（继续零触碰东京区 `815d69d`），并可顺手删除仓库 Secrets 里未使用的 `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`；
+- 交独立审查模型复验 PR #65（P65-01/P65-02/P65-03 全部闭合）与下游 PR #66；
+- 签字后所有者以 **`Create a merge commit`** 先合并 PR #65、再合并 PR #66（继续零触碰东京区 `815d69d`），并可顺手删除仓库 Secrets 里未使用的 `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`；
 - **G5 关键运营日程与硬死线不变**：
   1. **2027-01-05**：确认每月 `data-sync` 绿勾；
   2. **2027-01-07/08**：手动跑 `g5-settlement` 第一阶段正式结算（`mode=formal`、`expected_commit=5b096e3758682eec22621e642474e80f69dc6fd3`），留存 2 份截图（Cloud Run 执行页 + GCP 12 月账单页）；

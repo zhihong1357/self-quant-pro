@@ -2,7 +2,7 @@
 
 - 状态：已接受
 - 日期：2026-12-27
-- 提出：Antigravity（按 PR #64 第 47 轮 P3-2 审计要求及决策 0058 推进，并依次闭合第 50/51 轮独立业务复审全部 P1/P2/P3 与主动安全加固；合并即批准）
+- 提出：Antigravity（按 PR #64 第 47 轮 P3-2 审计要求及决策 0058 推进，并依次闭合第 50/51/52 轮独立复审全部 P1/P2/P3 与主动安全加固；合并即批准）
 
 ## 背景
 
@@ -36,6 +36,7 @@
    - 明确将 **Alpaca Market Data** 标记为“已排除用于永久只增桶”（附可核验官方 PDF 链接、版本日期、SHA-256 指纹与具体页码条款：2026-10-19 版 `Alpaca+-+Market+Data+-+Master+Services+Agreement.pdf` 第 20(d)/20(c)/1/7(b)/9(i) 条、`TermsAndConditions.pdf` 第 2 页及 2016 起点缺口）；仓库不登记不拉取 Alpaca 数据，所有者先前配置的 `APCA_API_KEY_ID`/`APCA_API_SECRET_KEY` 未被系统使用，可直接移除。
    - 明确将 **Sharadar 免费 `tickers` 表** 标记为“已排除用于永久只增桶”（援引 `sharadar.com/terms` 第 10 条 30 天删除义务与第 4 条 AI 限制），同时补记付费满 12 个月 / 年付的 `Retained Copy` 留存条文供未来评估参考。
    - 记录 **SEC EDGAR `Form N-CEN`** 属 SEC 公开可访问与再使用数据（具体字段及第三方内容权利须在接入前另核对，不整体推定为 `17 U.S.C. § 105` 联邦政府作品），受限于 `2018 Q3` 起点、缺基准指数名与不含 1933 年法案商品信托，按规则 13 暂缓构建流水线，待 U2 价格源落定后再按需接入。
+   - **收紧 Binance 合规证据边界（闭合第 52 轮 P65-03）**：在 [合规](../compliance.md) 中删除“东京服务器不在名单”推导表述，将 **Binance Vision 历史归档**、**公开免鉴权只读行情 API（`fapi.binance.com`）**与**账户/鉴权交易 API 实盘服务**明确拆分为三层，显式注明云服务器位置绝不构成使用者居住地资格或监管许可证明，逐项记录可核验官方一手材料 URL 与核验日期，并将服务法律实体及未读条款边界标为“尚未确认 / 不得据此认定已获授权”。
 2. **落地 G6 公开数据、零真钱模拟盘核心引擎与 E5 确定性评估器（`src/sqp/paper/` 与 `sqp paper evaluate`）**：
    - **严格遵守规则 1**：全部代码仅做离线/公开行情保守成交模拟、账务对账与统计评估，零交易所下单/撤单/签名/账户密钥/资金划转逻辑，由 `sqp check` 强制扫描验证。
    - **严格因果分离的保守成交模拟（`src/sqp/paper/simulator.py`，闭合第 50 轮 P1）**：
@@ -43,14 +44,15 @@
      - **阶段 1（开盘即时成交，`fill_time = bar.bar_start`）**：仅当 K 线显式提供开盘买一/卖一报价（`bid_price`/`ask_price`）**且**同时提供开盘买一/卖一挂单量（`bid_size_base`/`ask_size_base`）、且 `bar.bar_start <= valid_until` 时触发；成交上限仅受当时可知的开盘挂单量约束，**完全独立于未来 `bar.volume_base` 与收盘价**（限价须开盘即严格穿透 `ask < limit` 或 `bid > limit`，仍按 `limit_price` 保守成交）；
      - **阶段 2（K 线区间成交，`fill_time = bar.bar_end`）**：凡使用整根 `bar.volume_base` 决定可成交量（包括无开盘挂单量时的市价单与开盘跳空限价单），**强制要求整根可观察区间完全位于有效期内（`bar.bar_start >= decision_time` 且 `bar.bar_end <= valid_until`）**，成交时刻记为 `bar.bar_end`；市价采用区间保守价（买取 `max(open/ask, close)`、卖取 `min(open/bid, close)`，无 BBO 时叠加 `half_spread_bps`，再叠加不利方向 `adverse_impact_bps`），限价强制严格穿透（买 `low < limit`、卖 `high > limit`，绝不触碰成交、不假定跳空价格改善），总成交量受 `max_participation_rate * volume_base`（扣除同根阶段 1 已成交量）与 `min_trade_notional` 约束；
      - 按参考名义金额加权计算不利为正的实测滑点（bps）及单周期 `aggregate_cycle_slippage`。
-   - **双模式账务与精确恒等式对账（`src/sqp/paper/portfolio.py`）**：同时支持 U2 `cash_and_holdings`（默认禁空、禁负现金）与 U1 `perp_margin`（多空加权开仓价、减仓/反手结转已实现盈亏、资金费率现金流），每期校验成交时间因果非降序、持仓盯市价完整及精确权益守恒恒等式，爆仓后不可逆停机。
-   - **事前冻结停止条件、必选 CUSUM 与窗口末不变的调仓日程规则（`src/sqp/paper/stops.py`，闭合第 50 轮 P2-1/P2-2 与第 51 轮 P2-B）**：
+   - **双模式原子账务与精确恒等式对账（`src/sqp/paper/portfolio.py`，闭合第 52 轮 P65-01）**：同时支持 U2 `cash_and_holdings`（默认禁空、禁负现金）与 U1 `perp_margin`（多空加权开仓价、减仓/反手结转已实现盈亏、资金费率现金流），在任何状态变更之前预检期初持仓上一期盯市价及本期全部必选标的盯市价（绝不用开仓价或旧价回退），全部成交与恒等式校验在临时副本上执行并在任何缺价或对账/约束失败时原子拒收且不污染任何账户字段，爆仓后不可逆停机。
+   - **事前冻结停止条件、必选 CUSUM、严格时间单调性与窗口末不变的调仓日程规则（`src/sqp/paper/stops.py`，闭合第 50 轮 P2-1/P2-2、第 51 轮 P2-B 与第 52 轮 P65-02）**：
      - 每策略开跑前冻结 `StopConditionsSpec` 并计算规范 `spec_sha256()`，严格校验阈值只能等于或严于冻结 `config/protocol.toml`（`[paper_trading]`、`[kill_switch]` 与 `[parsimony]`）；
+     - **严格 UTC 时间单调性与原子更新（闭合第 52 轮 P65-02）**：`StopMonitor` 维护 `last_as_of_utc`，在任何内部状态改变前强制 `ts > last_as_of_utc`（含停机后调用），重复与倒序时间戳一律 fail-closed 拒收，彻底防止重复样本污染 CUSUM 与 t-HAC，且仅在校验全部完成后原子提交状态与 `last_as_of_utc`；停机后更晚时间戳仅返回锁存结果且不计入新样本；
      - **单侧 Page CUSUM 强制必选（不可省略）**：`cusum_spec` 为必填字段（缺配置直接拒收），强检 `periods_per_year` 匹配宇宙日频、`haircut >= 0.50`、`slack_fraction == 0.50` 与 `warn_h <= 0.70 * retire_h`；G6 日频标准化与 `3.5σ` 回撤统一使用事前承诺的 `expected_annual_vol`（开跑首日即生效且防崩盘波动率飙升掩盖回撤/衰减）；
      - **事前冻结调仓日程与滚动窗口前缀稳定性（闭合第 51 轮 P2-B）**：强制写入 `rebalance_cadence`（`daily`/`weekly`/`monthly`，对齐 `[parsimony].canonical_rebalance_cadences`）、可选周频 `rebalance_weekday`、`min_cycle_fill_ratio`（默认 `1.0`）与 `max_incomplete_cycles`（默认 `0`）；`scheduled_rebalance_dates` 先按**完整自然 ISO 周 / 完整自然月**与冻结交易日历计算实际周期末交易日（自动处理周末与 NYSE 节假日，且不改共用 `calendar.expected_segment_dates` 语义），再筛选落入 `[start, end]` 的日期，确保随评估窗口逐日延长，已确定的预定调仓日绝不漂移，未到达周期末的残余周/月绝不提前产出；
      - 触发任一硬止损（爆仓、对账错、运行错、数据缺口、单日亏损、回撤超限、CUSUM 退役、持续常负收益或 `t_hac(0) <= -1.645`）后不可逆锁停；对 `pending` 期内的防御性零超额空仓不误杀。
    - **确定性 E5 评估器（`src/sqp/paper/e5.py`，闭合第 51 轮 P2-A）**：直接读取冻结 `config/protocol.toml`（写入 `protocol_sha256`），核验：① **预定调仓日全覆盖与统一周期结果口径**：评估窗口内每个预定调仓日必须有且仅有 1 条显式 `scheduled` 记录，声明 `outcome` 为 `executed`（有成交，须含正名义额、实测/预算滑点与成交比）、`no_trade_hold`（经审计的零换手空转日，名义额为 `0` 且滑点/成交比为 `None`，**不计入已完成周期数也不进入滑点样本**，防空仓刷周期或造假 0 bps 稀释滑点）或 `unfilled`（尝试调仓但零成交，计入 `incomplete_rebalance_cycles`）；**任何遗漏记录的预定调仓日**均输出至 `missing_scheduled_cycles` / `missing_scheduled_dates` 并直接判 Layer 1 失败（`missing_scheduled_rebalance_records`，彻底封堵挑好日子漏报）；`scheduled` 且 `executed` 且 `fill_ratio >= min_cycle_fill_ratio` 是双时钟与 Layer 2 预定滑点样本共用的唯一“完整周期”定义（U2 `63` 交易日 + `6` 周期；U1 `180` 自然日 + `26` 周期）；`emergency_risk` 绝不虚增周期数，若 `unfilled` 直接判 Layer 1 失败（`unfilled_emergency_risk_cycle`）；② 冻结交易日历零缺日、净值/收益一致与 `excess_over_risk_free` / `self_financing_long_short`（`|净敞口| <= 1%`）口径；③ 滑点超额均值加**精确小样本 Student-t 95% 置信上界**（`t_{0.975, K-1}`，纯标准库闭式实现）严格在 `outcome == "executed"` 周期上取 `max(全部已执行周期上界, 已完成预定周期上界) <= 0`；④ 必选 CUSUM 与 `Bartlett + EWC(12)` 非崩溃检验（`<= -1.645` 或 `cusum_retired` 判失败、`(-1.645, -1.28]` 或 `cusum_warn` 判 `warn_extend`，满窗零方差必拒）。
-   - **只增哈希链私有存储与规则 3 洁净 CLI（`src/sqp/paper/store.py`、`src/sqp/cli.py`）**：规格与逐日记录通过 `Store.put` 只增写入 `derived/paper/<strategy_id>/`，全链校验 `SHA-256`、`prev_sha256`、连续序号（严防 `True == 1`）、`stop_spec_sha256` 一致性、`strategy_id` 白名单正则、`cycle_kind` 与 `outcome` 合法性、单日不重登记 `scheduled` 周期及“硬停机后禁续写”；`sqp paper evaluate` 透传 `--repo` 冻结规程路径并严守规则 3 仅打印非数值治理摘要与指纹（含缺预定调仓记录整数计数，退出码 `0/3/2/1`），完整数值报告只增写入私有存储。
+   - **只增哈希链私有存储与规则 3 洁净 CLI（`src/sqp/paper/store.py`、`src/sqp/cli.py`）**：规格与逐日记录通过 `Store.put` 只增写入 `derived/paper/<strategy_id>/`，全链校验 `SHA-256`、`prev_sha256`、连续序号（严防 `True == 1`）、交易日与 `as_of_utc` 双层严格递增、`stop_spec_sha256` 一致性、`strategy_id` 白名单正则、`cycle_kind` 与 `outcome` 合法性、单日不重登记 `scheduled` 周期及“硬停机后禁续写”；`sqp paper evaluate` 透传 `--repo` 冻结规程路径并严守规则 3 仅打印非数值治理摘要与指纹（含缺预定调仓记录整数计数，退出码 `0/3/2/1`），完整数值报告只增写入私有存储。
 
 ## 后果
 
