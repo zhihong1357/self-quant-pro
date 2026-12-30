@@ -202,6 +202,7 @@ def load_paper_session(store: storage.Store, strategy_id: str) -> StoredPaperSes
     records: list[dict[str, object]] = []
     prev_hash = GENESIS_SHA256
     prev_day: date | None = None
+    prev_as_of_utc: datetime | None = None
     seen_halt = False
 
     for expected_seq, key in enumerate(day_keys, start=1):
@@ -248,12 +249,22 @@ def load_paper_session(store: storage.Store, strategy_id: str) -> StoredPaperSes
             raise PaperIntegrityError(f"日报 {key} 日期无效：{exc}") from exc
         if prev_day is not None and parsed_day <= prev_day:
             raise PaperIntegrityError(f"日报 {key} 日期未严格递增")
+        as_of_raw = doc.get("as_of_utc")
+        if not isinstance(as_of_raw, str) or not as_of_raw:
+            raise PaperIntegrityError(f"日报 {key} 缺少 as_of_utc")
+        try:
+            parsed_as_of = _require_utc(datetime.fromisoformat(as_of_raw), f"{key}.as_of_utc")
+        except ValueError as exc:
+            raise PaperIntegrityError(f"日报 {key} as_of_utc 无效：{exc}") from exc
+        if prev_as_of_utc is not None and parsed_as_of <= prev_as_of_utc:
+            raise PaperIntegrityError(f"日报 {key} as_of_utc 未严格递增")
         halted_raw = doc.get("halted")
         if type(halted_raw) is not bool:
             raise PaperIntegrityError(f"日报 {key} 字段 halted 必须是布尔值")
         if halted_raw:
             seen_halt = True
         prev_day = parsed_day
+        prev_as_of_utc = parsed_as_of
         prev_hash = rec_hash
         records.append(doc)
 
@@ -328,13 +339,21 @@ def append_paper_day_record(
         raise RuntimeError("模拟盘已触发不可逆硬停机，禁止继续追加日报")
     if type(day) is not date:
         raise ValueError("day 必须是 datetime.date")
+    ts = _require_utc(as_of_utc, "as_of_utc")
     if session.records:
         last_day = date.fromisoformat(str(session.records[-1]["day"]))
         if day <= last_day:
             raise ValueError(
                 f"新日报日期 {day.isoformat()} 必须严格晚于最新日期 {last_day.isoformat()}"
             )
-    ts = _require_utc(as_of_utc, "as_of_utc")
+        last_as_of = _require_utc(
+            datetime.fromisoformat(str(session.records[-1]["as_of_utc"])),
+            "last_as_of_utc",
+        )
+        if ts <= last_as_of:
+            raise ValueError(
+                f"新日报时间戳 {ts.isoformat()} 必须严格晚于上一期 {last_as_of.isoformat()}"
+            )
     eq = _require_finite_float(equity_usd, "equity_usd")
     ret = _require_finite_float(period_net_return, "period_net_return")
     dd = _require_finite_float(drawdown_pct, "drawdown_pct")

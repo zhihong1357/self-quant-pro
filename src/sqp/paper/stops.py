@@ -394,7 +394,14 @@ def evaluate_cusum_state(
 
 
 class StopMonitor:
-    """Stateful pre-committed stop monitor with an irreversible hard-stop latch."""
+    """Stateful pre-committed stop monitor with an irreversible hard-stop latch.
+
+    Enforces strict UTC timestamp monotonicity (`as_of_utc > last_as_of_utc`) at the
+    period-evaluation layer so duplicate or out-of-order observations cannot pollute
+    CUSUM or t-HAC samples. Once halted, strictly newer calls return the latched halt
+    state without appending new samples or mutating gap counters, while duplicate or
+    out-of-order timestamps remain rejected.
+    """
 
     def __init__(
         self,
@@ -409,6 +416,7 @@ class StopMonitor:
         validate_stop_conditions(spec, self.protocol, protocol_path=protocol_path)
         self.spec = spec
         self.periods_per_year: float = 365.0 if spec.universe == "U1" else 252.0
+        self.last_as_of_utc: datetime | None = None
         self.halted: bool = False
         self.halt_timestamp: datetime | None = None
         self.halt_reasons: tuple[str, ...] = ()
@@ -429,20 +437,10 @@ class StopMonitor:
     ) -> StopCheckResult:
         """Evaluate all pre-committed stop triggers on one completed period."""
         ts = _require_utc(as_of_utc, "as_of_utc")
-        if self.halted:
-            dd_sig = float(drawdown_pct) / self.spec.expected_annual_vol
-            return StopCheckResult(
-                as_of_utc=ts,
-                halted=True,
-                hard_stop_triggered=False,
-                warn_triggered=False,
-                hard_stop_reasons=self.halt_reasons,
-                warn_reasons=(),
-                drawdown_sigma=dd_sig,
-                cusum_state=evaluate_cusum_state(
-                    self._excess_returns, self.spec, periods_per_year=self.periods_per_year
-                ),
-                t_hac_zero=None,
+        if self.last_as_of_utc is not None and ts <= self.last_as_of_utc:
+            raise ValueError(
+                f"止损监控时间戳必须严格递增：当前 {ts.isoformat()} "
+                f"不晚于上一期 {self.last_as_of_utc.isoformat()}"
             )
 
         if (
@@ -473,11 +471,29 @@ class StopMonitor:
         if type(data_gap) is not bool or type(account_bust) is not bool:
             raise ValueError("data_gap 与 account_bust 必须是布尔值")
 
-        if data_gap:
-            self._consecutive_data_gaps += 1
-        else:
-            self._consecutive_data_gaps = 0
-            self._excess_returns.append(float(period_excess_return))
+        if self.halted:
+            dd_sig = float(drawdown_pct) / self.spec.expected_annual_vol
+            cusum_latched = evaluate_cusum_state(
+                self._excess_returns, self.spec, periods_per_year=self.periods_per_year
+            )
+            self.last_as_of_utc = ts
+            return StopCheckResult(
+                as_of_utc=ts,
+                halted=True,
+                hard_stop_triggered=False,
+                warn_triggered=False,
+                hard_stop_reasons=self.halt_reasons,
+                warn_reasons=(),
+                drawdown_sigma=dd_sig,
+                cusum_state=cusum_latched,
+                t_hac_zero=None,
+            )
+
+        # Stage state updates locally so any unexpected failure leaves monitor untouched.
+        next_gaps = (self._consecutive_data_gaps + 1) if data_gap else 0
+        next_excess_returns = list(self._excess_returns)
+        if not data_gap:
+            next_excess_returns.append(float(period_excess_return))
 
         hard_reasons: list[str] = []
         warn_reasons: list[str] = []
@@ -488,7 +504,7 @@ class StopMonitor:
             hard_reasons.append("reconciliation_error")
         if runtime_errors > 0:
             hard_reasons.append("runtime_error")
-        if self._consecutive_data_gaps >= self.spec.max_data_gap_periods:
+        if next_gaps >= self.spec.max_data_gap_periods:
             hard_reasons.append("data_gap_breach")
         if period_net_return <= -self.spec.max_daily_loss_pct:
             hard_reasons.append("daily_loss_breach")
@@ -503,7 +519,7 @@ class StopMonitor:
             hard_reasons.append("hard_drawdown_pct_breach")
 
         cusum_state = evaluate_cusum_state(
-            self._excess_returns, self.spec, periods_per_year=self.periods_per_year
+            next_excess_returns, self.spec, periods_per_year=self.periods_per_year
         )
         if cusum_state == "retired":
             hard_reasons.append("cusum_retired")
@@ -511,19 +527,19 @@ class StopMonitor:
             warn_reasons.append("cusum_warn")
 
         t_hac_val: float | None = None
-        n = len(self._excess_returns)
+        n = len(next_excess_returns)
         if n >= self.spec.min_periods_for_t_hac_stop:
-            mean_ex = sum(self._excess_returns) / n
-            ss_ex = sum((v - mean_ex) ** 2 for v in self._excess_returns)
-            has_var = max(self._excess_returns) != min(
-                self._excess_returns
+            mean_ex = sum(next_excess_returns) / n
+            ss_ex = sum((v - mean_ex) ** 2 for v in next_excess_returns)
+            has_var = max(next_excess_returns) != min(
+                next_excess_returns
             ) and ss_ex > 1e-24 * n * max(1.0, mean_ex * mean_ex)
             if not has_var:
                 if mean_ex < -1e-12:
                     hard_reasons.append("constant_negative_return")
             else:
                 ev = calibration.evaluate_return_series(
-                    self._excess_returns,
+                    next_excess_returns,
                     periods_per_year=self.periods_per_year,
                     trials=1,
                     drop_best_periods=0,
@@ -536,10 +552,15 @@ class StopMonitor:
                     warn_reasons.append("t_hac_warn")
 
         hard_triggered = bool(hard_reasons)
+
+        # Atomic commit after all checks complete.
+        self._consecutive_data_gaps = next_gaps
+        self._excess_returns = next_excess_returns
         if hard_triggered:
             self.halted = True
             self.halt_timestamp = ts
             self.halt_reasons = tuple(hard_reasons)
+        self.last_as_of_utc = ts
 
         return StopCheckResult(
             as_of_utc=ts,

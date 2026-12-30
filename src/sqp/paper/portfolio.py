@@ -94,27 +94,35 @@ class PaperPortfolio:
         self.total_reconciliation_errors: int = 0
         self.busted: bool = False
 
-    def _apply_fill_cash_and_holdings(self, fill: FillEvent, errors: list[str]) -> float:
+    def _apply_fill_cash_and_holdings_staged(
+        self,
+        fill: FillEvent,
+        *,
+        cash_usd: float,
+        positions: dict[str, float],
+        avg_entry_prices: dict[str, float],
+        errors: list[str],
+    ) -> tuple[float, float]:
         qty = fill.quantity
         px = fill.fill_price
         fee = fill.fee_usd
-        prev_pos = self.positions.get(fill.symbol, 0.0)
+        prev_pos = positions.get(fill.symbol, 0.0)
         signed_dq = qty if fill.side == "buy" else -qty
         new_pos = prev_pos + signed_dq
         if not self.allow_short and new_pos < -_ZERO_QTY_TOL:
             errors.append(f"short_disallowed:{fill.symbol}")
-        self.cash_usd -= signed_dq * px + fee
-        if not self.allow_margin_cash and self.cash_usd < -1e-6:
+        new_cash = cash_usd - (signed_dq * px + fee)
+        if not self.allow_margin_cash and new_cash < -1e-6:
             errors.append(f"negative_cash_disallowed:{fill.symbol}")
 
         realized_delta = 0.0
-        prev_avg = self.avg_entry_prices.get(fill.symbol, 0.0)
+        prev_avg = avg_entry_prices.get(fill.symbol, 0.0)
         if abs(prev_pos) <= _ZERO_QTY_TOL:
             if abs(new_pos) > _ZERO_QTY_TOL:
-                self.avg_entry_prices[fill.symbol] = px
+                avg_entry_prices[fill.symbol] = px
         elif prev_pos * signed_dq > 0.0:
             total_abs = abs(prev_pos) + abs(signed_dq)
-            self.avg_entry_prices[fill.symbol] = (
+            avg_entry_prices[fill.symbol] = (
                 abs(prev_pos) * prev_avg + abs(signed_dq) * px
             ) / total_abs
         else:
@@ -122,33 +130,40 @@ class PaperPortfolio:
             direction = 1.0 if prev_pos > 0.0 else -1.0
             realized_delta = closed * (px - prev_avg) * direction
             if abs(new_pos) <= _ZERO_QTY_TOL:
-                self.avg_entry_prices.pop(fill.symbol, None)
+                avg_entry_prices.pop(fill.symbol, None)
             elif prev_pos * new_pos < 0.0:
-                self.avg_entry_prices[fill.symbol] = px
+                avg_entry_prices[fill.symbol] = px
 
         if abs(new_pos) <= _ZERO_QTY_TOL:
-            self.positions.pop(fill.symbol, None)
-            self.avg_entry_prices.pop(fill.symbol, None)
+            positions.pop(fill.symbol, None)
+            avg_entry_prices.pop(fill.symbol, None)
         else:
-            self.positions[fill.symbol] = new_pos
-        return realized_delta
+            positions[fill.symbol] = new_pos
+        return new_cash, realized_delta
 
-    def _apply_fill_perp_margin(self, fill: FillEvent) -> float:
+    def _apply_fill_perp_margin_staged(
+        self,
+        fill: FillEvent,
+        *,
+        cash_usd: float,
+        positions: dict[str, float],
+        avg_entry_prices: dict[str, float],
+    ) -> tuple[float, float]:
         qty = fill.quantity
         px = fill.fill_price
         fee = fill.fee_usd
-        prev_pos = self.positions.get(fill.symbol, 0.0)
-        prev_avg = self.avg_entry_prices.get(fill.symbol, 0.0)
+        prev_pos = positions.get(fill.symbol, 0.0)
+        prev_avg = avg_entry_prices.get(fill.symbol, 0.0)
         signed_dq = qty if fill.side == "buy" else -qty
         new_pos = prev_pos + signed_dq
 
         realized_delta = 0.0
         if abs(prev_pos) <= _ZERO_QTY_TOL:
             if abs(new_pos) > _ZERO_QTY_TOL:
-                self.avg_entry_prices[fill.symbol] = px
+                avg_entry_prices[fill.symbol] = px
         elif prev_pos * signed_dq > 0.0:
             total_abs = abs(prev_pos) + abs(signed_dq)
-            self.avg_entry_prices[fill.symbol] = (
+            avg_entry_prices[fill.symbol] = (
                 abs(prev_pos) * prev_avg + abs(signed_dq) * px
             ) / total_abs
         else:
@@ -156,17 +171,17 @@ class PaperPortfolio:
             direction = 1.0 if prev_pos > 0.0 else -1.0
             realized_delta = closed * (px - prev_avg) * direction
             if abs(new_pos) <= _ZERO_QTY_TOL:
-                self.avg_entry_prices.pop(fill.symbol, None)
+                avg_entry_prices.pop(fill.symbol, None)
             elif prev_pos * new_pos < 0.0:
-                self.avg_entry_prices[fill.symbol] = px
+                avg_entry_prices[fill.symbol] = px
 
-        self.cash_usd += realized_delta - fee
+        new_cash = cash_usd + realized_delta - fee
         if abs(new_pos) <= _ZERO_QTY_TOL:
-            self.positions.pop(fill.symbol, None)
-            self.avg_entry_prices.pop(fill.symbol, None)
+            positions.pop(fill.symbol, None)
+            avg_entry_prices.pop(fill.symbol, None)
         else:
-            self.positions[fill.symbol] = new_pos
-        return realized_delta
+            positions[fill.symbol] = new_pos
+        return new_cash, realized_delta
 
     def step_period(
         self,
@@ -176,7 +191,7 @@ class PaperPortfolio:
         mark_prices: Mapping[str, float],
         cashflows_usd: float = 0.0,
     ) -> PeriodStepResult:
-        """Advance portfolio by one period, apply fills/cashflows, mark to market, and reconcile."""
+        """Advance portfolio by one period atomically; fail closed on missing marks or errors."""
         if self.busted:
             raise RuntimeError("模拟账户已爆仓停机，禁止继续推进")
         ts = _require_utc(as_of_utc, "as_of_utc")
@@ -186,9 +201,10 @@ class PaperPortfolio:
 
         validated_marks: dict[str, float] = {}
         for sym, px in mark_prices.items():
+            if not isinstance(sym, str) or not sym.strip():
+                raise ValueError(f"mark_prices 标的符号无效：{sym!r}")
             validated_marks[sym] = _require_pos_float(px, f"mark_prices[{sym!r}]")
 
-        errors: list[str] = []
         prev_positions = dict(self.positions)
         prev_marks = dict(self.last_mark_prices)
         prev_equity = self.last_equity_usd
@@ -204,91 +220,129 @@ class PaperPortfolio:
                 raise ValueError(f"第 {idx} 笔成交时间未按时间非降序排列")
             prev_fill_time = fill.fill_time
 
+        # Pre-check prior and ending mark completeness BEFORE any staged or live mutation.
+        missing_prev_marks = sorted(sym for sym in prev_positions if sym not in prev_marks)
+        if missing_prev_marks:
+            raise ValueError(
+                "缺失期初持仓上一期盯市价（missing_prev_mark_price）："
+                f"{', '.join(missing_prev_marks)}，拒绝推进账户状态"
+            )
+
+        required_symbols = sorted(set(prev_positions) | {f.symbol for f in fills})
+        missing_marks = [sym for sym in required_symbols if sym not in validated_marks]
+        if missing_marks:
+            raise ValueError(
+                f"缺失本期盯市价（missing_mark_price）：{', '.join(missing_marks)}，"
+                f"拒绝推进账户状态（区间 {self.last_as_of_utc.isoformat()} -> {ts.isoformat()}）"
+            )
+
+        # Apply fills, cashflows, mark-to-market, and reconciliation strictly on staged state.
+        staged_cash = self.cash_usd
+        staged_positions = dict(self.positions)
+        staged_avg_entry = dict(self.avg_entry_prices)
+        errors: list[str] = []
+
         period_fees = 0.0
         period_realized = 0.0
         for fill in fills:
             period_fees += fill.fee_usd
             if self.accounting_mode == "cash_and_holdings":
-                period_realized += self._apply_fill_cash_and_holdings(fill, errors)
+                staged_cash, realized_delta = self._apply_fill_cash_and_holdings_staged(
+                    fill,
+                    cash_usd=staged_cash,
+                    positions=staged_positions,
+                    avg_entry_prices=staged_avg_entry,
+                    errors=errors,
+                )
             else:
-                period_realized += self._apply_fill_perp_margin(fill)
+                staged_cash, realized_delta = self._apply_fill_perp_margin_staged(
+                    fill,
+                    cash_usd=staged_cash,
+                    positions=staged_positions,
+                    avg_entry_prices=staged_avg_entry,
+                )
+            period_realized += realized_delta
 
-        self.cash_usd += cf
-        self.cumulative_fees_usd += period_fees
-        self.cumulative_realized_pnl_usd += period_realized
-        self.cumulative_cashflows_usd += cf
+        staged_cash += cf
 
-        needed_symbols = set(prev_positions) | set(self.positions) | {f.symbol for f in fills}
-        missing_marks = sorted(sym for sym in needed_symbols if sym not in validated_marks)
-        for sym in missing_marks:
-            errors.append(f"missing_mark_price:{sym}")
+        # Defensive check: every remaining position must have an explicit validated mark.
+        missing_post_marks = sorted(sym for sym in staged_positions if sym not in validated_marks)
+        if missing_post_marks:
+            raise ValueError(
+                f"缺失期末持仓盯市价（missing_mark_price）：{', '.join(missing_post_marks)}，"
+                "拒绝推进账户状态"
+            )
 
-        # Mark-to-market equity and exposure calculation.
+        # Mark-to-market equity and exposure calculation (no implicit fallback prices).
         gross_exposure = 0.0
         net_exposure = 0.0
         unrealized_pnl = 0.0
         holdings_value = 0.0
-        for sym, pos in self.positions.items():
-            mark = validated_marks.get(
-                sym, prev_marks.get(sym, self.avg_entry_prices.get(sym, 0.0))
-            )
+        for sym in sorted(staged_positions):
+            pos = staged_positions[sym]
+            mark = validated_marks[sym]
             holdings_value += pos * mark
-            avg_px = self.avg_entry_prices.get(sym, mark)
+            avg_px = staged_avg_entry[sym]
             unrealized_pnl += pos * (mark - avg_px)
             gross_exposure += abs(pos * mark)
             net_exposure += pos * mark
 
         if self.accounting_mode == "cash_and_holdings":
-            equity = self.cash_usd + holdings_value
+            equity = staged_cash + holdings_value
         else:
-            equity = self.cash_usd + unrealized_pnl
+            equity = staged_cash + unrealized_pnl
 
         # Independent exact algebraic reconciliation of equity change.
-        if not missing_marks:
-            holding_pnl = 0.0
-            for sym, prev_pos in prev_positions.items():
-                if sym not in prev_marks:
-                    errors.append(f"missing_prev_mark_price:{sym}")
-                    continue
-                holding_pnl += prev_pos * (validated_marks[sym] - prev_marks[sym])
-            trade_pnl = 0.0
-            for fill in fills:
-                side_sign = 1.0 if fill.side == "buy" else -1.0
-                trade_pnl += (
-                    side_sign * fill.quantity * (validated_marks[fill.symbol] - fill.fill_price)
-                )
-            expected_equity = prev_equity + holding_pnl + trade_pnl - period_fees + cf
-            recon_diff = equity - expected_equity
-            tol = max(1e-6, 1e-9 * max(abs(prev_equity), abs(equity), 1.0))
-            if abs(recon_diff) > tol:
-                errors.append(f"equity_identity_mismatch:{recon_diff:.6e}")
-        else:
-            expected_equity = prev_equity
-            recon_diff = equity - expected_equity
+        holding_pnl = 0.0
+        for sym in sorted(prev_positions):
+            prev_pos = prev_positions[sym]
+            holding_pnl += prev_pos * (validated_marks[sym] - prev_marks[sym])
+        trade_pnl = 0.0
+        for fill in fills:
+            side_sign = 1.0 if fill.side == "buy" else -1.0
+            trade_pnl += (
+                side_sign * fill.quantity * (validated_marks[fill.symbol] - fill.fill_price)
+            )
+        expected_equity = prev_equity + holding_pnl + trade_pnl - period_fees + cf
+        recon_diff = equity - expected_equity
+        tol = max(1e-6, 1e-9 * max(abs(prev_equity), abs(equity), 1.0))
+        if abs(recon_diff) > tol:
+            errors.append(f"equity_identity_mismatch:{recon_diff:.6e}")
+
+        if errors:
+            raise ValueError(
+                f"账户推进对账或仓位约束校验失败，已拒绝推进且保持原状态不变：{', '.join(errors)}"
+            )
 
         account_bust = equity <= 0.0 or prev_equity <= 0.0
-        if account_bust:
-            self.busted = True
-            period_ret = -1.0 if prev_equity > 0.0 else 0.0
-        else:
-            period_ret = (equity - prev_equity) / prev_equity
+        staged_busted = self.busted or account_bust
+        period_ret = (
+            (-1.0 if prev_equity > 0.0 else 0.0)
+            if account_bust
+            else ((equity - prev_equity) / prev_equity)
+        )
 
-        if equity > self.peak_equity_usd:
-            self.peak_equity_usd = equity
-        if self.peak_equity_usd <= 0.0 or equity <= 0.0:
+        staged_peak = max(self.peak_equity_usd, equity)
+        if staged_peak <= 0.0 or equity <= 0.0:
             drawdown_pct = 1.0
         else:
-            drawdown_pct = max(0.0, (self.peak_equity_usd - equity) / self.peak_equity_usd)
+            drawdown_pct = max(0.0, (staged_peak - equity) / staged_peak)
 
         net_exp_ratio = (net_exposure / equity) if equity > 0.0 else 0.0
-        recon_ok = len(errors) == 0
-        self.total_reconciliation_errors += len(errors)
+        staged_last_marks = {sym: validated_marks[sym] for sym in sorted(staged_positions)}
 
+        # Atomic commit: only reached when all validations and exact reconciliation succeed.
+        self.cash_usd = staged_cash
+        self.positions = staged_positions
+        self.avg_entry_prices = staged_avg_entry
+        self.cumulative_fees_usd += period_fees
+        self.cumulative_realized_pnl_usd += period_realized
+        self.cumulative_cashflows_usd += cf
+        self.busted = staged_busted
+        self.peak_equity_usd = staged_peak
         self.last_as_of_utc = ts
         self.last_equity_usd = equity
-        self.last_mark_prices = {
-            sym: validated_marks[sym] for sym in self.positions if sym in validated_marks
-        }
+        self.last_mark_prices = staged_last_marks
 
         return PeriodStepResult(
             as_of_utc=ts,
@@ -296,8 +350,8 @@ class PaperPortfolio:
             equity_usd=equity,
             expected_equity_usd=expected_equity,
             reconciliation_diff_usd=recon_diff,
-            reconciliation_ok=recon_ok,
-            reconciliation_errors=tuple(errors),
+            reconciliation_ok=True,
+            reconciliation_errors=(),
             period_net_return=period_ret,
             cash_usd=self.cash_usd,
             realized_pnl_usd=period_realized,

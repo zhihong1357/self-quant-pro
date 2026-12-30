@@ -531,9 +531,15 @@ def test_portfolio_cash_and_holdings_exact_reconciliation_and_guards() -> None:
     # - fee 1 + div 12.5 = 10190.5
     assert math.isclose(s2.equity_usd, 10_190.5, abs_tol=1e-9)
 
-    s3 = port.step_period(as_of_utc=_utc(2027, 2, 4, 0, 0), fills=[], mark_prices={})
-    assert not s3.reconciliation_ok
-    assert any("missing_mark_price:SPY" in err for err in s3.reconciliation_errors)
+    snap_before = _portfolio_state_snapshot(port)
+    with pytest.raises(ValueError, match=r"missing_mark_price.*SPY"):
+        port.step_period(as_of_utc=_utc(2027, 2, 4, 0, 0), fills=[], mark_prices={})
+    assert _portfolio_state_snapshot(port) == snap_before
+
+    s3 = port.step_period(as_of_utc=_utc(2027, 2, 4, 0, 0), fills=[], mark_prices={"SPY": 105.0})
+    assert s3.reconciliation_ok
+    assert math.isclose(s3.reconciliation_diff_usd, 0.0, abs_tol=1e-9)
+    assert math.isclose(s3.equity_usd, 10_220.5, abs_tol=1e-9)
 
 
 def test_portfolio_perp_margin_long_short_flip_funding_and_bust() -> None:
@@ -2214,3 +2220,321 @@ def test_r51_p2_scheduled_rebalance_dates_window_end_invariance_and_holidays() -
     assert calendar.expected_segment_dates(
         "crypto_utc_daily", date(2027, 2, 1), date(2027, 2, 4), frequency="weekly"
     ) == (date(2027, 2, 4),)
+
+
+# --- 7. Round 52 Independent Review Regression Tests (P65-01 & P65-02) ---
+
+
+def _portfolio_state_snapshot(port: paper.PaperPortfolio) -> tuple[object, ...]:
+    return (
+        port.cash_usd,
+        dict(port.positions),
+        dict(port.avg_entry_prices),
+        dict(port.last_mark_prices),
+        port.last_as_of_utc,
+        port.last_equity_usd,
+        port.peak_equity_usd,
+        port.cumulative_realized_pnl_usd,
+        port.cumulative_fees_usd,
+        port.cumulative_cashflows_usd,
+        port.total_reconciliation_errors,
+        port.busted,
+    )
+
+
+@pytest.mark.parametrize("mode", ["cash_and_holdings", "perp_margin"])
+def test_p65_01_portfolio_missing_mark_is_atomic_and_recoverable(
+    mode: paper.AccountingMode,
+) -> None:
+    """P65-01 regression: missing marks fail closed atomically without mutating state."""
+    t0 = _utc(2027, 3, 1, 0, 0)
+    t1 = _utc(2027, 3, 2, 0, 0)
+    t2 = _utc(2027, 3, 3, 0, 0)
+    t3 = _utc(2027, 3, 4, 0, 0)
+
+    port = paper.PaperPortfolio(
+        initial_cash_usd=20_000.0,
+        start_time_utc=t0,
+        accounting_mode=mode,
+    )
+
+    # Case 1: New buy fill with missing ending mark -> rejected; cash not debited, no open pos.
+    buy_a = paper.FillEvent(
+        intent_id="b-a",
+        symbol="ASSET_A",
+        side="buy",
+        execution_style="market",
+        fill_time=_utc(2027, 3, 1, 12, 0),
+        quantity=10.0,
+        fill_price=100.0,
+        reference_price=100.0,
+        notional_usd=1000.0,
+        reference_notional_usd=1000.0,
+        fee_usd=1.0,
+        slippage_bps=0.0,
+    )
+    snap0 = _portfolio_state_snapshot(port)
+    with pytest.raises(ValueError, match=r"missing_mark_price.*ASSET_A"):
+        port.step_period(as_of_utc=t1, fills=[buy_a], mark_prices={})
+    assert _portfolio_state_snapshot(port) == snap0
+
+    # Recovery for Case 1: supply complete mark -> advances cleanly with zero recon diff.
+    s1 = port.step_period(as_of_utc=t1, fills=[buy_a], mark_prices={"ASSET_A": 102.0})
+    assert s1.reconciliation_ok
+    assert math.isclose(s1.reconciliation_diff_usd, 0.0, abs_tol=1e-9)
+
+    # Case 2: Open holding ASSET_A missing mark next period -> rejected atomically.
+    snap1 = _portfolio_state_snapshot(port)
+    with pytest.raises(ValueError, match=r"missing_mark_price.*ASSET_A"):
+        port.step_period(as_of_utc=t2, fills=[], mark_prices={}, cashflows_usd=5.0)
+    assert _portfolio_state_snapshot(port) == snap1
+
+    # Case 3: Multi-asset portfolio — buy ASSET_B while holding ASSET_A, omit ASSET_B mark
+    # (and omit ASSET_A mark in second attempt) -> zero partial settlement of either asset.
+    buy_b = paper.FillEvent(
+        intent_id="b-b",
+        symbol="ASSET_B",
+        side="buy",
+        execution_style="market",
+        fill_time=_utc(2027, 3, 2, 12, 0),
+        quantity=5.0,
+        fill_price=200.0,
+        reference_price=200.0,
+        notional_usd=1000.0,
+        reference_notional_usd=1000.0,
+        fee_usd=2.0,
+        slippage_bps=0.0,
+    )
+    with pytest.raises(ValueError, match=r"missing_mark_price.*ASSET_B"):
+        port.step_period(as_of_utc=t2, fills=[buy_b], mark_prices={"ASSET_A": 105.0})
+    assert _portfolio_state_snapshot(port) == snap1
+
+    with pytest.raises(ValueError, match=r"missing_mark_price.*ASSET_A"):
+        port.step_period(as_of_utc=t2, fills=[buy_b], mark_prices={"ASSET_B": 210.0})
+    assert _portfolio_state_snapshot(port) == snap1
+
+    # Recovery after restoring complete multi-asset marks from unchanged last_as_of_utc.
+    s2 = port.step_period(
+        as_of_utc=t2,
+        fills=[buy_b],
+        mark_prices={"ASSET_A": 105.0, "ASSET_B": 210.0},
+        cashflows_usd=5.0,
+    )
+    assert s2.reconciliation_ok
+    assert math.isclose(s2.reconciliation_diff_usd, 0.0, abs_tol=1e-9)
+    assert port.last_as_of_utc == t2
+    assert set(port.positions) == {"ASSET_A", "ASSET_B"}
+
+    # Case 4: Missing prior mark for open holding -> rejected (no avg_entry fallback).
+    port_corrupt = paper.PaperPortfolio(
+        initial_cash_usd=20_000.0,
+        start_time_utc=t0,
+        accounting_mode=mode,
+    )
+    port_corrupt.step_period(as_of_utc=t1, fills=[buy_a], mark_prices={"ASSET_A": 102.0})
+    port_corrupt.last_mark_prices.pop("ASSET_A")
+    snap_corrupt = _portfolio_state_snapshot(port_corrupt)
+    with pytest.raises(ValueError, match=r"missing_prev_mark_price.*ASSET_A"):
+        port_corrupt.step_period(as_of_utc=t2, fills=[], mark_prices={"ASSET_A": 103.0})
+    assert _portfolio_state_snapshot(port_corrupt) == snap_corrupt
+
+    # Case 5: Disallowed short in cash_and_holdings also rolls back atomically.
+    if mode == "cash_and_holdings":
+        snap2 = _portfolio_state_snapshot(port)
+        bad_short = paper.FillEvent(
+            intent_id="bad-short",
+            symbol="ASSET_A",
+            side="sell",
+            execution_style="market",
+            fill_time=_utc(2027, 3, 3, 12, 0),
+            quantity=100.0,
+            fill_price=105.0,
+            reference_price=105.0,
+            notional_usd=10500.0,
+            reference_notional_usd=10500.0,
+            fee_usd=1.0,
+            slippage_bps=0.0,
+        )
+        with pytest.raises(ValueError, match="short_disallowed:ASSET_A"):
+            port.step_period(
+                as_of_utc=t3,
+                fills=[bad_short],
+                mark_prices={"ASSET_A": 105.0, "ASSET_B": 210.0},
+            )
+        assert _portfolio_state_snapshot(port) == snap2
+
+
+def test_p65_02_stop_monitor_strict_timestamp_monotonicity_and_store_alignment(
+    tmp_path: Path,
+) -> None:
+    """P65-02 regression: reject duplicate/out-of-order timestamps before mutating monitor."""
+    proto = verdict.load_protocol_spec()
+    spec = paper.StopConditionsSpec(
+        strategy_id="u2-p65-02",
+        universe="U2",
+        return_basis="excess_over_risk_free",
+        expected_annual_vol=0.10,
+        cusum_spec=_u2_cusum(warn_h=7.0, retire_h=10.0),
+        hard_drawdown_cap_sigma=3.0,
+        max_daily_loss_pct=0.04,
+    )
+    mon = paper.StopMonitor(spec, proto)
+    assert mon.last_as_of_utc is None
+
+    t1 = _utc(2027, 3, 1, 21, 0)
+    t2 = _utc(2027, 3, 2, 21, 0)
+    t3 = _utc(2027, 3, 3, 21, 0)
+    t4 = _utc(2027, 3, 4, 21, 0)
+
+    c1 = mon.check_step(
+        as_of_utc=t2,
+        period_net_return=-0.01,
+        period_excess_return=-0.01,
+        drawdown_pct=0.01,
+    )
+    assert not c1.halted
+    assert mon.last_as_of_utc == t2
+    assert len(mon._excess_returns) == 1
+
+    # Duplicate timestamp rejected; CUSUM sample count and state remain unchanged.
+    with pytest.raises(ValueError, match="严格递增"):
+        mon.check_step(
+            as_of_utc=t2,
+            period_net_return=-0.01,
+            period_excess_return=-0.01,
+            drawdown_pct=0.01,
+        )
+    assert mon.last_as_of_utc == t2
+    assert len(mon._excess_returns) == 1
+    assert mon._consecutive_data_gaps == 0
+
+    # Out-of-order earlier timestamp (Day 1 after Day 2) rejected; state unchanged.
+    with pytest.raises(ValueError, match="严格递增"):
+        mon.check_step(
+            as_of_utc=t1,
+            period_net_return=-0.05,
+            period_excess_return=-0.05,
+            drawdown_pct=0.35,
+            data_gap=True,
+        )
+    assert not mon.halted
+    assert mon.last_as_of_utc == t2
+    assert len(mon._excess_returns) == 1
+    assert mon._consecutive_data_gaps == 0
+
+    # Trigger hard stop on t3; post-halt duplicate/out-of-order still rejected,
+    # while strictly newer t4 returns latched halt without appending samples or un-halting.
+    c_halt = mon.check_step(
+        as_of_utc=t3,
+        period_net_return=-0.05,
+        period_excess_return=-0.05,
+        drawdown_pct=0.06,
+    )
+    assert c_halt.halted and c_halt.hard_stop_triggered
+    assert "daily_loss_breach" in c_halt.hard_stop_reasons
+    assert len(mon._excess_returns) == 2
+
+    with pytest.raises(ValueError, match="严格递增"):
+        mon.check_step(
+            as_of_utc=t3,
+            period_net_return=0.01,
+            period_excess_return=0.01,
+            drawdown_pct=0.0,
+        )
+    with pytest.raises(ValueError, match="严格递增"):
+        mon.check_step(
+            as_of_utc=t2,
+            period_net_return=0.01,
+            period_excess_return=0.01,
+            drawdown_pct=0.0,
+        )
+
+    c_post = mon.check_step(
+        as_of_utc=t4,
+        period_net_return=0.02,
+        period_excess_return=0.02,
+        drawdown_pct=0.0,
+    )
+    assert c_post.halted
+    assert not c_post.hard_stop_triggered
+    assert c_post.hard_stop_reasons == c_halt.hard_stop_reasons
+    assert len(mon._excess_returns) == 2
+    assert mon.last_as_of_utc == t4
+
+    # Normal sequential CUSUM + t-HAC hard-stop paths continue to fire cleanly.
+    spec_stat = paper.StopConditionsSpec(
+        strategy_id="u2-p65-02-stat",
+        universe="U2",
+        return_basis="excess_over_risk_free",
+        expected_annual_vol=0.10,
+        cusum_spec=_u2_cusum(warn_h=3.0, retire_h=5.0),
+        max_daily_loss_pct=0.05,
+        hard_drawdown_cap_sigma=3.5,
+        min_periods_for_t_hac_stop=20,
+    )
+    mon_stat = paper.StopMonitor(spec_stat, proto)
+    fired_cusum = False
+    for idx in range(1, 30):
+        step_r = -0.008 if idx % 2 == 0 else -0.004
+        res = mon_stat.check_step(
+            as_of_utc=_utc(2027, 4, idx, 21, 0),
+            period_net_return=step_r,
+            period_excess_return=step_r,
+            drawdown_pct=min(0.25, 0.005 * idx),
+        )
+        if res.hard_stop_triggered:
+            fired_cusum = "cusum_retired" in res.hard_stop_reasons
+            break
+    assert fired_cusum
+
+    # Store layer alignment: trading-day ordering and UTC timestamp ordering never contradict.
+    store = storage.LocalStore(tmp_path)
+    paper.init_paper_session_store(
+        store,
+        spec,
+        initial_equity_usd=10_000.0,
+        accounting_mode="cash_and_holdings",
+        created_at_utc=_utc(2027, 3, 1, 0, 0),
+    )
+    paper.append_paper_day_record(
+        store,
+        spec.strategy_id,
+        day=date(2027, 3, 1),
+        as_of_utc=_utc(2027, 3, 1, 21, 0),
+        equity_usd=10_010.0,
+        period_net_return=0.001,
+        drawdown_pct=0.0,
+        risk_free_return=0.0001,
+    )
+    with pytest.raises(ValueError, match=r"时间戳.*严格晚于"):
+        paper.append_paper_day_record(
+            store,
+            spec.strategy_id,
+            day=date(2027, 3, 2),
+            as_of_utc=_utc(2027, 3, 1, 21, 0),
+            equity_usd=10_020.0,
+            period_net_return=0.001,
+            drawdown_pct=0.0,
+            risk_free_return=0.0001,
+        )
+
+
+def test_p65_03_compliance_doc_separates_binance_layers_and_evidence_boundaries() -> None:
+    """P65-03 regression: compliance doc must separate Binance layers and never infer
+    user eligibility from Tokyo server location."""
+    repo_root = Path(__file__).resolve().parents[1]
+    text = (repo_root / "docs" / "compliance.md").read_text("utf-8")
+
+    # Legacy improper deduction must be absent.
+    assert "东京区不在名单上" not in text
+
+    # Three distinct layers must be explicitly separated.
+    assert "Binance Vision 公开历史归档" in text
+    assert "Binance 公开免鉴权只读行情 API" in text
+    assert "Binance 账户、鉴权交易 API 与实盘服务" in text
+
+    # Explicit evidence boundary: server location does not prove user eligibility.
+    assert "绝不构成使用者居住地资格" in text
+    assert "尚未确认 / 不得据此认定已获授权" in text
+    assert "https://data.binance.vision/terms-of-use.html" in text
+    assert "https://www.binance.com/en/terms" in text
