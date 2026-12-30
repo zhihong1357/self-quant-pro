@@ -17,12 +17,12 @@
      - `EtfCostModel` 新增 `commission_bps`、`idle_cash_tax_rate` 与工厂 `EtfCostModel.ibkr_lse_ireland_ucits(...)`（IBKR Pro LSE 5 bps / 最低 `$1.70`，美股默认 `15%` 股息税、爱尔兰短债 ETF 默认 `0%` 闲置税）；
      - `CryptoCostModel` 新增可选 `collateral_yield_fraction` / `collateral_yield_spread_annual`（默认 `0.0` 逐比特兼容旧口径）；
      - `TradeLeg` 新增可选 `cost_model_key`，并新增 `MixedCostModel` 按腿路由异构成本模型，直接兼容 `simulate_cost_adjusted_returns` 与 `build_capacity_curve`。
-  5. **扩展 `src/sqp/research/engine.py` 现代横截面组合与风控纯函数（天然覆盖在 `research-boundary` 白名单内）**：
+  5. **扩展 `src/sqp/research/engine.py` 现代横截面组合与风控纯函数（天然覆盖在 `research-boundary` 白名单内，并闭合第 52 轮独立复审 P66-01 / P66-02 / P66-03）**：
      - `ewma_volatility_table`（严格因果滞后 EWMA 年化波动率表）；
      - `rank_buffer_weights`（滞后进/出排名缓冲带 `enter_frac <= exit_frac` + 小资金 `max_names_per_side` 持仓数上限 + 逆波动率配权 + 精确美元中性）；
-     - `beta_neutralize_weights`（严格滞后滚动 BTC 贝塔的 1D 指数倾斜中性化，保号、保精确美元中性与精确总敞口，支持单腿权重上限）；
-     - `hourly_liquidation_stress` 与 `LiquidationStressResult`（逐小时高/低价最坏同向插针 + 可选闪崩跳空维持保证金安全垫检验，触发强平后立即停机绝不复活）。
-  6. **全套测试回归（`tests/test_unified_model.py`、`tests/test_costs_capacity.py`、`tests/test_engine.py`、`tests/test_research_boundary.py`）**：新增 12 组专项单测与对抗回归，全部通过，且全仓原有测试零回退。
+     - `beta_neutralize_weights`（闭合 P66-02 / P66-03：前置逐调仓日强检多空美元中性与输入类型/非零/非 NaN 合法性；所有分支包括初始已中性与初始超限统一执行保号、精确多空总敞口、`max_single_weight` 与 `|net_beta| <= beta_tol` 后置校验，不可行/超限/未达标一律带诊断标签 fail-closed 拒收，绝不静默返回近似或超限组合）；
+     - `hourly_liquidation_stress` 与 `LiquidationStressResult`（闭合 P66-01：新增显式 `bar_interval` 与规范 UTC 网格连续性校验，强检每预期小时每只持仓资产的完整无冲突合法 OHLC 与出/入场价格 `freshness`，任何单资产/全市场/连续缺失或坏 OHLC 或出场过期均 fail-closed 抛诊断异常，彻底删除用上期收盘伪造零波动逻辑；在完整数据上执行同向插针与闪崩跳空维持保证金安全垫检验）。
+  6. **全套测试回归（`tests/test_unified_model.py`、`tests/test_costs_capacity.py`、`tests/test_engine.py`、`tests/test_research_boundary.py`）**：新增 15 组专项单测与对抗回归（含 P66-01 单/全资产/多小时缺口/出场过期/冲突坏 OHLC/1 分钟偏移对齐、P66-02 60/40 不平衡/多日局部不平衡/坏行、P66-03 初始中性超限/初始超限不可修/可行与不可行上限/区间无交集/倾斜边界未达标），全部通过，且全仓原有测试零回退。
 
 **下一步**
 - 独立审查模型按规则 12 复审 PR #65 与本叠加 PR #66；所有者合并时务必**先用 `Create a merge commit` 合并 PR #65，再将 PR #66 基分支切至 `main`（或等 GitHub 自动重指 `main`）后以 `Create a merge commit` 合并 PR #66**（继续零触碰东京区 `815d69d` 与 G5 结算提交 `5b096e3`）；

@@ -633,12 +633,25 @@ def test_beta_neutralize_weights_exact_neutrality_cap_and_causality():
     assert abs(raw_net_beta) > 0.40
     assert abs(adj_net_beta) < 0.03
 
-    # max_single_weight cap is respected cleanly.
+    # Feasible max_single_weight cap passes ALL post-conditions simultaneously;
+    # infeasible cap (0.28 cannot neutralize L=[2.4,1.8,1.2] vs S=[1.6,0.8,0.4]) fails closed.
     bn_cap = engine.beta_neutralize_weights(
-        raw_w, k, benchmark_symbol="BTCUSDT", lookback_bars=80, min_bars=30, max_single_weight=0.28
+        raw_w, k, benchmark_symbol="BTCUSDT", lookback_bars=80, min_bars=30, max_single_weight=0.42
     )
-    assert bn_cap["weight"].abs().max() <= 0.28 + 1e-10
+    assert bn_cap["weight"].abs().max() <= 0.42 + 1e-10
     assert bn_cap["weight"].sum() == pytest.approx(0.0, abs=1e-12)
+    cap_map = dict(zip(bn_cap["symbol"], bn_cap["weight"], strict=True))
+    assert abs(sum(w * target_betas[s] for s, w in cap_map.items())) < 0.03
+
+    with pytest.raises(ValueError, match="max_single_weight_breach"):
+        engine.beta_neutralize_weights(
+            raw_w,
+            k,
+            benchmark_symbol="BTCUSDT",
+            lookback_bars=80,
+            min_bars=30,
+            max_single_weight=0.28,
+        )
 
     # Strict causality: mutating future klines after t_reb leaves weights bit-for-bit identical!
     bars_mut = {
@@ -706,4 +719,297 @@ def test_hourly_liquidation_stress_catches_intraday_wicks_and_gap_shocks():
     )
     assert res_shock.passed is False
     assert res_shock.liquidation_events >= 1
+    assert res_shock.data_complete is True
+    assert res_shock.expected_hours == 6
     assert isinstance(res_shock.to_dict()["min_margin_buffer"], float)
+
+
+def test_p66_01_hourly_liquidation_stress_grid_completeness_and_freshness():
+    """P66-01 regression: missing hourly bars, market-wide gaps, stale exits, and bad OHLC
+    must fail closed and never produce passed=True or fabricate flat last_close."""
+    base_rows = [(sym, at(h), 101.0, 99.0, 100.0) for h in range(7) for sym in ("L", "S")]
+    wts = pl.DataFrame({"symbol": ["L", "S"], "time": [at(0), at(0)], "weight": [0.5, -0.5]})
+    times = [at(0), at(6)]
+
+    # 1. Single held asset missing one middle hour (L missing at(3)) -> fails closed.
+    single_gap = pl.DataFrame(
+        [r for r in base_rows if not (r[0] == "L" and r[1] == at(3))],
+        schema=["symbol", "knowable_time", "high", "low", "close"],
+        orient="row",
+    )
+    t3_iso = at(3).isoformat().replace("+", r"\+")
+    with pytest.raises(ValueError, match=rf"missing_hourly_bars.*L@{t3_iso}"):
+        engine.hourly_liquidation_stress(wts, single_gap, times=times)
+
+    # 2. All held assets simultaneously missing an hour (at(3) absent for both L and S) -> fails!
+    all_gap = pl.DataFrame(
+        [r for r in base_rows if r[1] != at(3)],
+        schema=["symbol", "knowable_time", "high", "low", "close"],
+        orient="row",
+    )
+    with pytest.raises(
+        ValueError,
+        match=rf"missing_hourly_bars.*L@{t3_iso}.*S@{t3_iso}",
+    ):
+        engine.hourly_liquidation_stress(wts, all_gap, times=times)
+
+    # 3. Consecutive multi-hour gap (hours 2, 3, 4 missing for L) -> fails closed with count 3.
+    multi_gap = pl.DataFrame(
+        [r for r in base_rows if not (r[0] == "L" and r[1] in {at(2), at(3), at(4)})],
+        schema=["symbol", "knowable_time", "high", "low", "close"],
+        orient="row",
+    )
+    with pytest.raises(ValueError, match=r"missing_hourly_bars.*缺失 3 条"):
+        engine.hourly_liquidation_stress(wts, multi_gap, times=times)
+
+    # 4. Exit price exists in prices_at() but is stale beyond max_staleness -> fails closed.
+    two_h_rows = [(sym, at(h), 101.0, 99.0, 100.0) for h in (0, 2, 4, 6) for sym in ("L", "S")]
+    two_h_df = pl.DataFrame(
+        two_h_rows, schema=["symbol", "knowable_time", "high", "low", "close"], orient="row"
+    )
+    t7_iso = at(7).isoformat().replace("+", r"\+")
+    with pytest.raises(ValueError, match=rf"stale_exit_price.*{t7_iso}"):
+        engine.hourly_liquidation_stress(
+            wts,
+            two_h_df,
+            times=[at(0), at(7)],
+            bar_interval=timedelta(hours=2),
+            max_staleness=timedelta(minutes=30),
+        )
+
+    # 5. Conflicting duplicate OHLC bar at same (symbol, knowable_time) -> fails closed.
+    dup_conflict = pl.DataFrame(
+        [*base_rows, ("L", at(3), 105.0, 95.0, 100.0)],
+        schema=["symbol", "knowable_time", "high", "low", "close"],
+        orient="row",
+    )
+    with pytest.raises(ValueError, match=r"conflicting_duplicate_bar.*L.*03:00:00"):
+        engine.hourly_liquidation_stress(wts, dup_conflict, times=times)
+
+    # 6. Invalid OHLC (high < low) inside active interval -> fails closed.
+    bad_ohlc = pl.DataFrame(
+        [
+            (s, t, 98.0, 102.0, 100.0) if (s == "L" and t == at(4)) else (s, t, hi, lo, cl)
+            for s, t, hi, lo, cl in base_rows
+        ],
+        schema=["symbol", "knowable_time", "high", "low", "close"],
+        orient="row",
+    )
+    with pytest.raises(ValueError, match=r"invalid_ohlc.*L.*04:00:00"):
+        engine.hourly_liquidation_stress(wts, bad_ohlc, times=times)
+
+    # 7. Real 1-minute rebalance offset (00:01 -> 06:01) aligns cleanly to :00 hourly bars.
+    offset_times = [at(0) + timedelta(minutes=1), at(6) + timedelta(minutes=1)]
+    offset_wts = pl.DataFrame(
+        {"symbol": ["L", "S"], "time": [offset_times[0], offset_times[0]], "weight": [0.5, -0.5]}
+    )
+    full_df = pl.DataFrame(
+        base_rows, schema=["symbol", "knowable_time", "high", "low", "close"], orient="row"
+    )
+    res_offset = engine.hourly_liquidation_stress(
+        offset_wts, full_df, times=offset_times, max_staleness=timedelta(hours=1)
+    )
+    assert res_offset.passed is True
+    assert res_offset.data_complete is True
+    assert res_offset.expected_hours == 6
+    assert res_offset.hours_checked == 6
+
+
+def _synthetic_beta_klines(target_betas: dict[str, float], *, seed: int = 20270303) -> pl.DataFrame:
+    import random
+
+    rng = random.Random(seed)
+    n_bars = 120
+    btc_rets = [rng.gauss(0.0, 0.015) for _ in range(n_bars)]
+    bars_dict: dict[str, list[tuple[int, float]]] = {}
+    btc_px = 100.0
+    btc_series = [(0, btc_px)]
+    for h, r in enumerate(btc_rets, start=1):
+        btc_px *= 1.0 + r
+        btc_series.append((h, btc_px))
+    bars_dict["BTCUSDT"] = btc_series
+
+    for sym, beta in sorted(target_betas.items()):
+        px = 10.0
+        series = [(0, px)]
+        for h, br in enumerate(btc_rets, start=1):
+            r = beta * br + rng.gauss(0.0, 0.001)
+            px *= 1.0 + r
+            series.append((h, px))
+        bars_dict[sym] = series
+    return klines(bars_dict)
+
+
+def test_p66_02_beta_neutralize_weights_enforces_dollar_neutral_input():
+    """P66-02 regression: enforce strict long/short gross balance per rebalance time."""
+    target_betas = {"L0": 2.0, "L1": 1.0, "S0": 1.5, "S1": 0.5}
+    k = _synthetic_beta_klines(target_betas)
+    t1, t2 = at(90), at(100)
+    t1_iso = t1.isoformat().replace("+", r"\+")
+    t2_iso = t2.isoformat().replace("+", r"\+")
+
+    # 1. Imbalanced 60% long / 40% short -> rejected with timestamp, grosses, and diff.
+    imbalanced = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"],
+            "time": [t1] * 4,
+            "weight": [0.30, 0.30, -0.20, -0.20],
+        }
+    )
+    with pytest.raises(
+        ValueError,
+        match=rf"input_infeasible.*{t1_iso}.*long_gross=0\.6.*short_gross=0\.4.*diff=\+0\.2",
+    ):
+        engine.beta_neutralize_weights(imbalanced, k, lookback_bars=80, min_bars=30)
+
+    # 2. Balanced 50% long / 50% short -> allowed and preserves exact grosses, net 0, signs.
+    balanced = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"],
+            "time": [t1] * 4,
+            "weight": [0.25, 0.25, -0.25, -0.25],
+        }
+    )
+    out = engine.beta_neutralize_weights(balanced, k, lookback_bars=80, min_bars=30)
+    w_map = dict(zip(out["symbol"], out["weight"], strict=True))
+    assert sum(v for v in w_map.values() if v > 0) == pytest.approx(0.5, abs=1e-12)
+    assert sum(-v for v in w_map.values() if v < 0) == pytest.approx(0.5, abs=1e-12)
+    assert sum(w_map.values()) == pytest.approx(0.0, abs=1e-12)
+    assert w_map["L0"] > 0 and w_map["L1"] > 0 and w_map["S0"] < 0 and w_map["S1"] < 0
+
+    # 3. Multi-date input with Day 2 imbalanced -> whole input rejected naming Day 2.
+    multi = pl.concat(
+        [
+            balanced,
+            pl.DataFrame(
+                {
+                    "symbol": ["L0", "L1", "S0", "S1"],
+                    "time": [t2] * 4,
+                    "weight": [0.30, 0.25, -0.25, -0.20],
+                }
+            ),
+        ]
+    )
+    with pytest.raises(ValueError, match=rf"input_infeasible.*{t2_iso}"):
+        engine.beta_neutralize_weights(multi, k, lookback_bars=80, min_bars=30)
+
+    # 4. Invalid rows (NaN, zero weight, blank symbol) rejected cleanly.
+    bad_nan = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"],
+            "time": [t1] * 4,
+            "weight": [float("nan"), 0.5, -0.25, -0.25],
+        }
+    )
+    with pytest.raises(ValueError, match="input_infeasible"):
+        engine.beta_neutralize_weights(bad_nan, k, lookback_bars=80, min_bars=30)
+
+    bad_zero = pl.DataFrame(
+        {"symbol": ["L0", "L1", "S0", "S1"], "time": [t1] * 4, "weight": [0.5, 0.0, -0.25, -0.25]}
+    )
+    with pytest.raises(ValueError, match="input_infeasible"):
+        engine.beta_neutralize_weights(bad_zero, k, lookback_bars=80, min_bars=30)
+
+
+def test_p66_03_beta_neutralize_weights_unified_cap_and_feasibility_guards():
+    """P66-03 regression: zero branches may bypass max_single_weight or return non-neutral books."""
+    t_reb = at(100)
+
+    # Identical betas (=1.0 via fewer than min_bars overlap -> exact nb0 == 0.0 at theta=0).
+    k_flat = _synthetic_beta_klines({"L0": 1.0, "L1": 1.0, "S0": 1.0, "S1": 1.0})
+
+    # 1. Initially beta-neutral (nb0 == 0), but L0=0.40 exceeds max_single_weight=0.30 -> rejected!
+    neutral_over_cap = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"],
+            "time": [t_reb] * 4,
+            "weight": [0.40, 0.10, -0.25, -0.25],
+        }
+    )
+    with pytest.raises(ValueError, match=r"max_single_weight_breach.*L0"):
+        engine.beta_neutralize_weights(
+            neutral_over_cap,
+            k_flat,
+            lookback_bars=120,
+            min_bars=120,
+            max_single_weight=0.30,
+        )
+
+    # 2. Initially beta-neutral (nb0 == 0) AND every leg within max_single_weight=0.30 -> passes!
+    neutral_ok = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"],
+            "time": [t_reb] * 4,
+            "weight": [0.25, 0.25, -0.25, -0.25],
+        }
+    )
+    out_ok = engine.beta_neutralize_weights(
+        neutral_ok,
+        k_flat,
+        lookback_bars=120,
+        min_bars=120,
+        max_single_weight=0.30,
+    )
+    assert out_ok.equals(neutral_ok.sort("time", "symbol"))
+
+    # 3. Initial weights exceed cap AND tilt moves the over-cap leg even higher -> fails closed!
+    # L0 has low beta (1.0) with w=0.40; L1 has high beta (2.0) with w=0.10 -> long avg beta 1.2;
+    # S0/S1 have betas 0.8 / 0.4 -> short avg beta 0.6 -> nb0 > 0, so positive tilt pushes L0 UP!
+    k_tilt = _synthetic_beta_klines({"L0": 1.0, "L1": 2.0, "S0": 1.4, "S1": 0.4})
+    over_cap_unfixable = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"],
+            "time": [t_reb] * 4,
+            "weight": [0.40, 0.10, -0.25, -0.25],
+        }
+    )
+    with pytest.raises(ValueError, match="max_single_weight_breach"):
+        engine.beta_neutralize_weights(
+            over_cap_unfixable,
+            k_tilt,
+            lookback_bars=80,
+            min_bars=30,
+            max_single_weight=0.35,
+        )
+
+    # 4. Feasible cap succeeds and passes all post-conditions simultaneously.
+    balanced_tilt = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"],
+            "time": [t_reb] * 4,
+            "weight": [0.25, 0.25, -0.25, -0.25],
+        }
+    )
+    bn_feas = engine.beta_neutralize_weights(
+        balanced_tilt,
+        k_tilt,
+        lookback_bars=80,
+        min_bars=30,
+        max_single_weight=0.45,
+    )
+    assert bn_feas["weight"].abs().max() <= 0.45 + 1e-12
+    assert bn_feas["weight"].sum() == pytest.approx(0.0, abs=1e-12)
+    assert bn_feas["weight"].abs().sum() == pytest.approx(1.0, abs=1e-12)
+    fm = dict(zip(bn_feas["symbol"], bn_feas["weight"], strict=True))
+    assert fm["L0"] > 0 and fm["L1"] > 0 and fm["S0"] < 0 and fm["S1"] < 0
+
+    # 5. Mathematically impossible max_single_weight for side cardinality -> input_infeasible.
+    with pytest.raises(ValueError, match="input_infeasible"):
+        engine.beta_neutralize_weights(
+            balanced_tilt, k_tilt, lookback_bars=80, min_bars=30, max_single_weight=0.20
+        )
+
+    # 6. Disjoint beta ranges (longs all >= 2.0, shorts all <= 0.8) -> input_infeasible.
+    k_disjoint = _synthetic_beta_klines({"L0": 2.4, "L1": 2.0, "S0": 0.8, "S1": 0.4})
+    with pytest.raises(ValueError, match="input_infeasible"):
+        engine.beta_neutralize_weights(balanced_tilt, k_disjoint, lookback_bars=80, min_bars=30)
+
+    # 7. Insufficient max_tilt_theta boundary -> boundary_not_neutral (no silent approximate book!).
+    with pytest.raises(ValueError, match="boundary_not_neutral"):
+        engine.beta_neutralize_weights(
+            balanced_tilt,
+            k_tilt,
+            lookback_bars=80,
+            min_bars=30,
+            max_tilt_theta=0.05,
+        )

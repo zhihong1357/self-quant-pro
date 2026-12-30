@@ -40,7 +40,7 @@ import itertools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import polars as pl
 
@@ -747,6 +747,9 @@ def rank_buffer_weights(
     ).sort("time", "symbol")
 
 
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
+
 def _exp_tilt_side(
     base_weights: dict[str, float],
     betas: dict[str, float],
@@ -756,13 +759,14 @@ def _exp_tilt_side(
     sign: float,
 ) -> dict[str, float]:
     """Exponentially tilt positive side weights by `exp(sign * theta * beta)` safely."""
-    exponents = {sym: sign * theta * betas[sym] for sym in base_weights}
+    syms = sorted(base_weights)
+    exponents = {sym: sign * theta * betas[sym] for sym in syms}
     shift = max(exponents.values())
-    unnorm = {sym: w * math.exp(exponents[sym] - shift) for sym, w in base_weights.items()}
-    total = sum(unnorm.values())
-    if total <= 0.0:
-        return dict(base_weights)
-    return {sym: side_gross * (u / total) for sym, u in unnorm.items()}
+    unnorm = {sym: base_weights[sym] * math.exp(exponents[sym] - shift) for sym in syms}
+    total = sum(unnorm[sym] for sym in syms)
+    if not math.isfinite(total) or total <= 0.0:
+        raise ValueError("[boundary_not_neutral] 指数倾斜权重归一化分母非正或非有限")
+    return {sym: side_gross * (unnorm[sym] / total) for sym in syms}
 
 
 def beta_neutralize_weights(
@@ -775,16 +779,24 @@ def beta_neutralize_weights(
     beta_clip: tuple[float, float] = (-2.0, 4.0),
     max_tilt_theta: float = 10.0,
     max_single_weight: float | None = None,
+    beta_tol: float = 1e-6,
+    dollar_neutral_tol: float = 1e-9,
 ) -> pl.DataFrame:
-    """Strictly causal rolling benchmark-beta neutralization preserving exact dollar neutrality.
+    """Strictly causal rolling benchmark-beta neutralization with fail-closed constraint checks.
 
-    At each rebalance time `t`, estimates each held symbol's OLS beta against `benchmark_symbol`
-    using ONLY overlapping bar returns with `knowable_time <= t` over the latest `lookback_bars`
-    benchmark bars (falling back to beta=1.0 when fewer than `min_bars` overlap). Solves the
-    monotone 1D KL-projection `w_L(theta) ~ w_L * exp(-theta * beta)` and
-    `w_S(theta) ~ |w_S| * exp(+theta * beta)` via bisection, preserving every leg's sign,
-    exact side gross exposures (hence exact dollar neutrality and total gross exposure), and
-    optional `max_single_weight` when feasible.
+    At each rebalance time `t`:
+    1. Enforces valid input schema/types and strict dollar neutrality (`long_gross == short_gross`
+       within `dollar_neutral_tol * max(1.0, long_gross, short_gross)`) before tilting.
+    2. Estimates each held symbol's OLS beta against `benchmark_symbol` using ONLY overlapping
+       bar returns with `knowable_time <= t` over the latest `lookback_bars` benchmark bars
+       (falling back to beta=1.0 when fewer than `min_bars` overlap).
+    3. Solves the monotone 1D KL-projection `w_L(theta) ~ w_L * exp(-theta * beta)` and
+       `w_S(theta) ~ |w_S| * exp(+theta * beta)` on `[-max_tilt_theta, +max_tilt_theta]`.
+    4. Runs unified post-condition validation across EVERY branch (including initially neutral
+       inputs): exact leg & sign preservation, exact long/short gross & dollar neutrality,
+       strict `max_single_weight` compliance, and `|net_beta| <= beta_tol`. Fails closed with
+       a tagged `ValueError` (`[input_infeasible]`, `[max_single_weight_breach]`, or
+       `[boundary_not_neutral]`) rather than silently returning an approximate or over-cap book.
     """
     if not isinstance(benchmark_symbol, str) or not benchmark_symbol.strip():
         raise ValueError("benchmark_symbol 必须是非空字符串")
@@ -808,19 +820,83 @@ def beta_neutralize_weights(
         if max_single_weight is None
         else _check_positive_float(max_single_weight, "max_single_weight")
     )
+    b_tol = _check_positive_float(beta_tol, "beta_tol")
+    dn_tol = _check_positive_float(dollar_neutral_tol, "dollar_neutral_tol")
 
-    _unique(weights, "权重表")
+    required_cols = {"symbol", "time", "weight"}
+    missing_cols = sorted(required_cols - set(weights.columns))
+    if missing_cols:
+        raise ValueError(f"[input_infeasible] 权重表缺少必需列：{', '.join(missing_cols)}")
+
     empty = pl.DataFrame(schema={"symbol": pl.String, "time": TIME, "weight": pl.Float64})
     if weights.is_empty():
         return empty
-    if weights.filter(~pl.col("weight").is_finite()).height:
-        raise ValueError("权重表包含缺失或非有限权重")
 
-    w_norm = weights.select("symbol", pl.col("time").cast(TIME), "weight").sort("time", "symbol")
-    rebal_times = w_norm["time"].unique().sort().to_list()
-    needed_syms = set(w_norm["symbol"].unique().to_list()) | {benchmark_symbol}
+    if weights.schema["symbol"] != pl.String:
+        raise ValueError("[input_infeasible] 权重表 symbol 列必须是字符串类型")
+    if not weights.schema["weight"].is_numeric():
+        raise ValueError("[input_infeasible] 权重表 weight 列必须是数值类型")
+    if weights.filter(
+        pl.col("symbol").is_null() | (pl.col("symbol").str.strip_chars() == "")
+    ).height:
+        raise ValueError("[input_infeasible] 权重表包含空或缺失 symbol")
+    if weights.filter(pl.col("time").is_null()).height:
+        raise ValueError("[input_infeasible] 权重表包含缺失 time")
+    w_cast = weights.select(
+        pl.col("symbol"),
+        pl.col("time").cast(TIME),
+        pl.col("weight").cast(pl.Float64),
+    )
+    if w_cast.filter(pl.col("weight").is_null() | ~pl.col("weight").is_finite()).height:
+        raise ValueError("[input_infeasible] 权重表包含缺失或非有限权重")
+    if w_cast.filter(pl.col("weight") == 0.0).height:
+        raise ValueError("[input_infeasible] 权重表包含零权重行，请先移除零权重腿")
+    _unique(w_cast, "权重表")
 
-    bars = _clean_close_bars(klines.filter(pl.col("symbol").is_in(sorted(needed_syms))))
+    w_norm = w_cast.sort("time", "symbol")
+    rebal_times: list[datetime] = w_norm["time"].unique().sort().to_list()
+    by_time: dict[datetime, list[tuple[str, float]]] = {}
+    for row in w_norm.to_dicts():
+        by_time.setdefault(row["time"], []).append((str(row["symbol"]), float(row["weight"])))
+
+    # Validate EVERY rebalance time independently BEFORE computing betas or solving.
+    sides_by_time: dict[datetime, tuple[dict[str, float], dict[str, float], float, float]] = {}
+    for t in rebal_times:
+        items = sorted(by_time[t], key=lambda kv: kv[0])
+        longs = {sym: w for sym, w in items if w > 0.0}
+        shorts = {sym: -w for sym, w in items if w < 0.0}
+        if not longs or not shorts:
+            raise ValueError(
+                f"[input_infeasible] 调仓时刻 {t.isoformat()} "
+                "必须同时包含多头和空头才能进行贝塔中性化"
+            )
+        h_l = sum(longs[s] for s in sorted(longs))
+        h_s = sum(shorts[s] for s in sorted(shorts))
+        imbalance = h_l - h_s
+        dn_limit = dn_tol * max(1.0, h_l, h_s)
+        if abs(imbalance) > dn_limit:
+            raise ValueError(
+                f"[input_infeasible] 调仓时刻 {t.isoformat()} 输入权重未满足多空美元中性："
+                f"long_gross={h_l:.12g}，short_gross={h_s:.12g}，diff={imbalance:+.12g}"
+                f"（允许容差 {dn_limit:.3e}）"
+            )
+        if max_w is not None:
+            if max_w * len(longs) < h_l - 1e-12:
+                raise ValueError(
+                    f"[input_infeasible] 调仓时刻 {t.isoformat()} 单腿权重上限 "
+                    f"max_single_weight={max_w:g} 不可行：多头 {len(longs)} 只标的"
+                    f"无法容纳 long_gross={h_l:g}"
+                )
+            if max_w * len(shorts) < h_s - 1e-12:
+                raise ValueError(
+                    f"[input_infeasible] 调仓时刻 {t.isoformat()} 单腿权重上限 "
+                    f"max_single_weight={max_w:g} 不可行：空头 {len(shorts)} 只标的"
+                    f"无法容纳 short_gross={h_s:g}"
+                )
+        sides_by_time[t] = (longs, shorts, h_l, h_s)
+
+    needed_syms = sorted(set(w_norm["symbol"].unique().to_list()) | {benchmark_symbol})
+    bars = _clean_close_bars(klines.filter(pl.col("symbol").is_in(needed_syms)))
     ret_df = (
         bars.with_columns(ret=(pl.col("close") / pl.col("close").shift(1).over("symbol") - 1.0))
         .filter(pl.col("ret").is_finite())
@@ -841,19 +917,12 @@ def beta_neutralize_weights(
             bench_rets.append(r)
         sym_returns.setdefault(sym, {})[kt] = r
 
-    by_time: dict[datetime, list[tuple[str, float]]] = {}
-    for row in w_norm.to_dicts():
-        by_time.setdefault(row["time"], []).append((str(row["symbol"]), float(row["weight"])))
-
     out_rows: list[tuple[str, datetime, float]] = []
     lo_clip, hi_clip = float(beta_clip[0]), float(beta_clip[1])
 
     for t in rebal_times:
-        items = by_time[t]
-        longs = {sym: w for sym, w in items if w > 0.0}
-        shorts = {sym: -w for sym, w in items if w < 0.0}
-        if not longs or not shorts:
-            raise ValueError("权重表必须同时包含多头和空头才能进行贝塔中性化")
+        longs, shorts, h_l, h_s = sides_by_time[t]
+        dn_limit = dn_tol * max(1.0, h_l, h_s)
 
         end_pos = bisect.bisect_right(bench_times, t)
         start_pos = max(0, end_pos - lb)
@@ -861,7 +930,7 @@ def beta_neutralize_weights(
         win_br = bench_rets[start_pos:end_pos]
 
         betas: dict[str, float] = {}
-        for sym in set(longs) | set(shorts):
+        for sym in sorted(set(longs) | set(shorts)):
             if sym == benchmark_symbol:
                 betas[sym] = 1.0
                 continue
@@ -885,8 +954,17 @@ def beta_neutralize_weights(
             cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True))
             betas[sym] = max(lo_clip, min(hi_clip, cov / vx))
 
-        h_l = sum(longs.values())
-        h_s = sum(shorts.values())
+        min_b_l = min(betas[s] for s in longs)
+        max_b_l = max(betas[s] for s in longs)
+        min_b_s = min(betas[s] for s in shorts)
+        max_b_s = max(betas[s] for s in shorts)
+        if min_b_l * h_l - max_b_s * h_s > b_tol or max_b_l * h_l - min_b_s * h_s < -b_tol:
+            raise ValueError(
+                f"[input_infeasible] 调仓时刻 {t.isoformat()} 多空贝塔区间无交集，"
+                "无法在保号与美元中性前提下实现贝塔中性"
+                f"（多头 beta∈[{min_b_l:.6g}, {max_b_l:.6g}]，"
+                f"空头 beta∈[{min_b_s:.6g}, {max_b_s:.6g}]）"
+            )
 
         def _eval(
             theta: float,
@@ -898,44 +976,26 @@ def beta_neutralize_weights(
         ) -> tuple[float, dict[str, float], dict[str, float]]:
             lw = _exp_tilt_side(_longs, _betas, theta=theta, side_gross=_hl, sign=-1.0)
             sw = _exp_tilt_side(_shorts, _betas, theta=theta, side_gross=_hs, sign=1.0)
-            nb = sum(w * _betas[s] for s, w in lw.items()) - sum(
-                w * _betas[s] for s, w in sw.items()
+            nb = sum(lw[s] * _betas[s] for s in sorted(lw)) - sum(
+                sw[s] * _betas[s] for s in sorted(sw)
             )
             return nb, lw, sw
 
-        def _within_cap(lw: dict[str, float], sw: dict[str, float]) -> bool:
-            if max_w is None:
-                return True
-            return max(max(lw.values()), max(sw.values())) <= max_w + TINY
-
         nb0, lw0, sw0 = _eval(0.0)
-        if abs(nb0) <= TINY:
+        if abs(nb0) <= b_tol:
             best_lw, best_sw = lw0, sw0
         else:
             direction = 1.0 if nb0 > 0.0 else -1.0
             limit = direction * theta_cap
-            # If max_single_weight is enforced and theta=0 satisfies it, bound |theta| to feasible.
-            if max_w is not None and _within_cap(lw0, sw0):
-                _, lw_lim, sw_lim = _eval(limit)
-                if not _within_cap(lw_lim, sw_lim):
-                    f_lo, f_hi = 0.0, limit
-                    for _ in range(48):
-                        mid = 0.5 * (f_lo + f_hi)
-                        _, lwm, swm = _eval(mid)
-                        if _within_cap(lwm, swm):
-                            f_lo = mid
-                        else:
-                            f_hi = mid
-                    limit = f_lo
-
             nb_lim, lw_lim, sw_lim = _eval(limit)
             if (nb0 > 0.0 and nb_lim <= 0.0) or (nb0 < 0.0 and nb_lim >= 0.0):
                 a, b = (0.0, limit) if limit >= 0.0 else (limit, 0.0)
                 fa, _, _ = _eval(a)
-                for _ in range(64):
+                stop_tol = min(TINY, b_tol * 1e-3)
+                for _ in range(80):
                     mid = 0.5 * (a + b)
                     fm, _, _ = _eval(mid)
-                    if abs(fm) <= TINY:
+                    if abs(fm) <= stop_tol or abs(b - a) <= 1e-15:
                         a = b = mid
                         break
                     if (fa > 0.0 and fm > 0.0) or (fa < 0.0 and fm < 0.0):
@@ -946,10 +1006,58 @@ def beta_neutralize_weights(
             else:
                 best_lw, best_sw = (lw_lim, sw_lim) if abs(nb_lim) < abs(nb0) else (lw0, sw0)
 
-        for sym, w in best_lw.items():
-            out_rows.append((sym, t, w))
-        for sym, w in best_sw.items():
-            out_rows.append((sym, t, -w))
+        # Unified post-condition verification across ALL branches (zero bypasses).
+        if set(best_lw) != set(longs) or set(best_sw) != set(shorts):
+            raise ValueError(
+                f"[boundary_not_neutral] 调仓时刻 {t.isoformat()} 输出标的集合发生变化"
+            )
+        if any(not math.isfinite(w) or w <= 0.0 for w in best_lw.values()) or any(
+            not math.isfinite(w) or w <= 0.0 for w in best_sw.values()
+        ):
+            raise ValueError(
+                f"[boundary_not_neutral] 调仓时刻 {t.isoformat()} 倾斜解出现非正或非有限腿权重，"
+                "拒绝破坏腿方向约束"
+            )
+        out_hl = sum(best_lw[s] for s in sorted(best_lw))
+        out_hs = sum(best_sw[s] for s in sorted(best_sw))
+        if (
+            abs(out_hl - h_l) > dn_limit
+            or abs(out_hs - h_s) > dn_limit
+            or abs(out_hl - out_hs) > dn_limit
+        ):
+            raise ValueError(
+                f"[boundary_not_neutral] 调仓时刻 {t.isoformat()} 输出总敞口或美元中性偏差超限："
+                f"out_long={out_hl:.12g}，out_short={out_hs:.12g}"
+            )
+
+        final_nb = sum(best_lw[s] * betas[s] for s in sorted(best_lw)) - sum(
+            best_sw[s] * betas[s] for s in sorted(best_sw)
+        )
+        post_failures: list[str] = []
+        if abs(final_nb) > b_tol:
+            post_failures.append(
+                f"[boundary_not_neutral] 倾斜边界 |theta|<={theta_cap:g} 内最接近净贝塔残差 "
+                f"{final_nb:+.6g} 超出容差 {b_tol:.3e}"
+            )
+        if max_w is not None:
+            all_legs = [(s, best_lw[s]) for s in sorted(best_lw)] + [
+                (s, best_sw[s]) for s in sorted(best_sw)
+            ]
+            worst_sym, worst_w = max(all_legs, key=lambda kv: (kv[1], kv[0]))
+            if worst_w > max_w + 1e-12:
+                post_failures.append(
+                    f"[max_single_weight_breach] 标的 {worst_sym} 绝对权重 {worst_w:.6g} "
+                    f"超过单腿上限 max_single_weight={max_w:.6g}（净贝塔残差 {final_nb:+.3e}）"
+                )
+        if post_failures:
+            raise ValueError(
+                f"调仓时刻 {t.isoformat()} 贝塔中性化失败：" + "；".join(post_failures)
+            )
+
+        for sym in sorted(best_lw):
+            out_rows.append((sym, t, best_lw[sym]))
+        for sym in sorted(best_sw):
+            out_rows.append((sym, t, -best_sw[sym]))
 
     return pl.DataFrame(
         {
@@ -958,6 +1066,20 @@ def beta_neutralize_weights(
             "weight": [r[2] for r in out_rows],
         }
     ).sort("time", "symbol")
+
+
+def _expected_bar_grid(
+    t_start: datetime, t_end: datetime, bar_interval: timedelta
+) -> list[datetime]:
+    """Canonical UTC bar-end grid aligned to `bar_interval` multiples in (t_start, t_end]."""
+    step_us = int(bar_interval // timedelta(microseconds=1))
+    start_us = int((t_start - _EPOCH_UTC) // timedelta(microseconds=1))
+    end_us = int((t_end - _EPOCH_UTC) // timedelta(microseconds=1))
+    first_k = (start_us // step_us) + 1
+    last_k = end_us // step_us
+    if last_k < first_k:
+        return []
+    return [_EPOCH_UTC + timedelta(microseconds=k * step_us) for k in range(first_k, last_k + 1)]
 
 
 @dataclass(frozen=True)
@@ -975,6 +1097,9 @@ class LiquidationStressResult:
     worst_hourly_drawdown: float
     worst_bar_time: datetime | None
     final_equity: float
+    expected_hours: int = 0
+    data_complete: bool = True
+    bar_interval_seconds: int = 3600
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -984,6 +1109,9 @@ class LiquidationStressResult:
             "min_required_margin_buffer": self.min_required_margin_buffer,
             "shock_adverse_move": self.shock_adverse_move,
             "hours_checked": self.hours_checked,
+            "expected_hours": self.expected_hours,
+            "data_complete": self.data_complete,
+            "bar_interval_seconds": self.bar_interval_seconds,
             "liquidation_events": self.liquidation_events,
             "min_margin_buffer": rounded(self.min_margin_buffer),
             "worst_hourly_drawdown": rounded(self.worst_hourly_drawdown),
@@ -1000,6 +1128,8 @@ def hourly_liquidation_stress(
     *,
     times: list[datetime],
     max_staleness: timedelta = timedelta(hours=1),
+    bar_interval: timedelta = timedelta(hours=1),
+    missing_bar_policy: str = "fail",
     leverage_multiplier: float = 1.0,
     maintenance_margin_rate: float = 0.05,
     min_required_margin_buffer: float = 2.5,
@@ -1007,14 +1137,21 @@ def hourly_liquidation_stress(
 ) -> LiquidationStressResult:
     """Verify hour-by-hour worst-case intraday margin safety across rebalance intervals.
 
-    Conservative assumptions:
-    - Within each hour `h` inside `(t_k, t_{k+1}]`, assumes every long simultaneously hits
+    Bar granularity, timestamp semantics, and fail-closed integrity rules:
+    - Bars are indexed by bar-end `knowable_time` (UTC, covering `(kt - bar_interval, kt]`).
+    - For each active holding interval `(t_k, t_{k+1}]`, builds the explicit canonical UTC
+      `bar_interval` grid strictly inside `(t_k, t_{k+1}]` and verifies that EVERY held symbol
+      has a valid, non-conflicting OHLC bar at EVERY expected grid timestamp (including when
+      all symbols simultaneously miss a bar). Never fabricates missing bars as flat `last_close`.
+    - Both entry (`t_k`) and exit (`t_{k+1}`) prices must be fresh within `max_staleness`.
+    - Any missing bar, invalid OHLC (`high < low`, non-positive/non-finite, `close` outside
+      `[low, high]`), conflicting duplicate `(symbol, knowable_time)`, empty expected grid, or
+      stale entry/exit price raises `ValueError` with full diagnostic context so incomplete data
+      can never be mistaken for `passed=True` or `liquidation_events == 0`.
+    - Within each verified hour `kt`, assumes every long simultaneously hits
       `low * (1 - shock_adverse_move)` while every short simultaneously hits
       `high * (1 + shock_adverse_move)`.
-    - Checks worst intraday mark-to-market equity against `maintenance_margin_rate` times
-      mark-to-market gross notional; records liquidation whenever `margin_buffer <= 1.0` or
-      equity hits `<= 0`.
-    - Passes iff `hours_checked > 0`, `liquidation_events == 0`, and
+    - Passes iff `data_complete`, `hours_checked > 0`, `liquidation_events == 0`, and
       `min_margin_buffer >= min_required_margin_buffer`.
     """
     lev = _check_positive_float(leverage_multiplier, "leverage_multiplier")
@@ -1031,15 +1168,35 @@ def hourly_liquidation_stress(
         or not (0.0 <= shock_adverse_move < 1.0)
     ):
         raise ValueError("shock_adverse_move 必须在 [0, 1) 之间")
+    if not isinstance(max_staleness, timedelta) or max_staleness < timedelta(0):
+        raise ValueError("max_staleness 必须是非负 timedelta")
+    if (
+        not isinstance(bar_interval, timedelta)
+        or bar_interval <= timedelta(0)
+        or bar_interval.microseconds != 0
+    ):
+        raise ValueError("bar_interval 必须是正的整秒 timedelta")
+    if missing_bar_policy != "fail":
+        raise ValueError(
+            f"不支持的 missing_bar_policy：{missing_bar_policy!r}"
+            "（仅允许严格 fail-closed 的 'fail'）"
+        )
     shock = float(shock_adverse_move)
+    bar_interval_sec = int(bar_interval.total_seconds())
+
+    required_kline_cols = {"symbol", "high", "low", "close", "knowable_time"}
+    missing_kcols = sorted(required_kline_cols - set(klines.columns))
+    if missing_kcols:
+        raise ValueError(f"klines 缺少小时强平压测必需列：{', '.join(missing_kcols)}")
+
     _unique(weights, "权重表")
     if weights.height and weights.filter(~pl.col("weight").is_finite()).height:
         raise ValueError("权重表包含缺失或非有限权重")
-    _times(times)
-    if len(times) < 2:
+    times_norm: list[datetime] = _times(times)["time"].to_list()
+    if len(times_norm) < 2:
         raise ValueError("times 至少需要 2 个调仓时刻")
 
-    px = prices_at(klines, times, max_staleness=max_staleness)
+    px = prices_at(klines, times_norm, max_staleness=max_staleness)
     px_map: dict[tuple[str, datetime], tuple[float, bool]] = {
         (str(r["symbol"]), r["time"]): (float(r["price"]), bool(r["fresh"])) for r in px.to_dicts()
     }
@@ -1050,76 +1207,143 @@ def hourly_liquidation_stress(
     for row in w_norm.to_dicts():
         w_by_time.setdefault(row["time"], []).append((str(row["symbol"]), float(row["weight"])))
 
-    ohlc = (
-        klines.filter(pl.col("symbol").is_in(held_syms))
-        .select("symbol", "high", "low", "close", pl.col("knowable_time").cast(TIME))
-        .drop_nulls()
-        .filter(
-            pl.col("high").is_finite()
-            & pl.col("low").is_finite()
-            & pl.col("close").is_finite()
-            & (pl.col("high") > 0)
-            & (pl.col("low") > 0)
-            & (pl.col("close") > 0)
-        )
-        .sort("knowable_time", "symbol", "close")
-        .unique(subset=["symbol", "knowable_time"], keep="last", maintain_order=True)
-        .sort("knowable_time", "symbol")
+    raw_ohlc = klines.filter(pl.col("symbol").is_in(held_syms)).select(
+        "symbol", "high", "low", "close", pl.col("knowable_time").cast(TIME)
     )
-    bars_by_kt: dict[datetime, dict[str, tuple[float, float, float]]] = {}
-    for row in ohlc.to_dicts():
-        kt = row["knowable_time"]
-        lo = min(float(row["low"]), float(row["close"]))
-        hi = max(float(row["high"]), float(row["close"]))
-        bars_by_kt.setdefault(kt, {})[str(row["symbol"])] = (lo, hi, float(row["close"]))
-    sorted_kts = sorted(bars_by_kt)
+    if raw_ohlc.filter(pl.col("knowable_time").is_null()).height:
+        raise ValueError("[invalid_ohlc] 持仓标的 klines 中存在缺失 knowable_time")
+
+    # Group raw rows by symbol without silently dropping invalid/duplicate rows.
+    raw_rows_by_sym: dict[str, list[tuple[datetime, object, object, object]]] = {}
+    for row in raw_ohlc.sort("symbol", "knowable_time").to_dicts():
+        raw_rows_by_sym.setdefault(str(row["symbol"]), []).append(
+            (row["knowable_time"], row["high"], row["low"], row["close"])
+        )
 
     equity = 1.0
     peak_equity = 1.0
     hours_checked = 0
+    expected_hours_total = 0
     liquidation_events = 0
     min_buf = float("inf")
     worst_dd = 0.0
     worst_time: datetime | None = None
     liquidated = False
 
-    for t_start, t_end in itertools.pairwise(times):
+    for t_start, t_end in itertools.pairwise(times_norm):
         if liquidated:
             break
         legs = w_by_time.get(t_start)
         if not legs:
             continue
         scaled_legs: list[tuple[str, float, float, float]] = []
-        for sym, raw_w in legs:
+        for sym, raw_w in sorted(legs, key=lambda kv: kv[0]):
             if abs(raw_w) <= TINY:
                 continue
             entry_rec = px_map.get((sym, t_start))
             exit_rec = px_map.get((sym, t_end))
             if entry_rec is None or not entry_rec[1]:
-                raise ValueError(f"持仓 {sym} 在 {t_start.isoformat()} 缺少新鲜入场价格")
-            if exit_rec is None:
-                raise ValueError(f"持仓 {sym} 在 {t_end.isoformat()} 缺少出场价格")
+                raise ValueError(
+                    f"[stale_entry_price] 持仓 {sym} 在入场时刻 {t_start.isoformat()} "
+                    f"缺少新鲜入场价格（区间 ({t_start.isoformat()}, {t_end.isoformat()}]，"
+                    f"max_staleness={max_staleness}）"
+                )
+            if exit_rec is None or not exit_rec[1]:
+                raise ValueError(
+                    f"[stale_exit_price] 持仓 {sym} 在出场时刻 {t_end.isoformat()} "
+                    f"缺少新鲜出场价格（区间 ({t_start.isoformat()}, {t_end.isoformat()}]，"
+                    f"max_staleness={max_staleness}）"
+                )
             scaled_legs.append((sym, raw_w * lev, entry_rec[0], exit_rec[0]))
 
         if not scaled_legs:
             continue
 
-        last_close = {sym: p0 for sym, _, p0, _ in scaled_legs}
-        idx_lo = bisect.bisect_right(sorted_kts, t_start)
-        idx_hi = bisect.bisect_right(sorted_kts, t_end)
-        for idx in range(idx_lo, idx_hi):
-            kt = sorted_kts[idx]
-            hour_bars = bars_by_kt[kt]
+        expected_grid = _expected_bar_grid(t_start, t_end, bar_interval)
+        if not expected_grid:
+            raise ValueError(
+                f"[empty_expected_grid] 持仓区间 ({t_start.isoformat()}, {t_end.isoformat()}] "
+                f"内无任何完整 {bar_interval} 预期网格点，无法执行强平压力检验"
+            )
+        expected_hours_total += len(expected_grid)
+
+        # Validate EVERY raw OHLC bar for held symbols inside (t_start, t_end] before stepping.
+        interval_bars: dict[tuple[str, datetime], tuple[float, float, float]] = {}
+        active_syms = sorted(sym for sym, _, _, _ in scaled_legs)
+        for sym in active_syms:
+            for kt, hi_raw, lo_raw, cl_raw in raw_rows_by_sym.get(sym, ()):
+                if not (t_start < kt <= t_end):
+                    continue
+                if (
+                    hi_raw is None
+                    or lo_raw is None
+                    or cl_raw is None
+                    or isinstance(hi_raw, bool)
+                    or isinstance(lo_raw, bool)
+                    or isinstance(cl_raw, bool)
+                ):
+                    raise ValueError(
+                        f"[invalid_ohlc] 标的 {sym} 在 {kt.isoformat()} 存在空或非法 OHLC"
+                        f"（区间 ({t_start.isoformat()}, {t_end.isoformat()}]）"
+                    )
+                hi = float(hi_raw)
+                lo = float(lo_raw)
+                cl = float(cl_raw)
+                if not (math.isfinite(hi) and math.isfinite(lo) and math.isfinite(cl)):
+                    raise ValueError(
+                        f"[invalid_ohlc] 标的 {sym} 在 {kt.isoformat()} 存在非有限 OHLC"
+                        f"（区间 ({t_start.isoformat()}, {t_end.isoformat()}]）"
+                    )
+                if hi <= 0.0 or lo <= 0.0 or cl <= 0.0:
+                    raise ValueError(
+                        f"[invalid_ohlc] 标的 {sym} 在 {kt.isoformat()} 存在非正 OHLC"
+                        f"（high={hi}, low={lo}, close={cl}，"
+                        f"区间 ({t_start.isoformat()}, {t_end.isoformat()}]）"
+                    )
+                if hi < lo or cl < lo - 1e-12 or cl > hi + 1e-12:
+                    raise ValueError(
+                        f"[invalid_ohlc] 标的 {sym} 在 {kt.isoformat()} OHLC 关系非法"
+                        f"（high={hi}, low={lo}, close={cl}，"
+                        f"区间 ({t_start.isoformat()}, {t_end.isoformat()}]）"
+                    )
+                key = (sym, kt)
+                existing = interval_bars.get(key)
+                if existing is not None:
+                    prev_lo, prev_hi, prev_cl = existing
+                    if not (
+                        math.isclose(prev_lo, lo, rel_tol=0.0, abs_tol=1e-12)
+                        and math.isclose(prev_hi, hi, rel_tol=0.0, abs_tol=1e-12)
+                        and math.isclose(prev_cl, cl, rel_tol=0.0, abs_tol=1e-12)
+                    ):
+                        raise ValueError(
+                            f"[conflicting_duplicate_bar] 标的 {sym} 在 {kt.isoformat()} "
+                            "存在重复冲突 OHLC"
+                            f"（区间 ({t_start.isoformat()}, {t_end.isoformat()}]）"
+                        )
+                else:
+                    interval_bars[key] = (lo, hi, cl)
+
+        # Explicit grid completeness check across EVERY expected bar and EVERY held symbol.
+        missing_pairs = [
+            (sym, kt)
+            for kt in expected_grid
+            for sym in active_syms
+            if (sym, kt) not in interval_bars
+        ]
+        if missing_pairs:
+            sample = ", ".join(f"{s}@{k.isoformat()}" for s, k in missing_pairs[:8])
+            suffix = f" ... 等共 {len(missing_pairs)} 条" if len(missing_pairs) > 8 else ""
+            raise ValueError(
+                f"[missing_hourly_bars] 区间 ({t_start.isoformat()}, {t_end.isoformat()}] "
+                f"缺失 {len(missing_pairs)} 条必需小时级 OHLC 行情，"
+                f"拒绝用旧价填充：{sample}{suffix}"
+            )
+
+        for kt in expected_grid:
             pnl_frac = 0.0
             gross_frac = 0.0
             for sym, w_i, p0, _ in scaled_legs:
-                bar = hour_bars.get(sym)
-                if bar is not None:
-                    lo_h, hi_h, close_h = bar
-                    last_close[sym] = close_h
-                else:
-                    c_prev = last_close[sym]
-                    lo_h = hi_h = c_prev
+                lo_h, hi_h, _ = interval_bars[(sym, kt)]
                 p_worst = max(0.0, lo_h * (1.0 - shock)) if w_i > 0.0 else hi_h * (1.0 + shock)
                 pnl_frac += w_i * (p_worst / p0 - 1.0)
                 gross_frac += abs(w_i) * (p_worst / p0)
@@ -1173,4 +1397,7 @@ def hourly_liquidation_stress(
         worst_hourly_drawdown=worst_dd,
         worst_bar_time=worst_time,
         final_equity=equity,
+        expected_hours=expected_hours_total,
+        data_complete=True,
+        bar_interval_seconds=bar_interval_sec,
     )

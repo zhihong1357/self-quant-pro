@@ -45,8 +45,8 @@
 5. **在 `src/sqp/research/engine.py` 新增四项纯确定性横截面组合与风控函数（天然受研究边界白名单覆盖）**：
    - `ewma_volatility_table`：严格因果滞后单合约 EWMA 年化波动率表；
    - `rank_buffer_weights`：支持滞后进/出排名缓冲带（`enter_frac <= exit_frac`）、小资金单侧最大持仓数上限（`max_names_per_side`）、逆波动率配权与单腿权重上限的严格因果美元中性权重构造；
-   - `beta_neutralize_weights`：基于严格滞后滚动 BTC 贝塔的指数倾斜（KL 最小扰动）贝塔中性化，保持各腿同号、精确美元中性与精确总敞口；
-   - `hourly_liquidation_stress`（输出 `LiquidationStressResult`）：逐小时高/低价最坏同向插针与可选闪崩跳空（如 `30%`）维持保证金安全垫与强平压力检验。
+   - `beta_neutralize_weights`：基于严格滞后滚动 BTC 贝塔的指数倾斜（KL 最小扰动）贝塔中性化；前置逐日强检多空美元中性与合法输入，在所有分支（含初始已中性与初始超限）统一校验保号、精确多空总敞口、单腿权重上限 `max_single_weight` 与 `|net_beta| <= beta_tol`，任何输入不可行、超限或触及倾斜边界未达标一律按明确诊断标签（`[input_infeasible]` / `[max_single_weight_breach]` / `[boundary_not_neutral]`）fail-closed 拒收，绝不静默返回近似或超限组合；
+   - `hourly_liquidation_stress`（输出 `LiquidationStressResult`）：按显式规范 UTC 小时网格（`bar_interval`，默认 1h）逐小时校验每只持仓标的的完整 OHLC 连续性、OHLC 合法性与无冲突去重，同时校验入场与出场价格新鲜度（`max_staleness`）；任何单资产缺小时、全市场缺小时、连续缺口、无效/冲突 OHLC 或出场过期均 fail-closed 抛异常并列明标的、时间戳与区间，绝不用上期收盘价伪造零波动；在完整行情下执行最坏同向插针与可选闪崩跳空维持保证金安全垫检验。
 
 ## 后果
 
