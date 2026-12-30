@@ -21,7 +21,7 @@ evaluates Gate D (`bartlett_ewc_floor_hac`, `ewc_nu = 12`) risk-adjusted metrics
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from sqp.research import calibration
@@ -74,6 +74,8 @@ class CryptoCostModel:
     impact_coeff: float = 0.15
     max_adv_participation: float = 0.05
     min_trade_notional_usd: float = 10.0
+    collateral_yield_fraction: float = 0.0
+    collateral_yield_spread_annual: float = 0.0050
 
     def __post_init__(self) -> None:
         _check_non_negative(self.taker_fee_bps, "taker_fee_bps")
@@ -86,6 +88,10 @@ class CryptoCostModel:
         if part > 1.0:
             raise ValueError("max_adv_participation 不能超过 1.0")
         _check_non_negative(self.min_trade_notional_usd, "min_trade_notional_usd")
+        cyf = _check_non_negative(self.collateral_yield_fraction, "collateral_yield_fraction")
+        if cyf > 1.0:
+            raise ValueError("collateral_yield_fraction 不能超过 1.0")
+        _check_non_negative(self.collateral_yield_spread_annual, "collateral_yield_spread_annual")
 
     @property
     def name(self) -> str:
@@ -94,7 +100,7 @@ class CryptoCostModel:
 
     @property
     def idle_cash_model(self) -> str:
-        return "none"
+        return "none" if self.collateral_yield_fraction == 0.0 else "yield_collateral"
 
     @property
     def dividend_withholding_tax_rate(self) -> float:
@@ -120,16 +126,32 @@ class CryptoCostModel:
         periods_per_year: float,
         cost_multiplier: float = 1.0,
     ) -> tuple[float, float]:
-        """Return `(idle_carry_return, idle_exec_cost_return)` — always `(0.0, 0.0)` for USDT."""
-        del (
-            capital_usd,
-            idle_cash_weight,
-            prev_idle_cash_weight,
-            risk_free_return,
-            periods_per_year,
-            cost_multiplier,
-        )
-        return 0.0, 0.0
+        """Return `(idle_carry_return, idle_exec_cost_return)`.
+
+        Defaults to `(0.0, 0.0)` for standard USDT margin (`collateral_yield_fraction == 0.0`).
+        When `collateral_yield_fraction > 0.0`, models yield-bearing collateral earning
+        `max(0, rf_annual - collateral_yield_spread_annual)` on that fraction of idle cash.
+        """
+        if self.collateral_yield_fraction == 0.0:
+            del (
+                capital_usd,
+                idle_cash_weight,
+                prev_idle_cash_weight,
+                risk_free_return,
+                periods_per_year,
+                cost_multiplier,
+            )
+            return 0.0, 0.0
+        _check_positive(capital_usd, "capital_usd")
+        idle_w = _check_non_negative(idle_cash_weight, "idle_cash_weight")
+        _check_non_negative(prev_idle_cash_weight, "prev_idle_cash_weight")
+        rf_t = _check_finite(risk_free_return, "risk_free_return")
+        ppy = _check_positive(periods_per_year, "periods_per_year")
+        _check_non_negative(cost_multiplier, "cost_multiplier")
+        bm_annual = rf_t * ppy
+        eff_annual = max(0.0, bm_annual - self.collateral_yield_spread_annual)
+        carry = idle_w * self.collateral_yield_fraction * (eff_annual / ppy)
+        return carry, 0.0
 
     def leg_cost_usd(
         self,
@@ -205,17 +227,26 @@ class EtfCostModel:
     tbill_direct_roll_months: float = 3.0
     tbill_direct_min_face_usd: float = 1_000.0
     tbill_direct_half_spread_bps: float = 0.5
+    commission_bps: float = 0.0
+    idle_cash_tax_rate: float | None = None
 
     def __post_init__(self) -> None:
-        if self.commission_plan not in ("ibkr_pro_tiered", "ibkr_pro_fixed", "custom"):
+        if self.commission_plan not in (
+            "ibkr_pro_tiered",
+            "ibkr_pro_fixed",
+            "ibkr_lse_ucits_tiered",
+            "custom",
+        ):
             raise ValueError(
-                "commission_plan 必须是 'ibkr_pro_tiered'、'ibkr_pro_fixed' 或 'custom'"
+                "commission_plan 必须是 'ibkr_pro_tiered'、'ibkr_pro_fixed'、"
+                "'ibkr_lse_ucits_tiered' 或 'custom'"
             )
         if self.idle_cash_model not in VALID_IDLE_CASH_MODELS:
             raise ValueError(
                 f"idle_cash_model 必须是 {'/'.join(sorted(VALID_IDLE_CASH_MODELS))} 之一"
             )
         _check_non_negative(self.per_share_usd, "per_share_usd")
+        _check_non_negative(self.commission_bps, "commission_bps")
         _check_non_negative(self.min_commission_usd, "min_commission_usd")
         max_pct = _check_non_negative(self.max_commission_pct, "max_commission_pct")
         if max_pct > 1.0:
@@ -234,6 +265,10 @@ class EtfCostModel:
         )
         if tax > 1.0:
             raise ValueError("dividend_withholding_tax_rate 不能超过 1.0")
+        if self.idle_cash_tax_rate is not None:
+            ic_tax = _check_non_negative(self.idle_cash_tax_rate, "idle_cash_tax_rate")
+            if ic_tax > 1.0:
+                raise ValueError("idle_cash_tax_rate 不能超过 1.0")
         _check_non_negative(self.min_trade_notional_usd, "min_trade_notional_usd")
         _check_non_negative(self.ibkr_cash_zero_tier_usd, "ibkr_cash_zero_tier_usd")
         _check_non_negative(self.ibkr_cash_spread_annual, "ibkr_cash_spread_annual")
@@ -300,6 +335,46 @@ class EtfCostModel:
             idle_cash_model=idle_cash_model,
         )
 
+    @classmethod
+    def ibkr_lse_ireland_ucits(
+        cls,
+        *,
+        dividend_withholding_tax_rate: float = 0.15,
+        idle_cash_tax_rate: float = 0.0,
+        annual_expense_ratio: float = 0.0,
+        half_spread_bps: float = 2.0,
+        dividend_yield_annual: float = 0.014,
+        idle_cash_model: str = "tbill_etf",
+        commission_bps: float = 5.0,
+        min_commission_usd: float = 1.70,
+        pass_through_bps: float = 0.45,
+        tbill_etf_expense_ratio: float = 0.0007,
+        tbill_etf_half_spread_bps: float = 1.0,
+    ) -> EtfCostModel:
+        """IBKR Pro Tiered LSE USD-denominated Ireland-domiciled accumulating UCITS ETFs.
+
+        Models 0.05% (5 bps) tiered brokerage with $1.70 minimum + LSE exchange/clearing
+        pass-through, 15% US-Ireland treaty equity dividend WHT (0% on US Treasury interest
+        inside Ireland UCITS T-bill ETFs via `idle_cash_tax_rate=0.0`), and zero US estate tax.
+        """
+        return cls(
+            commission_plan="ibkr_lse_ucits_tiered",
+            per_share_usd=0.0,
+            commission_bps=commission_bps,
+            min_commission_usd=min_commission_usd,
+            max_commission_pct=0.01,
+            pass_through_per_share_usd=0.0,
+            pass_through_bps=pass_through_bps,
+            half_spread_bps=half_spread_bps,
+            annual_expense_ratio=annual_expense_ratio,
+            dividend_yield_annual=dividend_yield_annual,
+            dividend_withholding_tax_rate=dividend_withholding_tax_rate,
+            idle_cash_tax_rate=idle_cash_tax_rate,
+            idle_cash_model=idle_cash_model,
+            tbill_etf_expense_ratio=tbill_etf_expense_ratio,
+            tbill_etf_half_spread_bps=tbill_etf_half_spread_bps,
+        )
+
     def with_tax_rate(self, rate: float) -> EtfCostModel:
         """Return a copy with a different dividend withholding tax rate (e.g. 0.0 vs 0.30)."""
         return replace(self, dividend_withholding_tax_rate=rate)
@@ -335,7 +410,8 @@ class EtfCostModel:
         share_price_usd: float,
     ) -> float:
         shares = notional_usd / share_price_usd
-        raw_comm = max(self.min_commission_usd, shares * self.per_share_usd)
+        var_comm = shares * self.per_share_usd + notional_usd * self.commission_bps * 1e-4
+        raw_comm = max(self.min_commission_usd, var_comm)
         commission = min(raw_comm, self.max_commission_pct * notional_usd)
         pass_through = (
             shares * self.pass_through_per_share_usd + notional_usd * self.pass_through_bps * 1e-4
@@ -378,7 +454,12 @@ class EtfCostModel:
 
         if self.idle_cash_model == "tbill_etf":
             gross_annual = max(0.0, bm_annual - self.tbill_etf_expense_ratio)
-            net_annual = gross_annual * (1.0 - self.dividend_withholding_tax_rate)
+            cash_tax = (
+                self.dividend_withholding_tax_rate
+                if self.idle_cash_tax_rate is None
+                else self.idle_cash_tax_rate
+            )
+            net_annual = gross_annual * (1.0 - cash_tax)
             carry = idle_w * (net_annual / ppy)
 
             delta_w = abs(idle_w - prev_w)
@@ -461,7 +542,133 @@ class EtfCostModel:
         return cost, breached, below_min
 
 
-CostModel = CryptoCostModel | EtfCostModel
+@dataclass(frozen=True)
+class MixedCostModel:
+    """Heterogeneous multi-sleeve cost router (e.g., U1 crypto perps + U2 Ireland UCITS ETFs).
+
+    Routes each `TradeLeg` by its `cost_model_key` (falling back to `default_key` when `None`,
+    failing closed on unknown keys), while delegating portfolio-level idle-cash carry and
+    holding-drag calculations to `cash_model_key` and `holding_model_key` (both defaulting to
+    `default_key`).
+    """
+
+    entries: tuple[tuple[str, CryptoCostModel | EtfCostModel], ...]
+    default_key: str
+    cash_model_key: str | None = None
+    holding_model_key: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.entries:
+            raise ValueError("MixedCostModel.entries 不能为空")
+        seen: set[str] = set()
+        for key, mdl in self.entries:
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("MixedCostModel 的模型键必须是非空字符串")
+            if key in seen:
+                raise ValueError(f"MixedCostModel 存在重复模型键：{key!r}")
+            if not isinstance(mdl, (CryptoCostModel, EtfCostModel)):
+                raise ValueError(f"MixedCostModel[{key!r}] 必须是 CryptoCostModel 或 EtfCostModel")
+            seen.add(key)
+        if self.default_key not in seen:
+            raise ValueError(f"default_key {self.default_key!r} 不在 MixedCostModel 模型集合中")
+        if self.cash_model_key is not None and self.cash_model_key not in seen:
+            raise ValueError(
+                f"cash_model_key {self.cash_model_key!r} 不在 MixedCostModel 模型集合中"
+            )
+        if self.holding_model_key is not None and self.holding_model_key not in seen:
+            raise ValueError(
+                f"holding_model_key {self.holding_model_key!r} 不在 MixedCostModel 模型集合中"
+            )
+
+    @classmethod
+    def from_models(
+        cls,
+        models: Mapping[str, CryptoCostModel | EtfCostModel],
+        *,
+        default_key: str,
+        cash_model_key: str | None = None,
+        holding_model_key: str | None = None,
+    ) -> MixedCostModel:
+        """Build an immutable `MixedCostModel` from a `{key: model}` mapping."""
+        if not models:
+            raise ValueError("models 不能为空")
+        entries = tuple(sorted(models.items(), key=lambda kv: kv[0]))
+        return cls(
+            entries=entries,
+            default_key=default_key,
+            cash_model_key=cash_model_key,
+            holding_model_key=holding_model_key,
+        )
+
+    def model_for_key(self, key: str | None) -> CryptoCostModel | EtfCostModel:
+        target = self.default_key if key is None else key
+        for k, mdl in self.entries:
+            if k == target:
+                return mdl
+        raise ValueError(f"未知的成本模型键：{target!r}")
+
+    @property
+    def name(self) -> str:
+        joined = "+".join(k for k, _ in self.entries)
+        return f"mixed({joined})"
+
+    @property
+    def idle_cash_model(self) -> str:
+        return self.model_for_key(self.cash_model_key).idle_cash_model
+
+    @property
+    def dividend_withholding_tax_rate(self) -> float:
+        return self.model_for_key(self.holding_model_key).dividend_withholding_tax_rate
+
+    def holding_drag_per_period(
+        self,
+        periods_per_year: float,
+        *,
+        dividend_yield_annual: float | None = None,
+    ) -> float:
+        return self.model_for_key(self.holding_model_key).holding_drag_per_period(
+            periods_per_year, dividend_yield_annual=dividend_yield_annual
+        )
+
+    def idle_cash_period_effect(
+        self,
+        *,
+        capital_usd: float,
+        idle_cash_weight: float,
+        prev_idle_cash_weight: float,
+        risk_free_return: float,
+        periods_per_year: float,
+        cost_multiplier: float = 1.0,
+    ) -> tuple[float, float]:
+        return self.model_for_key(self.cash_model_key).idle_cash_period_effect(
+            capital_usd=capital_usd,
+            idle_cash_weight=idle_cash_weight,
+            prev_idle_cash_weight=prev_idle_cash_weight,
+            risk_free_return=risk_free_return,
+            periods_per_year=periods_per_year,
+            cost_multiplier=cost_multiplier,
+        )
+
+    def leg_cost_usd(
+        self,
+        notional_usd: float,
+        *,
+        daily_vol: float,
+        adv_usd: float,
+        share_price_usd: float = 100.0,
+        cost_multiplier: float = 1.0,
+        cost_model_key: str | None = None,
+    ) -> tuple[float, bool, bool]:
+        return self.model_for_key(cost_model_key).leg_cost_usd(
+            notional_usd,
+            daily_vol=daily_vol,
+            adv_usd=adv_usd,
+            share_price_usd=share_price_usd,
+            cost_multiplier=cost_multiplier,
+        )
+
+
+CostModel = CryptoCostModel | EtfCostModel | MixedCostModel
 
 
 @dataclass(frozen=True)
@@ -472,12 +679,17 @@ class TradeLeg:
     adv_usd: float
     daily_vol: float
     share_price_usd: float = 100.0
+    cost_model_key: str | None = None
 
     def __post_init__(self) -> None:
         _check_finite(self.weight_delta, "weight_delta")
         _check_positive(self.adv_usd, "adv_usd")
         _check_non_negative(self.daily_vol, "daily_vol")
         _check_positive(self.share_price_usd, "share_price_usd")
+        if self.cost_model_key is not None and (
+            not isinstance(self.cost_model_key, str) or not self.cost_model_key.strip()
+        ):
+            raise ValueError("cost_model_key 必须是非空字符串或 None")
 
 
 @dataclass(frozen=True)
@@ -557,7 +769,12 @@ def simulate_cost_adjusted_returns(
                 continue
             period_turnover += abs_dw
             notional = cap * abs_dw
-            leg_usd, breached, below_min = cost_model.leg_cost_usd(
+            leg_model = (
+                cost_model.model_for_key(leg.cost_model_key)
+                if isinstance(cost_model, MixedCostModel)
+                else cost_model
+            )
+            leg_usd, breached, below_min = leg_model.leg_cost_usd(
                 notional,
                 daily_vol=leg.daily_vol,
                 adv_usd=leg.adv_usd,

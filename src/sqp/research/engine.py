@@ -34,10 +34,12 @@ out as 1e-17) must not change a result's fingerprint.
 
 from __future__ import annotations
 
+import bisect
 import functools
 import itertools
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import polars as pl
@@ -437,3 +439,738 @@ def _annual_sharpe(values: list[float], periods_per_year: float) -> float | None
         return None
     mean, sd, _, _ = _moments(values)
     return mean / sd * math.sqrt(periods_per_year) if sd else None
+
+
+# --- Modern cross-sectional portfolio construction & liquidation stress (Decision 0060) ---
+
+
+def _check_positive_float(value: float, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{label} 必须是有限数字")
+    if value <= 0.0:
+        raise ValueError(f"{label} 必须是正数")
+    return float(value)
+
+
+def _check_int_at_least(value: int, minimum: int, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{label} 必须是不少于 {minimum} 的整数")
+    return value
+
+
+def _check_knowable(table: pl.DataFrame, label: str) -> None:
+    unknown = table.filter(pl.col("knowable_time").is_null()).height
+    if unknown:
+        raise ValueError(f"{label}缺少可知时间：{unknown} 行（无法排除前视）")
+    ahead = table.filter(pl.col("knowable_time").cast(TIME) > pl.col("time").cast(TIME))
+    if ahead.height:
+        raise ValueError(f"{label}在调仓时刻之后才可知：{ahead.height} 行（前视）")
+
+
+def _clean_close_bars(klines: pl.DataFrame) -> pl.DataFrame:
+    """Valid positive finite close bars deduplicated identically to `prices_at`."""
+    return (
+        klines.select("symbol", "close", pl.col("knowable_time").cast(TIME))
+        .drop_nulls()
+        .filter(pl.col("close").is_finite() & (pl.col("close") > 0))
+        .sort("symbol", "knowable_time", "close")
+        .unique(subset=["symbol", "knowable_time"], keep="last", maintain_order=True)
+        .sort("symbol", "knowable_time")
+    )
+
+
+def ewma_volatility_table(
+    klines: pl.DataFrame,
+    times: list[datetime],
+    *,
+    half_life_bars: float = 168.0,
+    min_bars: int = 48,
+    periods_per_year: float = 8760.0,
+) -> pl.DataFrame:
+    """Strictly causal annualized zero-mean EWMA volatility per `(symbol, time)`.
+
+    Uses only bars with `knowable_time <= time`. Returns columns
+    `symbol, time, vol, knowable_time` sorted by `(symbol, time)`.
+    """
+    hl = _check_positive_float(half_life_bars, "half_life_bars")
+    mb = _check_int_at_least(min_bars, 2, "min_bars")
+    ppy = _check_positive_float(periods_per_year, "periods_per_year")
+    time_df = _times(times)
+    empty = pl.DataFrame(
+        schema={"symbol": pl.String, "time": TIME, "vol": pl.Float64, "knowable_time": TIME}
+    )
+    bars = _clean_close_bars(klines)
+    if bars.is_empty():
+        return empty
+
+    ann = math.sqrt(ppy)
+    vol_bars = (
+        bars.with_columns(ret=(pl.col("close") / pl.col("close").shift(1).over("symbol") - 1.0))
+        .filter(pl.col("ret").is_finite())
+        .with_columns(
+            ewma_var=(pl.col("ret") * pl.col("ret"))
+            .ewm_mean(half_life=hl, adjust=True, min_samples=mb)
+            .over("symbol")
+        )
+        .filter(pl.col("ewma_var").is_finite())
+        .with_columns(vol=pl.col("ewma_var").clip(lower_bound=0.0).sqrt() * ann)
+        .select("symbol", "knowable_time", "vol")
+        .sort("knowable_time", "symbol")
+    )
+    if vol_bars.is_empty():
+        return empty
+
+    grid = time_df.join(vol_bars.select("symbol").unique(), how="cross").sort("time", "symbol")
+    joined = grid.join_asof(
+        vol_bars,
+        left_on="time",
+        right_on="knowable_time",
+        by="symbol",
+        strategy="backward",
+        check_sortedness=False,
+    )
+    return (
+        joined.drop_nulls("vol")
+        .select("symbol", "time", "vol", "knowable_time")
+        .sort("symbol", "time")
+    )
+
+
+def _normalize_side_weights(
+    raw_scores: dict[str, float],
+    *,
+    target_gross: float,
+    max_single_weight: float | None,
+) -> dict[str, float]:
+    """Normalize positive side scores to sum to `<= target_gross`, each `<= max_single_weight`."""
+    remaining = {k: v for k, v in raw_scores.items() if v > 0.0}
+    if not remaining or target_gross <= 0.0:
+        return {}
+    if max_single_weight is None:
+        total = sum(remaining.values())
+        return {k: target_gross * (v / total) for k, v in remaining.items()}
+    fixed: dict[str, float] = {}
+    budget = target_gross
+    while remaining and budget > TINY:
+        total = sum(remaining.values())
+        if total <= 0.0:
+            break
+        capped = [
+            k for k, v in remaining.items() if budget * (v / total) > max_single_weight + TINY
+        ]
+        if not capped:
+            for k, v in remaining.items():
+                fixed[k] = budget * (v / total)
+            break
+        for k in capped:
+            fixed[k] = max_single_weight
+            budget = max(0.0, budget - max_single_weight)
+            del remaining[k]
+    return fixed
+
+
+def _select_hysteresis_side(
+    rank_list: list[dict[str, object]],
+    prev_held: set[str],
+    *,
+    enter_k: int,
+    exit_k: int,
+    max_names: int | None,
+) -> list[dict[str, object]]:
+    kept = [row for row in rank_list[:exit_k] if str(row["symbol"]) in prev_held]
+    if max_names is not None:
+        kept = kept[:max_names]
+    kept_syms = {str(row["symbol"]) for row in kept}
+    entrants = [row for row in rank_list[:enter_k] if str(row["symbol"]) not in kept_syms]
+    if max_names is not None:
+        room = max(0, max_names - len(kept))
+        return kept + entrants[:room]
+    return kept + entrants
+
+
+def rank_buffer_weights(
+    signal: pl.DataFrame,
+    tradable: pl.DataFrame,
+    *,
+    long: str,
+    enter_frac: float = 0.15,
+    exit_frac: float = 0.30,
+    min_names: int = 10,
+    max_names_per_side: int | None = None,
+    volatility: pl.DataFrame | None = None,
+    vol_floor: float = 0.10,
+    gross_exposure: float = 1.0,
+    max_single_weight: float | None = None,
+) -> pl.DataFrame:
+    """Strictly causal dollar-neutral weights with rank hysteresis buffer and inverse-vol sizing.
+
+    At each rebalance time in ascending order:
+    - Existing holdings stay on their side while ranked inside `exit_frac`; new positions enter
+      only inside `enter_frac` (`0 < enter_frac <= exit_frac < 0.5`), reducing rank-cliff churn.
+    - Optional `max_names_per_side` caps active positions per side (critical for small accounts
+      to keep every leg above exchange minimum trade notional).
+    - Optional `volatility` table (`symbol, time, vol, knowable_time`, strictly causal) sizes
+      each leg proportional to `1 / max(vol_floor, vol)`; omitting it uses equal weights per side.
+    - Both sides are matched to equal gross exposure so exact dollar neutrality holds even when
+      `max_single_weight` binds.
+    """
+    if long not in ("low", "high"):
+        raise ValueError('long 只能是 "low" 或 "high"')
+    ef = _check_positive_float(enter_frac, "enter_frac")
+    xf = _check_positive_float(exit_frac, "exit_frac")
+    if ef > xf or xf >= 0.5:
+        raise ValueError("必须满足 0 < enter_frac <= exit_frac < 0.5")
+    mn = _check_int_at_least(min_names, 2, "min_names")
+    max_side = (
+        None
+        if max_names_per_side is None
+        else _check_int_at_least(max_names_per_side, 1, "max_names_per_side")
+    )
+    vf = _check_positive_float(vol_floor, "vol_floor")
+    gross = _check_positive_float(gross_exposure, "gross_exposure")
+    max_w = (
+        None
+        if max_single_weight is None
+        else _check_positive_float(max_single_weight, "max_single_weight")
+    )
+
+    _unique(signal, "信号")
+    _unique(tradable, "可交易表")
+    _check_knowable(signal, "信号")
+    if volatility is not None:
+        _unique(volatility, "波动率表")
+        _check_knowable(volatility, "波动率表")
+
+    empty = pl.DataFrame(schema={"symbol": pl.String, "time": TIME, "weight": pl.Float64})
+    all_times_df = tradable.select(pl.col("time").cast(TIME)).unique().sort("time")
+    if all_times_df.is_empty():
+        return empty
+    all_times = all_times_df["time"].to_list()
+
+    fresh = tradable.filter("fresh").select("symbol", pl.col("time").cast(TIME))
+    eligible = (
+        signal.select("symbol", pl.col("time").cast(TIME), "value")
+        .filter(pl.col("value").is_finite())
+        .join(fresh, on=["symbol", "time"])
+    )
+    if volatility is not None:
+        vol_clean = volatility.select("symbol", pl.col("time").cast(TIME), "vol").filter(
+            pl.col("vol").is_finite() & (pl.col("vol") > 0)
+        )
+        eligible = eligible.join(vol_clean, on=["symbol", "time"])
+    else:
+        eligible = eligible.with_columns(vol=pl.lit(1.0))
+
+    by_time: dict[datetime, list[dict[str, object]]] = {}
+    for row in eligible.sort("time", "value", "symbol").to_dicts():
+        by_time.setdefault(row["time"], []).append(row)
+
+    prev_longs: set[str] = set()
+    prev_shorts: set[str] = set()
+    out_rows: list[tuple[str, datetime, float]] = []
+    half_gross = 0.5 * gross
+
+    for t in all_times:
+        rows_t = by_time.get(t)
+        if not rows_t or len(rows_t) < mn:
+            prev_longs = set()
+            prev_shorts = set()
+            continue
+        n = len(rows_t)
+        enter_k = max(1, min(n // 2, math.floor(n * ef)))
+        if max_side is not None:
+            enter_k = min(enter_k, max_side)
+        exit_k = min(n // 2, max(enter_k, math.floor(n * xf)))
+
+        # `rows_t` is already sorted ascending by `(value, symbol)`. Using exact reverse
+        # guarantees disjoint long/short pools of size `exit_k <= n // 2` even when all values tie.
+        if long == "low":
+            long_rank = rows_t
+            short_rank = list(reversed(rows_t))
+        else:
+            long_rank = list(reversed(rows_t))
+            short_rank = rows_t
+
+        long_sel = _select_hysteresis_side(
+            long_rank, prev_longs, enter_k=enter_k, exit_k=exit_k, max_names=max_side
+        )
+        short_sel = _select_hysteresis_side(
+            short_rank, prev_shorts, enter_k=enter_k, exit_k=exit_k, max_names=max_side
+        )
+        if not long_sel or not short_sel:
+            prev_longs = set()
+            prev_shorts = set()
+            continue
+
+        if volatility is not None:
+            long_scores = {str(r["symbol"]): 1.0 / max(vf, float(r["vol"])) for r in long_sel}
+            short_scores = {str(r["symbol"]): 1.0 / max(vf, float(r["vol"])) for r in short_sel}
+        else:
+            long_scores = {str(r["symbol"]): 1.0 for r in long_sel}
+            short_scores = {str(r["symbol"]): 1.0 for r in short_sel}
+
+        long_w = _normalize_side_weights(
+            long_scores, target_gross=half_gross, max_single_weight=max_w
+        )
+        short_w = _normalize_side_weights(
+            short_scores, target_gross=half_gross, max_single_weight=max_w
+        )
+        sum_l = sum(long_w.values())
+        sum_s = sum(short_w.values())
+        matched = min(sum_l, sum_s)
+        if matched <= TINY:
+            prev_longs = set()
+            prev_shorts = set()
+            continue
+        if sum_l > matched + TINY:
+            scale_l = matched / sum_l
+            long_w = {k: v * scale_l for k, v in long_w.items()}
+        if sum_s > matched + TINY:
+            scale_s = matched / sum_s
+            short_w = {k: v * scale_s for k, v in short_w.items()}
+
+        prev_longs = set(long_w)
+        prev_shorts = set(short_w)
+        for sym, w in long_w.items():
+            out_rows.append((sym, t, w))
+        for sym, w in short_w.items():
+            out_rows.append((sym, t, -w))
+
+    if not out_rows:
+        return empty
+    return pl.DataFrame(
+        {
+            "symbol": [r[0] for r in out_rows],
+            "time": pl.Series([r[1] for r in out_rows]).cast(TIME),
+            "weight": [r[2] for r in out_rows],
+        }
+    ).sort("time", "symbol")
+
+
+def _exp_tilt_side(
+    base_weights: dict[str, float],
+    betas: dict[str, float],
+    *,
+    theta: float,
+    side_gross: float,
+    sign: float,
+) -> dict[str, float]:
+    """Exponentially tilt positive side weights by `exp(sign * theta * beta)` safely."""
+    exponents = {sym: sign * theta * betas[sym] for sym in base_weights}
+    shift = max(exponents.values())
+    unnorm = {sym: w * math.exp(exponents[sym] - shift) for sym, w in base_weights.items()}
+    total = sum(unnorm.values())
+    if total <= 0.0:
+        return dict(base_weights)
+    return {sym: side_gross * (u / total) for sym, u in unnorm.items()}
+
+
+def beta_neutralize_weights(
+    weights: pl.DataFrame,
+    klines: pl.DataFrame,
+    *,
+    benchmark_symbol: str = "BTCUSDT",
+    lookback_bars: int = 168,
+    min_bars: int = 48,
+    beta_clip: tuple[float, float] = (-2.0, 4.0),
+    max_tilt_theta: float = 10.0,
+    max_single_weight: float | None = None,
+) -> pl.DataFrame:
+    """Strictly causal rolling benchmark-beta neutralization preserving exact dollar neutrality.
+
+    At each rebalance time `t`, estimates each held symbol's OLS beta against `benchmark_symbol`
+    using ONLY overlapping bar returns with `knowable_time <= t` over the latest `lookback_bars`
+    benchmark bars (falling back to beta=1.0 when fewer than `min_bars` overlap). Solves the
+    monotone 1D KL-projection `w_L(theta) ~ w_L * exp(-theta * beta)` and
+    `w_S(theta) ~ |w_S| * exp(+theta * beta)` via bisection, preserving every leg's sign,
+    exact side gross exposures (hence exact dollar neutrality and total gross exposure), and
+    optional `max_single_weight` when feasible.
+    """
+    if not isinstance(benchmark_symbol, str) or not benchmark_symbol.strip():
+        raise ValueError("benchmark_symbol 必须是非空字符串")
+    lb = _check_int_at_least(lookback_bars, 2, "lookback_bars")
+    mb = _check_int_at_least(min_bars, 2, "min_bars")
+    if mb > lb:
+        raise ValueError("min_bars 不能大于 lookback_bars")
+    if (
+        not isinstance(beta_clip, tuple)
+        or len(beta_clip) != 2
+        or not all(
+            not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+            for v in beta_clip
+        )
+        or beta_clip[0] >= beta_clip[1]
+    ):
+        raise ValueError("beta_clip 必须是满足 lo < hi 的有限二元组")
+    theta_cap = _check_positive_float(max_tilt_theta, "max_tilt_theta")
+    max_w = (
+        None
+        if max_single_weight is None
+        else _check_positive_float(max_single_weight, "max_single_weight")
+    )
+
+    _unique(weights, "权重表")
+    empty = pl.DataFrame(schema={"symbol": pl.String, "time": TIME, "weight": pl.Float64})
+    if weights.is_empty():
+        return empty
+    if weights.filter(~pl.col("weight").is_finite()).height:
+        raise ValueError("权重表包含缺失或非有限权重")
+
+    w_norm = weights.select("symbol", pl.col("time").cast(TIME), "weight").sort("time", "symbol")
+    rebal_times = w_norm["time"].unique().sort().to_list()
+    needed_syms = set(w_norm["symbol"].unique().to_list()) | {benchmark_symbol}
+
+    bars = _clean_close_bars(klines.filter(pl.col("symbol").is_in(sorted(needed_syms))))
+    ret_df = (
+        bars.with_columns(ret=(pl.col("close") / pl.col("close").shift(1).over("symbol") - 1.0))
+        .filter(pl.col("ret").is_finite())
+        .select("symbol", "knowable_time", "ret")
+        .sort("symbol", "knowable_time")
+    )
+
+    # Index per-symbol `(knowable_time, ret)` maps for deterministic strictly causal lookups.
+    sym_returns: dict[str, dict[datetime, float]] = {}
+    bench_times: list[datetime] = []
+    bench_rets: list[float] = []
+    for row in ret_df.to_dicts():
+        sym = str(row["symbol"])
+        kt = row["knowable_time"]
+        r = float(row["ret"])
+        if sym == benchmark_symbol:
+            bench_times.append(kt)
+            bench_rets.append(r)
+        sym_returns.setdefault(sym, {})[kt] = r
+
+    by_time: dict[datetime, list[tuple[str, float]]] = {}
+    for row in w_norm.to_dicts():
+        by_time.setdefault(row["time"], []).append((str(row["symbol"]), float(row["weight"])))
+
+    out_rows: list[tuple[str, datetime, float]] = []
+    lo_clip, hi_clip = float(beta_clip[0]), float(beta_clip[1])
+
+    for t in rebal_times:
+        items = by_time[t]
+        longs = {sym: w for sym, w in items if w > 0.0}
+        shorts = {sym: -w for sym, w in items if w < 0.0}
+        if not longs or not shorts:
+            raise ValueError("权重表必须同时包含多头和空头才能进行贝塔中性化")
+
+        end_pos = bisect.bisect_right(bench_times, t)
+        start_pos = max(0, end_pos - lb)
+        win_ts = bench_times[start_pos:end_pos]
+        win_br = bench_rets[start_pos:end_pos]
+
+        betas: dict[str, float] = {}
+        for sym in set(longs) | set(shorts):
+            if sym == benchmark_symbol:
+                betas[sym] = 1.0
+                continue
+            s_map = sym_returns.get(sym, {})
+            xs: list[float] = []
+            ys: list[float] = []
+            for kt, br in zip(win_ts, win_br, strict=True):
+                sr = s_map.get(kt)
+                if sr is not None:
+                    xs.append(br)
+                    ys.append(sr)
+            if len(xs) < mb:
+                betas[sym] = 1.0
+                continue
+            mx = sum(xs) / len(xs)
+            my = sum(ys) / len(ys)
+            vx = sum((x - mx) * (x - mx) for x in xs)
+            if vx <= 1e-18:
+                betas[sym] = 1.0
+                continue
+            cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True))
+            betas[sym] = max(lo_clip, min(hi_clip, cov / vx))
+
+        h_l = sum(longs.values())
+        h_s = sum(shorts.values())
+
+        def _eval(
+            theta: float,
+            _longs: dict[str, float] = longs,
+            _shorts: dict[str, float] = shorts,
+            _betas: dict[str, float] = betas,
+            _hl: float = h_l,
+            _hs: float = h_s,
+        ) -> tuple[float, dict[str, float], dict[str, float]]:
+            lw = _exp_tilt_side(_longs, _betas, theta=theta, side_gross=_hl, sign=-1.0)
+            sw = _exp_tilt_side(_shorts, _betas, theta=theta, side_gross=_hs, sign=1.0)
+            nb = sum(w * _betas[s] for s, w in lw.items()) - sum(
+                w * _betas[s] for s, w in sw.items()
+            )
+            return nb, lw, sw
+
+        def _within_cap(lw: dict[str, float], sw: dict[str, float]) -> bool:
+            if max_w is None:
+                return True
+            return max(max(lw.values()), max(sw.values())) <= max_w + TINY
+
+        nb0, lw0, sw0 = _eval(0.0)
+        if abs(nb0) <= TINY:
+            best_lw, best_sw = lw0, sw0
+        else:
+            direction = 1.0 if nb0 > 0.0 else -1.0
+            limit = direction * theta_cap
+            # If max_single_weight is enforced and theta=0 satisfies it, bound |theta| to feasible.
+            if max_w is not None and _within_cap(lw0, sw0):
+                _, lw_lim, sw_lim = _eval(limit)
+                if not _within_cap(lw_lim, sw_lim):
+                    f_lo, f_hi = 0.0, limit
+                    for _ in range(48):
+                        mid = 0.5 * (f_lo + f_hi)
+                        _, lwm, swm = _eval(mid)
+                        if _within_cap(lwm, swm):
+                            f_lo = mid
+                        else:
+                            f_hi = mid
+                    limit = f_lo
+
+            nb_lim, lw_lim, sw_lim = _eval(limit)
+            if (nb0 > 0.0 and nb_lim <= 0.0) or (nb0 < 0.0 and nb_lim >= 0.0):
+                a, b = (0.0, limit) if limit >= 0.0 else (limit, 0.0)
+                fa, _, _ = _eval(a)
+                for _ in range(64):
+                    mid = 0.5 * (a + b)
+                    fm, _, _ = _eval(mid)
+                    if abs(fm) <= TINY:
+                        a = b = mid
+                        break
+                    if (fa > 0.0 and fm > 0.0) or (fa < 0.0 and fm < 0.0):
+                        a, fa = mid, fm
+                    else:
+                        b = mid
+                _, best_lw, best_sw = _eval(0.5 * (a + b))
+            else:
+                best_lw, best_sw = (lw_lim, sw_lim) if abs(nb_lim) < abs(nb0) else (lw0, sw0)
+
+        for sym, w in best_lw.items():
+            out_rows.append((sym, t, w))
+        for sym, w in best_sw.items():
+            out_rows.append((sym, t, -w))
+
+    return pl.DataFrame(
+        {
+            "symbol": [r[0] for r in out_rows],
+            "time": pl.Series([r[1] for r in out_rows]).cast(TIME),
+            "weight": [r[2] for r in out_rows],
+        }
+    ).sort("time", "symbol")
+
+
+@dataclass(frozen=True)
+class LiquidationStressResult:
+    """Outcome of conservative hour-by-hour maintenance-margin & gap stress verification."""
+
+    passed: bool
+    leverage_multiplier: float
+    maintenance_margin_rate: float
+    min_required_margin_buffer: float
+    shock_adverse_move: float
+    hours_checked: int
+    liquidation_events: int
+    min_margin_buffer: float
+    worst_hourly_drawdown: float
+    worst_bar_time: datetime | None
+    final_equity: float
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "passed": self.passed,
+            "leverage_multiplier": self.leverage_multiplier,
+            "maintenance_margin_rate": self.maintenance_margin_rate,
+            "min_required_margin_buffer": self.min_required_margin_buffer,
+            "shock_adverse_move": self.shock_adverse_move,
+            "hours_checked": self.hours_checked,
+            "liquidation_events": self.liquidation_events,
+            "min_margin_buffer": rounded(self.min_margin_buffer),
+            "worst_hourly_drawdown": rounded(self.worst_hourly_drawdown),
+            "worst_bar_time": None
+            if self.worst_bar_time is None
+            else self.worst_bar_time.isoformat(),
+            "final_equity": rounded(self.final_equity),
+        }
+
+
+def hourly_liquidation_stress(
+    weights: pl.DataFrame,
+    klines: pl.DataFrame,
+    *,
+    times: list[datetime],
+    max_staleness: timedelta = timedelta(hours=1),
+    leverage_multiplier: float = 1.0,
+    maintenance_margin_rate: float = 0.05,
+    min_required_margin_buffer: float = 2.5,
+    shock_adverse_move: float = 0.0,
+) -> LiquidationStressResult:
+    """Verify hour-by-hour worst-case intraday margin safety across rebalance intervals.
+
+    Conservative assumptions:
+    - Within each hour `h` inside `(t_k, t_{k+1}]`, assumes every long simultaneously hits
+      `low * (1 - shock_adverse_move)` while every short simultaneously hits
+      `high * (1 + shock_adverse_move)`.
+    - Checks worst intraday mark-to-market equity against `maintenance_margin_rate` times
+      mark-to-market gross notional; records liquidation whenever `margin_buffer <= 1.0` or
+      equity hits `<= 0`.
+    - Passes iff `hours_checked > 0`, `liquidation_events == 0`, and
+      `min_margin_buffer >= min_required_margin_buffer`.
+    """
+    lev = _check_positive_float(leverage_multiplier, "leverage_multiplier")
+    mmr = _check_positive_float(maintenance_margin_rate, "maintenance_margin_rate")
+    if mmr >= 1.0:
+        raise ValueError("maintenance_margin_rate 必须小于 1.0")
+    req_buf = _check_positive_float(min_required_margin_buffer, "min_required_margin_buffer")
+    if req_buf < 1.0:
+        raise ValueError("min_required_margin_buffer 不能小于 1.0")
+    if (
+        isinstance(shock_adverse_move, bool)
+        or not isinstance(shock_adverse_move, (int, float))
+        or not math.isfinite(shock_adverse_move)
+        or not (0.0 <= shock_adverse_move < 1.0)
+    ):
+        raise ValueError("shock_adverse_move 必须在 [0, 1) 之间")
+    shock = float(shock_adverse_move)
+    _unique(weights, "权重表")
+    if weights.height and weights.filter(~pl.col("weight").is_finite()).height:
+        raise ValueError("权重表包含缺失或非有限权重")
+    _times(times)
+    if len(times) < 2:
+        raise ValueError("times 至少需要 2 个调仓时刻")
+
+    px = prices_at(klines, times, max_staleness=max_staleness)
+    px_map: dict[tuple[str, datetime], tuple[float, bool]] = {
+        (str(r["symbol"]), r["time"]): (float(r["price"]), bool(r["fresh"])) for r in px.to_dicts()
+    }
+
+    w_norm = weights.select("symbol", pl.col("time").cast(TIME), "weight").sort("time", "symbol")
+    held_syms = sorted(w_norm["symbol"].unique().to_list())
+    w_by_time: dict[datetime, list[tuple[str, float]]] = {}
+    for row in w_norm.to_dicts():
+        w_by_time.setdefault(row["time"], []).append((str(row["symbol"]), float(row["weight"])))
+
+    ohlc = (
+        klines.filter(pl.col("symbol").is_in(held_syms))
+        .select("symbol", "high", "low", "close", pl.col("knowable_time").cast(TIME))
+        .drop_nulls()
+        .filter(
+            pl.col("high").is_finite()
+            & pl.col("low").is_finite()
+            & pl.col("close").is_finite()
+            & (pl.col("high") > 0)
+            & (pl.col("low") > 0)
+            & (pl.col("close") > 0)
+        )
+        .sort("knowable_time", "symbol", "close")
+        .unique(subset=["symbol", "knowable_time"], keep="last", maintain_order=True)
+        .sort("knowable_time", "symbol")
+    )
+    bars_by_kt: dict[datetime, dict[str, tuple[float, float, float]]] = {}
+    for row in ohlc.to_dicts():
+        kt = row["knowable_time"]
+        lo = min(float(row["low"]), float(row["close"]))
+        hi = max(float(row["high"]), float(row["close"]))
+        bars_by_kt.setdefault(kt, {})[str(row["symbol"])] = (lo, hi, float(row["close"]))
+    sorted_kts = sorted(bars_by_kt)
+
+    equity = 1.0
+    peak_equity = 1.0
+    hours_checked = 0
+    liquidation_events = 0
+    min_buf = float("inf")
+    worst_dd = 0.0
+    worst_time: datetime | None = None
+    liquidated = False
+
+    for t_start, t_end in itertools.pairwise(times):
+        if liquidated:
+            break
+        legs = w_by_time.get(t_start)
+        if not legs:
+            continue
+        scaled_legs: list[tuple[str, float, float, float]] = []
+        for sym, raw_w in legs:
+            if abs(raw_w) <= TINY:
+                continue
+            entry_rec = px_map.get((sym, t_start))
+            exit_rec = px_map.get((sym, t_end))
+            if entry_rec is None or not entry_rec[1]:
+                raise ValueError(f"持仓 {sym} 在 {t_start.isoformat()} 缺少新鲜入场价格")
+            if exit_rec is None:
+                raise ValueError(f"持仓 {sym} 在 {t_end.isoformat()} 缺少出场价格")
+            scaled_legs.append((sym, raw_w * lev, entry_rec[0], exit_rec[0]))
+
+        if not scaled_legs:
+            continue
+
+        last_close = {sym: p0 for sym, _, p0, _ in scaled_legs}
+        idx_lo = bisect.bisect_right(sorted_kts, t_start)
+        idx_hi = bisect.bisect_right(sorted_kts, t_end)
+        for idx in range(idx_lo, idx_hi):
+            kt = sorted_kts[idx]
+            hour_bars = bars_by_kt[kt]
+            pnl_frac = 0.0
+            gross_frac = 0.0
+            for sym, w_i, p0, _ in scaled_legs:
+                bar = hour_bars.get(sym)
+                if bar is not None:
+                    lo_h, hi_h, close_h = bar
+                    last_close[sym] = close_h
+                else:
+                    c_prev = last_close[sym]
+                    lo_h = hi_h = c_prev
+                p_worst = max(0.0, lo_h * (1.0 - shock)) if w_i > 0.0 else hi_h * (1.0 + shock)
+                pnl_frac += w_i * (p_worst / p0 - 1.0)
+                gross_frac += abs(w_i) * (p_worst / p0)
+
+            eq_worst = equity * (1.0 + pnl_frac)
+            mm_req = equity * gross_frac * mmr
+            if eq_worst <= 0.0:
+                buf = 0.0
+            elif mm_req > 0.0:
+                buf = eq_worst / mm_req
+            else:
+                buf = float("inf")
+
+            hours_checked += 1
+            if buf < min_buf:
+                min_buf = buf
+                worst_time = kt
+            dd_h = 1.0 - max(0.0, eq_worst) / peak_equity if peak_equity > 0.0 else 1.0
+            if dd_h > worst_dd:
+                worst_dd = dd_h
+            if buf <= 1.0 or eq_worst <= 0.0:
+                liquidation_events += 1
+                equity = max(0.0, eq_worst)
+                liquidated = True
+                break
+
+        if liquidated:
+            break
+
+        period_ret = sum(w_i * (p1 / p0 - 1.0) for _, w_i, p0, p1 in scaled_legs)
+        equity = max(0.0, equity * (1.0 + period_ret))
+        if equity > peak_equity:
+            peak_equity = equity
+        if equity <= 0.0:
+            liquidation_events += 1
+            min_buf = 0.0
+            worst_dd = 1.0
+            liquidated = True
+            break
+
+    passed = hours_checked > 0 and liquidation_events == 0 and min_buf >= req_buf
+    return LiquidationStressResult(
+        passed=passed,
+        leverage_multiplier=lev,
+        maintenance_margin_rate=mmr,
+        min_required_margin_buffer=req_buf,
+        shock_adverse_move=shock,
+        hours_checked=hours_checked,
+        liquidation_events=liquidation_events,
+        min_margin_buffer=0.0 if hours_checked == 0 else min_buf,
+        worst_hourly_drawdown=worst_dd,
+        worst_bar_time=worst_time,
+        final_equity=equity,
+    )

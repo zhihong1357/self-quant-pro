@@ -2,6 +2,35 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2026-12-30（PR #66，决策 0060，叠加于 PR #65：阶段 0 组合引擎两项真实缺陷修复 + 现代横截面风控/成本升级 + 存储上限放宽至 20 GB）· Antigravity · 零触碰 `STAGE`/`config/protocol.toml`/东京区 `815d69d`/G5 结算提交 `5b096e3`
+
+**进展**
+- **基于所有者批准的第一性原理重塑蓝图（`profitability_100x_blueprint.md`），在待合并 PR #65（`antigravity/pr65-u2-audit-and-g6-paper-engine@14fd5aa`）之上叠开分支 `antigravity/pr66-stage0-engine-fixes-and-storage`，新增 [决策 0060](decisions/0060-stage0-engine-fixes-portfolio-construction-and-storage.md) 并落地阶段 0 全部工程交付（唯一修改的冻结文件为 `config/storage.toml`，零新增第三方依赖，零改动 `STAGE`/`config/protocol.toml`/`.github/workflows/`/`registry/`/`src/sqp/shadow/`/已合并决策 `0001..0059`）**：
+  1. **私有存储桶容量上限放宽（`config/storage.toml`）**：`[limits].max_bucket_bytes` 由 `4_500_000_000`（`4.5 GB`）上调至 `20_000_000_000`（`20 GB`，超 5 GB 免费线部分满载月费约 `$0.30`，完全覆盖于现有每月 `$10` 谷歌云赠金，自掏腰包 `$0`）。
+  2. **零 I/O 共享冻结交易日历核（`src/sqp/research/_calendars.py`、`src/sqp/research/calendar.py`）**：将纯标准库交易日历判定函数（含 NYSE 节假日与历史特殊休市表）抽至零 I/O 模块 `_calendars.py` 并由 `calendar.py` 原样对外导出，供纯数学模块 `model.py` 单一权威复用，零引入 `polars`/`Store`。
+  3. **修复 `src/sqp/research/model.py` 两项现场复现缺陷并接线高阶风控（100% 保持严格因果与 B3/B4 资本不变性）**：
+     - **修 Bug #1（波动率反馈环）**：`combine_sleeves` 改用缩放前的 `unit_weights` 贡献 `unit_contrib` 更新组合实现波动率跟踪器 `p_var_num`（消除 `12%` 目标波超冲至 `16.97%` 的 `+41%` 反馈失真），并按各槽位日历正确年化单槽波动率；
+     - **修 Bug #2（跨日历周末强平）**：`SleeveSeries` 与 `TsmomSleeveResult.to_sleeve_series` 新增可选 `calendar_id`（纳入 `_hash_sleeve_series`）与 `cost_model_key`（透传至 `TradeLeg`）。当槽位处于确定性市场休市日（如周末/NYSE 节假日）时，严格因果地冻结既有漂移权重（0 交易腿、0 收益、延续槽内已投资比例与股息率、不诱发其他开市槽位来回换手），正常交易日缺席仍强制退市清仓；
+     - **接线 `gates.ewma_correlation`**：`UnifiedModelConfig` 新增 `risk_budgeting_method`（默认 `"inverse_ewma_vol"`，可选 `"corr_penalized_inverse_vol"`）、`ewma_corr_half_life = 40.0`、`min_corr_periods = 20`（全部纳入 `UnifiedRunSettings.skill_basis_key()`），以克隆不变因子 $1 + \sum_{j\neq i}\max(0,\rho_{ij})$ 惩罚高相关抱团槽位（不惩罚负相关危机对冲）并用因果协方差估计预热期 `ex_ante_vol`；
+     - **前置阶梯回撤熔断**：`UnifiedModelConfig` 新增可选 `drawdown_tiers: tuple[tuple[float, float], ...] = ()`（如 `((0.15, 0.70), (0.22, 0.40))`，纳入 `skill_basis_key()`），严格基于 `t-1` 统计口径权益触发、单向升档、升档绕过不交易带立即减仓（含周末触发后次一开市日补降仓），回到新高后复位。
+  4. **扩展 `src/sqp/research/costs.py` 成本模型（全部默认向后兼容）**：
+     - `EtfCostModel` 新增 `commission_bps`、`idle_cash_tax_rate` 与工厂 `EtfCostModel.ibkr_lse_ireland_ucits(...)`（IBKR Pro LSE 5 bps / 最低 `$1.70`，美股默认 `15%` 股息税、爱尔兰短债 ETF 默认 `0%` 闲置税）；
+     - `CryptoCostModel` 新增可选 `collateral_yield_fraction` / `collateral_yield_spread_annual`（默认 `0.0` 逐比特兼容旧口径）；
+     - `TradeLeg` 新增可选 `cost_model_key`，并新增 `MixedCostModel` 按腿路由异构成本模型，直接兼容 `simulate_cost_adjusted_returns` 与 `build_capacity_curve`。
+  5. **扩展 `src/sqp/research/engine.py` 现代横截面组合与风控纯函数（天然覆盖在 `research-boundary` 白名单内）**：
+     - `ewma_volatility_table`（严格因果滞后 EWMA 年化波动率表）；
+     - `rank_buffer_weights`（滞后进/出排名缓冲带 `enter_frac <= exit_frac` + 小资金 `max_names_per_side` 持仓数上限 + 逆波动率配权 + 精确美元中性）；
+     - `beta_neutralize_weights`（严格滞后滚动 BTC 贝塔的 1D 指数倾斜中性化，保号、保精确美元中性与精确总敞口，支持单腿权重上限）；
+     - `hourly_liquidation_stress` 与 `LiquidationStressResult`（逐小时高/低价最坏同向插针 + 可选闪崩跳空维持保证金安全垫检验，触发强平后立即停机绝不复活）。
+  6. **全套测试回归（`tests/test_unified_model.py`、`tests/test_costs_capacity.py`、`tests/test_engine.py`、`tests/test_research_boundary.py`）**：新增 12 组专项单测与对抗回归，全部通过，且全仓原有测试零回退。
+
+**下一步**
+- 独立审查模型按规则 12 复审 PR #65 与本叠加 PR #66；所有者合并时务必**先用 `Create a merge commit` 合并 PR #65，再将 PR #66 基分支切至 `main`（或等 GitHub 自动重指 `main`）后以 `Create a merge commit` 合并 PR #66**（继续零触碰东京区 `815d69d` 与 G5 结算提交 `5b096e3`）；
+- **立即启动阶段 1（抢在 `2027-02-28` 硬死线前）**：
+  1. 落地决策 0028 第 8 条挂单成交率与逆向选择实证研究（不消耗试验次数，用抽样 Vision `aggTrades`/`bookDepth` 与东京 BBO 验证挂单降本 ≥ 50%）；
+  2. 在 U1 探索集批量验证 3 条现成免费数据信号（S1 `H-0009` 逆波+贝塔中性+缓冲带+小资金浓缩升级版、S2 `um-klines-1h` 主动买盘占比/现货-永续基差/标记价偏离、S3 挂单版 `H-0003` 流动性反转）与 `sqp data inventory --inspect-gen1` 盘点东京 30m OI 和 Deribit 期权链；
+  3. **G5 运营日程不变**：2027-01-05 核对月度 `data-sync` 绿勾；2027-01-07/08 跑第一阶段正式结算 `g5-settlement`（`expected_commit=5b096e3758682eec22621e642474e80f69dc6fd3`）；2027-02 初完成 G5 最终结算；**2027-02-20 前拍板 `H-0009` 单测 vs 多策略合包 `M=1` 注册（硬死线 `2027-02-28`）**。
+
 ## 2026-12-28（PR #65，决策 0059：闭合第 47 轮 P3-2 原文条款审计 + 第 50/51 轮全部业务 P1/P2/P3 收口 + 安全加固 + G6 公开数据零真钱模拟盘与 E5 评估引擎）· Antigravity · 零改冻结文件、零触碰东京区 `815d69d` 与 G5 结算提交 `5b096e3`
 
 **进展**

@@ -29,10 +29,11 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 
-from sqp.research import calibration, costs, gates
+from sqp.research import _calendars, calibration, costs, gates
 
 VALID_TRACKS = frozenset({"track_s", "track_a"})
 VALID_ADMISSION_MODES = frozenset({"marginal_contribution", "precommitted_pool"})
+VALID_RISK_BUDGETING_METHODS = frozenset({"inverse_ewma_vol", "corr_penalized_inverse_vol"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -108,6 +109,8 @@ class SleeveSeries:
     internal_invested_weights: tuple[float, ...] | None = None
     dividend_yield_annual: float | None = None
     funding_returns: tuple[float, ...] | None = None
+    calendar_id: str | None = None
+    cost_model_key: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.sleeve_id, str) or not self.sleeve_id.strip():
@@ -159,11 +162,23 @@ class SleeveSeries:
                 raise ValueError(f"{self.sleeve_id}.funding_returns 长度与 dates 不一致")
             for idx, fr in enumerate(self.funding_returns):
                 _check_finite(fr, f"{self.sleeve_id}.funding_returns[{idx}]")
+        if self.calendar_id is not None and (
+            not isinstance(self.calendar_id, str)
+            or self.calendar_id not in _calendars.ALLOWED_CALENDAR_IDS
+        ):
+            allowed = "/".join(sorted(_calendars.ALLOWED_CALENDAR_IDS))
+            raise ValueError(
+                f"{self.sleeve_id}.calendar_id 非法：{self.calendar_id!r}（仅允许 {allowed}）"
+            )
+        if self.cost_model_key is not None and (
+            not isinstance(self.cost_model_key, str) or not self.cost_model_key.strip()
+        ):
+            raise ValueError(f"{self.sleeve_id}.cost_model_key 必须是非空字符串或 None")
 
 
 @dataclass(frozen=True)
 class UnifiedModelConfig:
-    """Frozen-default configuration for the G4 unified portfolio model (Decision 0044)."""
+    """Frozen-default configuration for the G4 unified portfolio model (Decision 0044, 0060)."""
 
     periods_per_year: float = 252.0
     ewma_vol_half_life: float = 20.0
@@ -182,6 +197,10 @@ class UnifiedModelConfig:
     idle_cash_model: str = "ibkr_cash"
     ewc_nu: int | None = 12
     trials: int = 1
+    risk_budgeting_method: str = "inverse_ewma_vol"
+    ewma_corr_half_life: float = 40.0
+    min_corr_periods: int = 20
+    drawdown_tiers: tuple[tuple[float, float], ...] = ()
 
     def __post_init__(self) -> None:
         _check_positive(self.periods_per_year, "periods_per_year")
@@ -215,14 +234,46 @@ class UnifiedModelConfig:
             )
         if isinstance(self.trials, bool) or self.trials < 1:
             raise ValueError("trials 必须是正整数")
+        if self.risk_budgeting_method not in VALID_RISK_BUDGETING_METHODS:
+            raise ValueError(
+                "risk_budgeting_method 必须是 "
+                f"{'/'.join(sorted(VALID_RISK_BUDGETING_METHODS))} 之一"
+            )
+        _check_positive(self.ewma_corr_half_life, "ewma_corr_half_life")
+        if (
+            isinstance(self.min_corr_periods, bool)
+            or not isinstance(self.min_corr_periods, int)
+            or self.min_corr_periods < 2
+        ):
+            raise ValueError("min_corr_periods 必须是不少于 2 的整数")
+        if not isinstance(self.drawdown_tiers, tuple):
+            raise ValueError("drawdown_tiers 必须是 (回撤门槛, 风险缩放系数) 元组的元组")
+        prev_dd: float | None = None
+        prev_sc: float | None = None
+        for idx, tier in enumerate(self.drawdown_tiers):
+            if not isinstance(tier, tuple) or len(tier) != 2:
+                raise ValueError(f"drawdown_tiers[{idx}] 必须是二元组 (threshold, risk_scale)")
+            dd_thr = _check_positive(tier[0], f"drawdown_tiers[{idx}][0]")
+            dd_sc = _check_positive(tier[1], f"drawdown_tiers[{idx}][1]")
+            if dd_thr >= 1.0:
+                raise ValueError(f"drawdown_tiers[{idx}] 回撤门槛必须小于 1.0")
+            if dd_sc >= 1.0:
+                raise ValueError(f"drawdown_tiers[{idx}] 风险缩放系数必须小于 1.0")
+            if prev_dd is not None and dd_thr <= prev_dd:
+                raise ValueError("drawdown_tiers 的回撤门槛必须严格递增")
+            if prev_sc is not None and dd_sc >= prev_sc:
+                raise ValueError("drawdown_tiers 的风险缩放系数必须严格递减")
+            prev_dd = dd_thr
+            prev_sc = dd_sc
 
 
 def _hash_sleeve_series(sleeve: SleeveSeries) -> str:
     """Canonical SHA-256 fingerprint over ALL fields of a `SleeveSeries` (Model B Round-20 R1).
 
-    Intentional strictness (Model B Round-21 N3): hashes all 14 `SleeveSeries` fields — including
-    account-layer metadata (`adv_usd`, `share_price_usd`, `dividend_yield_annual`) — plus all 6
-    `CusumSpec` fields, ensuring baseline and augmented admission runs use identical data snapshots.
+    Intentional strictness (Model B Round-21 N3): hashes all `SleeveSeries` fields — including
+    account-layer metadata (`adv_usd`, `share_price_usd`, `dividend_yield_annual`,
+    `calendar_id`, `cost_model_key`) — plus all 6 `CusumSpec` fields, ensuring baseline and
+    augmented admission runs use identical data snapshots.
     """
     h = hashlib.sha256()
 
@@ -241,6 +292,8 @@ def _hash_sleeve_series(sleeve: SleeveSeries) -> str:
         _u("dividend_yield_annual=none")
     else:
         _u(f"dividend_yield_annual={float(sleeve.dividend_yield_annual):.17g}")
+    _u(f"calendar_id={sleeve.calendar_id or 'none'}")
+    _u(f"cost_model_key={sleeve.cost_model_key or 'none'}")
     if sleeve.cusum_spec is None:
         _u("cusum_spec=none")
     else:
@@ -299,6 +352,10 @@ class UnifiedRunSettings:
             c.rebalance_every_n_periods,
             c.ewc_nu,
             c.trials,
+            c.risk_budgeting_method,
+            c.ewma_corr_half_life,
+            c.min_corr_periods,
+            c.drawdown_tiers,
             self.one_way_cost_rate,
             self.stressed_cost_multiplier,
             self.risk_free_sha256,
@@ -480,15 +537,25 @@ def combine_sleeves(
 
     date_to_idx: dict[str, dict[date, int]] = {}
     sleeve_vols: dict[str, list[float | None]] = {}
-    sleeve_cusum_scales: dict[str, list[float]] = {}
+    sleeve_ppy_map: dict[str, float] = {}
+    sleeve_cusum_after: dict[str, list[float]] = {}
     sleeve_cusum_final: dict[str, str] = {}
 
     for s in sleeves:
         date_to_idx[s.sleeve_id] = {d: i for i, d in enumerate(s.dates)}
+        sleeve_ppy = (
+            252.0
+            if (
+                s.calendar_id == "nyse_trading_days"
+                and math.isclose(config.periods_per_year, 365.0, abs_tol=1e-9)
+            )
+            else config.periods_per_year
+        )
+        sleeve_ppy_map[s.sleeve_id] = sleeve_ppy
         vols = gates.ewma_volatility(
             s.returns,
             half_life=config.ewma_vol_half_life,
-            periods_per_year=config.periods_per_year,
+            periods_per_year=sleeve_ppy,
             min_periods=config.min_vol_periods,
         )
         sleeve_vols[s.sleeve_id] = vols
@@ -500,16 +567,45 @@ def combine_sleeves(
                 min_periods=config.min_vol_periods,
             )
             cres = gates.run_cusum_kill_switch(z_vals, s.cusum_spec)
-            lagged_scales = [1.0] * len(s.returns)
-            for k in range(offset + 1, len(s.returns)):
-                lagged_scales[k] = cres.steps[k - 1 - offset].risk_scale
-            sleeve_cusum_scales[s.sleeve_id] = lagged_scales
+            after_scales = [1.0] * len(s.returns)
+            for k in range(offset, len(s.returns)):
+                after_scales[k] = cres.steps[k - offset].risk_scale
+            sleeve_cusum_after[s.sleeve_id] = after_scales
             sleeve_cusum_final[s.sleeve_id] = cres.final_state
         else:
-            sleeve_cusum_scales[s.sleeve_id] = [1.0] * len(s.returns)
+            sleeve_cusum_after[s.sleeve_id] = [1.0] * len(s.returns)
             sleeve_cusum_final[s.sleeve_id] = "normal"
 
-    # Incremental causal EWMA variance tracker for unscaled portfolio returns.
+    # Strictly causal pairwise EWMA correlations on common trading dates (Decision 0060).
+    pair_common_idx: dict[tuple[str, str], dict[date, int]] = {}
+    pair_corrs: dict[tuple[str, str], list[float | None]] = {}
+    pair_last_idx: dict[tuple[str, str], int] = {}
+    if config.risk_budgeting_method == "corr_penalized_inverse_vol" and len(sleeves) >= 2:
+        for i in range(len(sleeves)):
+            for j in range(i + 1, len(sleeves)):
+                s_a, s_b = sleeves[i], sleeves[j]
+                key = (
+                    (s_a.sleeve_id, s_b.sleeve_id)
+                    if s_a.sleeve_id < s_b.sleeve_id
+                    else (s_b.sleeve_id, s_a.sleeve_id)
+                )
+                s1, s2 = sleeve_map[key[0]], sleeve_map[key[1]]
+                common_dates = sorted(set(date_to_idx[key[0]]) & set(date_to_idx[key[1]]))
+                pair_common_idx[key] = {d: idx for idx, d in enumerate(common_dates)}
+                pair_last_idx[key] = -1
+                if len(common_dates) >= config.min_corr_periods:
+                    r1 = [s1.returns[date_to_idx[key[0]][d]] for d in common_dates]
+                    r2 = [s2.returns[date_to_idx[key[1]][d]] for d in common_dates]
+                    pair_corrs[key] = gates.ewma_correlation(
+                        r1,
+                        r2,
+                        half_life=config.ewma_corr_half_life,
+                        min_periods=config.min_corr_periods,
+                    )
+                else:
+                    pair_corrs[key] = []
+
+    # Incremental causal EWMA variance tracker for pre-vol-scale `unit_weights` returns (Bug #1).
     alpha_p = gates.ewma_alpha(half_life=config.ewma_vol_half_life)
     decay_p = 1.0 - alpha_p
     ann_factor = math.sqrt(config.periods_per_year)
@@ -520,8 +616,11 @@ def combine_sleeves(
     cur_eq = 1.0
     peak_eq = 1.0
     dd_active = False
+    dd_tier_idx = -1
     dd_threshold = config.hard_drawdown_cap_sigma * config.target_annual_vol
+    pending_dd_rebal_sids: set[str] = set()
     drifted_weights: dict[str, float] = {}
+    last_obs_idx: dict[str, int | None] = {s.sleeve_id: None for s in sleeves}
     prev_idle_cash = 0.0
 
     gross_list: list[float] = []
@@ -538,19 +637,33 @@ def combine_sleeves(
     executions: list[costs.PeriodExecution] = []
 
     for t, dt in enumerate(timeline):
-        # 1. Identify eligible sleeves using ONLY observations strictly before t.
+        # 1. Identify eligible sleeves & deterministic market closures strictly from obs < dt.
+        closed_sids: set[str] = set()
         eligible: list[tuple[SleeveSeries, int, float, float]] = []
         for s in sleeves:
-            k = date_to_idx[s.sleeve_id].get(dt)
-            if k is None or k < config.min_vol_periods:
+            k_now = date_to_idx[s.sleeve_id].get(dt)
+            if k_now is not None:
+                prev_k = k_now - 1
+            else:
+                prev_seen = last_obs_idx[s.sleeve_id]
+                if (
+                    s.calendar_id is not None
+                    and prev_seen is not None
+                    and not _calendars.is_trading_day(s.calendar_id, dt)
+                ):
+                    closed_sids.add(s.sleeve_id)
+                    prev_k = prev_seen
+                else:
+                    continue
+            if prev_k < config.min_vol_periods - 1:
                 continue
-            prev_vol = sleeve_vols[s.sleeve_id][k - 1]
+            prev_vol = sleeve_vols[s.sleeve_id][prev_k]
             if prev_vol is None:
                 continue
-            c_scale = sleeve_cusum_scales[s.sleeve_id][k]
+            c_scale = sleeve_cusum_after[s.sleeve_id][prev_k]
             if c_scale <= 0.0:
                 continue
-            eligible.append((s, k, max(config.vol_floor_annual, prev_vol), c_scale))
+            eligible.append((s, prev_k, max(config.vol_floor_annual, prev_vol), c_scale))
 
         # 2. Small-capital position cap (static risk_budget ordering, zero return peeking).
         if (
@@ -560,20 +673,56 @@ def combine_sleeves(
             eligible.sort(key=lambda item: (-item[0].risk_budget, item[0].sleeve_id))
             eligible = eligible[: config.small_capital_max_positions]
 
-        # 3. Inverse-EWMA-vol risk budgeting capped per sleeve.
-        raw_scores = {
-            s.sleeve_id: (s.risk_budget * c_scale) / prev_vol
-            for s, _, prev_vol, c_scale in eligible
-        }
+        # 3. Risk budgeting: inverse EWMA vol, or clone-invariant correlation-penalized sizing.
+        rho_map: dict[tuple[str, str], float] = {}
+        if config.risk_budgeting_method == "corr_penalized_inverse_vol":
+            elig_ids = [item[0].sleeve_id for item in eligible]
+            for i_idx, sid_a in enumerate(elig_ids):
+                for sid_b in elig_ids[i_idx + 1 :]:
+                    key = (sid_a, sid_b) if sid_a < sid_b else (sid_b, sid_a)
+                    c_idx = pair_last_idx.get(key, -1)
+                    c_series = pair_corrs.get(key, [])
+                    val = c_series[c_idx] if (0 <= c_idx < len(c_series)) else None
+                    rho_map[key] = 0.0 if val is None else float(val)
+            raw_scores: dict[str, float] = {}
+            for s, _, prev_vol, c_scale in eligible:
+                crowd = 1.0
+                for other_s, _, _, _ in eligible:
+                    if other_s.sleeve_id == s.sleeve_id:
+                        continue
+                    key = (
+                        (s.sleeve_id, other_s.sleeve_id)
+                        if s.sleeve_id < other_s.sleeve_id
+                        else (other_s.sleeve_id, s.sleeve_id)
+                    )
+                    crowd += max(0.0, rho_map.get(key, 0.0))
+                raw_scores[s.sleeve_id] = (s.risk_budget * c_scale) / (prev_vol * crowd)
+        else:
+            raw_scores = {
+                s.sleeve_id: (s.risk_budget * c_scale) / prev_vol
+                for s, _, prev_vol, c_scale in eligible
+            }
         unit_weights = _allocate_capped_weights(
             raw_scores,
             max_weight=min(1.0, config.max_single_sleeve_weight),
         )
 
-        # 4. Lagged portfolio volatility targeting.
+        # 4. Lagged portfolio volatility targeting (tracks pre-vol-scale `unit_weights`, Bug #1).
         prev_vol_map = {s.sleeve_id: prev_vol for s, _, prev_vol, _ in eligible}
         if unit_weights:
-            ex_ante_vol = sum(w * prev_vol_map[sid] for sid, w in unit_weights.items())
+            if config.risk_budgeting_method == "corr_penalized_inverse_vol":
+                u_items = list(unit_weights.items())
+                var_ex = 0.0
+                for i_idx, (si, wi) in enumerate(u_items):
+                    vi = prev_vol_map[si]
+                    var_ex += (wi * vi) * (wi * vi)
+                    for sj, wj in u_items[i_idx + 1 :]:
+                        vj = prev_vol_map[sj]
+                        key = (si, sj) if si < sj else (sj, si)
+                        var_ex += 2.0 * wi * wj * vi * vj * rho_map.get(key, 0.0)
+                ex_ante_vol = math.sqrt(max(0.0, var_ex))
+            else:
+                ex_ante_vol = sum(w * prev_vol_map[sid] for sid, w in unit_weights.items())
             if p_active_obs >= config.min_vol_periods and p_var_den > 0.0:
                 realized_vol = math.sqrt(max(0.0, p_var_num / p_var_den)) * ann_factor
                 vol_est = max(config.vol_floor_annual, realized_vol)
@@ -587,45 +736,101 @@ def combine_sleeves(
         else:
             unscaled_target = {}
 
-        # 5. Layer 1 portfolio 3.5-sigma hard drawdown cap (strictly through t-1 equity).
+        # 5. Layer 1 portfolio drawdown cap (legacy 3.5-sigma or stepped `drawdown_tiers`).
         dd_prev = 1.0 - (cur_eq / peak_eq) if peak_eq > 0.0 else 1.0
-        was_dd_active = dd_active
-        if dd_prev >= dd_threshold:
-            dd_active = True
-        elif dd_active and cur_eq >= peak_eq:
-            dd_active = False
+        if config.drawdown_tiers:
+            prev_dd_tier = dd_tier_idx
+            hit_idx = -1
+            for idx, (thr, _) in enumerate(config.drawdown_tiers):
+                if dd_prev >= thr:
+                    hit_idx = idx
+            if hit_idx > dd_tier_idx:
+                dd_tier_idx = hit_idx
+            elif dd_tier_idx >= 0 and cur_eq >= peak_eq:
+                dd_tier_idx = -1
+            dd_active = dd_tier_idx >= 0
+            dd_risk_scale = 1.0 if dd_tier_idx < 0 else config.drawdown_tiers[dd_tier_idx][1]
+            dd_just_triggered = dd_tier_idx > prev_dd_tier
+            bypass_band_for_dd = dd_just_triggered
+            if dd_tier_idx < 0:
+                pending_dd_rebal_sids.clear()
+        else:
+            was_dd_active = dd_active
+            if dd_prev >= dd_threshold:
+                dd_active = True
+            elif dd_active and cur_eq >= peak_eq:
+                dd_active = False
+            dd_risk_scale = config.hard_drawdown_risk_scale if dd_active else 1.0
+            dd_just_triggered = dd_active and not was_dd_active
+            bypass_band_for_dd = False
+            if not dd_active:
+                pending_dd_rebal_sids.clear()
 
-        if dd_active:
-            target_weights = {
-                sid: w * config.hard_drawdown_risk_scale for sid, w in unscaled_target.items()
-            }
+        if dd_risk_scale < 1.0:
+            target_weights = {sid: w * dd_risk_scale for sid, w in unscaled_target.items()}
         else:
             target_weights = dict(unscaled_target)
 
-        # 6. Rebalance cadence + no-trade band (full exits and new DD halving always bypass).
+        # 6. Rebalance cadence + no-trade band + market-closure freeze (Bug #2).
+        held_closed = {
+            sid: w for sid, w in drifted_weights.items() if sid in closed_sids and w > 1e-15
+        }
+        drifted_open = {sid: w for sid, w in drifted_weights.items() if sid not in closed_sids}
+        target_open = {
+            sid: w
+            for sid, w in target_weights.items()
+            if sid not in closed_sids and dt in date_to_idx[sid]
+        }
+        closed_gross = sum(held_closed.values())
+        open_gross_cap = max(0.0, config.max_gross_leverage - closed_gross)
+        target_open_sum = sum(target_open.values())
+        if target_open_sum > open_gross_cap + 1e-12 and target_open_sum > 0.0:
+            shrink = open_gross_cap / target_open_sum
+            target_open = {sid: w * shrink for sid, w in target_open.items()}
+
+        if dd_just_triggered and held_closed:
+            pending_dd_rebal_sids.update(held_closed)
+        reopened_dd_sids = {
+            sid
+            for sid in pending_dd_rebal_sids
+            if sid not in closed_sids and dt in date_to_idx[sid]
+        }
+        if reopened_dd_sids:
+            pending_dd_rebal_sids.difference_update(reopened_dd_sids)
+            if config.drawdown_tiers:
+                bypass_band_for_dd = True
+
         has_forced_exit = any(
-            drifted_weights.get(sid, 0.0) > 0.0 and target_weights.get(sid, 0.0) == 0.0
-            for sid in drifted_weights
+            drifted_open.get(sid, 0.0) > 0.0 and target_open.get(sid, 0.0) == 0.0
+            for sid in drifted_open
         )
-        dd_just_triggered = dd_active and not was_dd_active
         is_rebal_day = (
-            (t % config.rebalance_every_n_periods == 0) or has_forced_exit or dd_just_triggered
+            (t % config.rebalance_every_n_periods == 0)
+            or has_forced_exit
+            or dd_just_triggered
+            or bool(reopened_dd_sids)
         )
 
         if is_rebal_day:
-            new_weights = _apply_leveraged_band(
-                drifted_weights,
-                target_weights,
-                max_gross_leverage=config.max_gross_leverage,
-                band_abs=config.no_trade_band_abs,
-                full_exit_bypasses_band=config.full_exit_bypasses_band,
-            )
-            # Delisted/absent sleeves can never remain held even if full_exit_bypasses_band=False.
-            new_weights = {sid: w for sid, w in new_weights.items() if dt in date_to_idx[sid]}
+            if drifted_open or target_open:
+                eff_band = 0.0 if bypass_band_for_dd else config.no_trade_band_abs
+                new_open = _apply_leveraged_band(
+                    drifted_open,
+                    target_open,
+                    max_gross_leverage=config.max_gross_leverage,
+                    band_abs=eff_band,
+                    full_exit_bypasses_band=config.full_exit_bypasses_band,
+                )
+                # Delisted/absent open sleeves can never remain held even if bypass=False.
+                new_open = {sid: w for sid, w in new_open.items() if dt in date_to_idx[sid]}
+            else:
+                new_open = {}
+            new_weights = {**held_closed, **new_open}
         else:
-            new_weights = {
-                sid: w for sid, w in drifted_weights.items() if dt in date_to_idx[sid] and w > 1e-15
+            new_open = {
+                sid: w for sid, w in drifted_open.items() if dt in date_to_idx[sid] and w > 1e-15
             }
+            new_weights = {**held_closed, **new_open}
 
         all_sids = sorted(set(drifted_weights) | set(new_weights))
         legs: list[costs.TradeLeg] = []
@@ -643,8 +848,9 @@ def combine_sleeves(
             eff_dw = abs(dw_outer) + dw_internal
             if eff_dw > 1e-12:
                 turnover_t += eff_dw
+                s_ann = math.sqrt(sleeve_ppy_map[sid])
                 if k_now is not None and k_now >= 1 and sleeve_vols[sid][k_now - 1] is not None:
-                    est_daily_vol = float(sleeve_vols[sid][k_now - 1]) / ann_factor
+                    est_daily_vol = float(sleeve_vols[sid][k_now - 1]) / s_ann
                 else:
                     est_daily_vol = config.target_annual_vol / ann_factor
                 legs.append(
@@ -653,27 +859,32 @@ def combine_sleeves(
                         adv_usd=s_obj.adv_usd,
                         daily_vol=max(1e-4, est_daily_vol),
                         share_price_usd=s_obj.share_price_usd,
+                        cost_model_key=s_obj.cost_model_key,
                     )
                 )
 
         # 7. Realize period t risky returns, funding, and unified idle-cash return (B1 #2).
         sleeve_contrib = 0.0
         funding_contrib = 0.0
-        unscaled_contrib = 0.0
+        unit_contrib = 0.0
         for sid, w in new_weights.items():
             s_obj = sleeve_map[sid]
-            k_now = date_to_idx[sid][dt]
+            k_now = date_to_idx[sid].get(dt)
+            if k_now is None:
+                continue
             sleeve_contrib += w * s_obj.returns[k_now]
             if s_obj.funding_returns is not None:
                 funding_contrib += w * s_obj.funding_returns[k_now]
-        for sid, uw in unscaled_target.items():
+        for sid, uw in unit_weights.items():
             s_obj = sleeve_map[sid]
-            k_now = date_to_idx[sid][dt]
-            unscaled_contrib += uw * s_obj.returns[k_now]
+            k_now = date_to_idx[sid].get(dt)
+            if k_now is None:
+                continue
+            unit_contrib += uw * s_obj.returns[k_now]
             if s_obj.funding_returns is not None:
-                unscaled_contrib += uw * s_obj.funding_returns[k_now]
+                unit_contrib += uw * s_obj.funding_returns[k_now]
 
-        # Actual risky invested weight (combining outer weight and dynamic sleeve internal weight).
+        # Actual risky invested weight (market-closed holdings remain invested over closures).
         taxable_invested = 0.0
         div_weighted_sum = 0.0
         div_weight_total = 0.0
@@ -681,8 +892,10 @@ def combine_sleeves(
             s_obj = sleeve_map[sid]
             if not s_obj.is_long_only:
                 continue
-            if s_obj.internal_invested_weights is not None:
-                eff_inv = w * s_obj.internal_invested_weights[date_to_idx[sid][dt]]
+            k_now = date_to_idx[sid].get(dt)
+            k_inv = k_now if k_now is not None else last_obs_idx[sid]
+            if s_obj.internal_invested_weights is not None and k_inv is not None:
+                eff_inv = w * s_obj.internal_invested_weights[k_inv]
             else:
                 eff_inv = w
             taxable_invested += eff_inv
@@ -763,8 +976,8 @@ def combine_sleeves(
         cur_eq = max(0.0, cur_eq * (1.0 + skill_net_total_t))
         if cur_eq > peak_eq:
             peak_eq = cur_eq
-        if unscaled_target:
-            p_var_num = decay_p * p_var_num + alpha_p * (unscaled_contrib * unscaled_contrib)
+        if unit_weights:
+            p_var_num = decay_p * p_var_num + alpha_p * (unit_contrib * unit_contrib)
             p_var_den = decay_p * p_var_den + alpha_p
             p_active_obs += 1
 
@@ -772,14 +985,23 @@ def combine_sleeves(
         if denom > 1e-12:
             next_drifted: dict[str, float] = {}
             for sid, w in new_weights.items():
-                k_now = date_to_idx[sid][dt]
-                r_s = sleeve_map[sid].returns[k_now]
+                k_now = date_to_idx[sid].get(dt)
+                r_s = sleeve_map[sid].returns[k_now] if k_now is not None else 0.0
                 w_after = w * (1.0 + r_s) / denom
                 if w_after > 1e-15:
                     next_drifted[sid] = w_after
             drifted_weights = next_drifted
         else:
             drifted_weights = {}
+
+        for s in sleeves:
+            k_obs = date_to_idx[s.sleeve_id].get(dt)
+            if k_obs is not None:
+                last_obs_idx[s.sleeve_id] = k_obs
+        for key, c_map in pair_common_idx.items():
+            c_obs = c_map.get(dt)
+            if c_obs is not None:
+                pair_last_idx[key] = c_obs
 
     # B4 + R2 #1 + R4 (Decision 0045): Statistical basis (`skill_*` & `evaluation`) ALWAYS uses
     # the standard portfolio unconstrained by the `< small_capital_threshold_usd` position cap,
@@ -898,6 +1120,8 @@ class TsmomSleeveResult:
         adv_usd: float = 1_000_000_000.0,
         share_price_usd: float = 100.0,
         dividend_yield_annual: float | None = None,
+        calendar_id: str | None = None,
+        cost_model_key: str | None = None,
     ) -> SleeveSeries:
         """Convert into a `SleeveSeries` ready for `combine_sleeves`."""
         return SleeveSeries(
@@ -914,6 +1138,8 @@ class TsmomSleeveResult:
             internal_turnovers=self.turnovers,
             internal_invested_weights=self.weights,
             dividend_yield_annual=dividend_yield_annual,
+            calendar_id=calendar_id,
+            cost_model_key=cost_model_key,
         )
 
 

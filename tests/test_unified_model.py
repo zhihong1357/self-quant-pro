@@ -1126,3 +1126,410 @@ def test_compute_pbo_cscv_noise_vs_true_edge_and_duplicate_attack():
         calibration.compute_pbo_cscv([strong_arm])
     with pytest.raises(ValueError, match="偶数"):
         calibration.compute_pbo_cscv(noise_arms[:2], max_blocks=9)
+
+
+# --- Stage 0 (Decision 0060): Bug #1, Bug #2, correlation budgeting, stepped DD tiers ---
+
+
+def _calendar_dates(n: int, start: date = date(2021, 1, 1)) -> tuple[date, ...]:
+    return tuple(start + timedelta(days=i) for i in range(n))
+
+
+def test_stage0_bug1_vol_targeting_eliminates_feedback_overshoot():
+    """Bug #1 fix: realized portfolio vol converges to target_annual_vol, not sqrt(target*raw)."""
+    rng = random.Random(20261230)
+    n = 1000
+    dates = _biz_dates(n)
+    raw_ann_vol = 0.24
+    raw_daily_sd = raw_ann_vol / math.sqrt(252.0)
+    rets = tuple(rng.gauss(0.0, raw_daily_sd) for _ in range(n))
+    sleeve = model.SleeveSeries("high_vol", "track_a", "return_driver", dates, rets)
+
+    cfg = model.UnifiedModelConfig(
+        periods_per_year=252.0,
+        ewma_vol_half_life=20.0,
+        min_vol_periods=20,
+        target_annual_vol=0.12,
+        max_gross_leverage=1.0,
+        max_single_sleeve_weight=1.0,
+        no_trade_band_abs=0.0,
+        hard_drawdown_cap_sigma=10.0,
+    )
+    res = model.combine_sleeves([sleeve], config=cfg, capital_usd=50_000.0)
+
+    # Post-warmup realized vol must land near 12.0%, NOT the old buggy fixed point ~16.97%!
+    post = res.gross_returns[60:]
+    _, _, realized_vol = costs.compute_cagr_and_max_drawdown(post, periods_per_year=252.0)
+    assert 0.110 <= realized_vol <= 0.130, f"expected ~12% vol, got {realized_vol:.4f}"
+    avg_w = sum(w.get("high_vol", 0.0) for w in res.weights_history[60:]) / len(post)
+    assert 0.45 <= avg_w <= 0.56
+
+    # Multi-sleeve leveraged target (4 orthogonal 24%-vol sleeves -> unit vol ~12%, scale ~1.5x).
+    sleeves_4 = [
+        model.SleeveSeries(
+            f"orth_{i}",
+            "track_a",
+            "return_driver",
+            dates,
+            tuple(rng.gauss(0.0, raw_daily_sd) for _ in range(n)),
+        )
+        for i in range(4)
+    ]
+    cfg_lev = model.UnifiedModelConfig(
+        periods_per_year=252.0,
+        ewma_vol_half_life=20.0,
+        min_vol_periods=20,
+        target_annual_vol=0.18,
+        max_gross_leverage=2.0,
+        max_single_sleeve_weight=0.50,
+        no_trade_band_abs=0.0,
+        hard_drawdown_cap_sigma=10.0,
+    )
+    res_4 = model.combine_sleeves(sleeves_4, config=cfg_lev, capital_usd=50_000.0)
+    _, _, vol_4 = costs.compute_cagr_and_max_drawdown(
+        res_4.gross_returns[60:], periods_per_year=252.0
+    )
+    assert 0.165 <= vol_4 <= 0.195, f"expected ~18% vol, got {vol_4:.4f}"
+
+
+def test_stage0_bug2_cross_calendar_weekend_hold_delisting_and_causality():
+    """Bug #2 fix: 365d crypto + 252d NYSE holds U2 across closures with zero weekend trades."""
+    from sqp.research import calendar
+
+    rng = random.Random(20261231)
+    cal_dates = _calendar_dates(220, start=date(2022, 1, 1))
+    nyse_dates = tuple(d for d in cal_dates if calendar.is_trading_day("nyse_trading_days", d))
+    rf_map = {d: 0.04 / 365.0 for d in cal_dates}
+
+    u1_rets = tuple(0.0005 + rng.gauss(0.0, 0.008) for _ in cal_dates)
+    u2_rets = tuple(0.0004 + rng.gauss(0.0, 0.008) for _ in nyse_dates)
+
+    u1 = model.SleeveSeries(
+        "u1_crypto",
+        "track_a",
+        "return_driver",
+        cal_dates,
+        u1_rets,
+        is_long_only=False,
+        calendar_id="crypto_utc_daily",
+        cost_model_key="u1_crypto",
+    )
+    u2 = model.SleeveSeries(
+        "u2_ucits",
+        "track_s",
+        "return_driver",
+        nyse_dates,
+        u2_rets,
+        is_long_only=True,
+        dividend_yield_annual=0.015,
+        calendar_id="nyse_trading_days",
+        cost_model_key="u2_ucits",
+    )
+    cfg = model.UnifiedModelConfig(
+        periods_per_year=365.0,
+        min_vol_periods=20,
+        max_single_sleeve_weight=0.60,
+        no_trade_band_abs=0.04,
+        rebalance_every_n_periods=1,
+    )
+    res = model.combine_sleeves(
+        [u1, u2], config=cfg, capital_usd=50_000.0, risk_free_returns=rf_map
+    )
+
+    closed_days_checked = 0
+    for dt, w_map, ex in zip(res.dates, res.weights_history, res.executions, strict=True):
+        if dt < date(2022, 2, 15):
+            continue
+        if not calendar.is_trading_day("nyse_trading_days", dt):
+            closed_days_checked += 1
+            # U2 stays held over weekends/NYSE holidays (NOT liquidated to 0!).
+            assert w_map.get("u2_ucits", 0.0) > 0.15, f"U2 wrongly dropped on {dt}"
+            # Zero trade legs emitted for market-closed U2.
+            assert all(leg.cost_model_key != "u2_ucits" for leg in ex.legs)
+            # U2 capital stays invested (NOT counted as fake idle cash!).
+            assert math.isclose(ex.invested_weight, w_map["u2_ucits"], abs_tol=1e-12)
+            assert math.isclose(ex.idle_cash_weight, 1.0 - w_map["u2_ucits"], abs_tol=1e-12)
+    assert (
+        closed_days_checked >= 45
+    )  # weekends + Presidents' Day + Good Friday + Memorial Day + Jul 4
+
+    ann_turnover = (sum(res.turnovers[45:]) / len(res.turnovers[45:])) * 365.0
+    assert ann_turnover < 5.0, f"phantom weekend turnover not eliminated: {ann_turnover:.2f}x/yr"
+
+    # Genuine delisting on an open NYSE trading day STILL force-exits U2 to 0.0!
+    delist_cut_idx = 60
+    u2_delisted = model.SleeveSeries(
+        "u2_ucits",
+        "track_s",
+        "return_driver",
+        nyse_dates[:delist_cut_idx],
+        u2_rets[:delist_cut_idx],
+        is_long_only=True,
+        calendar_id="nyse_trading_days",
+        cost_model_key="u2_ucits",
+    )
+    delist_day = nyse_dates[delist_cut_idx]
+    res_delist = model.combine_sleeves(
+        [u1, u2_delisted], config=cfg, capital_usd=50_000.0, risk_free_returns=rf_map
+    )
+    delist_pos = res_delist.dates.index(delist_day)
+    assert res_delist.weights_history[delist_pos - 1].get("u2_ucits", 0.0) > 0.10
+    assert res_delist.weights_history[delist_pos].get("u2_ucits", 0.0) == 0.0
+
+    # Strict causality under mixed calendars: mutating/truncating future data after `cut` leaves
+    # weights[<= cut] and returns[< cut] bit-for-bit identical!
+    cut_day = date(2022, 5, 14)  # Saturday (tests causality right on a market closure!)
+    cut_pos = res.dates.index(cut_day)
+    u1_mut_rets = list(u1_rets)
+    for i, d in enumerate(cal_dates):
+        if d >= cut_day:
+            u1_mut_rets[i] = -0.25 if i % 2 == 0 else 0.30
+    u2_trunc_dates = tuple(d for d in nyse_dates if d < cut_day)
+    u2_trunc_rets = u2_rets[: len(u2_trunc_dates)]
+    res_mut = model.combine_sleeves(
+        [
+            model.SleeveSeries(
+                "u1_crypto",
+                "track_a",
+                "return_driver",
+                cal_dates,
+                tuple(u1_mut_rets),
+                is_long_only=False,
+                calendar_id="crypto_utc_daily",
+                cost_model_key="u1_crypto",
+            ),
+            model.SleeveSeries(
+                "u2_ucits",
+                "track_s",
+                "return_driver",
+                u2_trunc_dates,
+                u2_trunc_rets,
+                is_long_only=True,
+                dividend_yield_annual=0.015,
+                calendar_id="nyse_trading_days",
+                cost_model_key="u2_ucits",
+            ),
+        ],
+        config=cfg,
+        capital_usd=50_000.0,
+        risk_free_returns=rf_map,
+    )
+    for t in range(cut_pos + 1):
+        assert res.weights_history[t] == res_mut.weights_history[t], f"lookahead at t={t}"
+    for t in range(cut_pos):
+        assert res.gross_returns[t] == res_mut.gross_returns[t]
+        assert res.skill_excess_returns[t] == res_mut.skill_excess_returns[t]
+
+
+def test_stage0_corr_penalized_inverse_vol_clone_invariance_and_causality():
+    """Correlation-penalized sizing neutralizes duplicate sleeves and preserves causality."""
+    rng = random.Random(20270101)
+    n = 260
+    dates = _biz_dates(n)
+    rf_map = {d: 0.04 / 252.0 for d in dates}
+    sd = 0.16 / math.sqrt(252.0)
+
+    r_orth = [0.0003 + rng.gauss(0.0, sd) for _ in range(n)]
+    r_base = [0.0003 + rng.gauss(0.0, sd) for _ in range(n)]
+    # Near-clone of r_base (rho ~= 0.99) + negatively correlated crisis hedge (rho ~= -0.90).
+    r_clone = [x + rng.gauss(0.0, sd * 0.05) for x in r_base]
+    r_hedge = [-x + rng.gauss(0.0, sd * 0.20) for x in r_orth]
+
+    sleeves = [
+        model.SleeveSeries("orth_a", "track_a", "return_driver", dates, tuple(r_orth)),
+        model.SleeveSeries("dup_b1", "track_a", "return_driver", dates, tuple(r_base)),
+        model.SleeveSeries("dup_b2", "track_a", "return_driver", dates, tuple(r_clone)),
+    ]
+    cfg_plain = model.UnifiedModelConfig(
+        min_vol_periods=20,
+        max_single_sleeve_weight=0.80,
+        no_trade_band_abs=0.0,
+        risk_budgeting_method="inverse_ewma_vol",
+    )
+    cfg_corr = model.UnifiedModelConfig(
+        min_vol_periods=20,
+        max_single_sleeve_weight=0.80,
+        no_trade_band_abs=0.0,
+        risk_budgeting_method="corr_penalized_inverse_vol",
+        ewma_corr_half_life=30.0,
+        min_corr_periods=20,
+    )
+    res_plain = model.combine_sleeves(
+        sleeves, config=cfg_plain, capital_usd=50_000.0, risk_free_returns=rf_map
+    )
+    res_corr = model.combine_sleeves(
+        sleeves, config=cfg_corr, capital_usd=50_000.0, risk_free_returns=rf_map
+    )
+
+    w_p = res_plain.weights_history[-1]
+    w_c = res_corr.weights_history[-1]
+    share_orth_plain = w_p["orth_a"] / sum(w_p.values())
+    share_orth_corr = w_c["orth_a"] / sum(w_c.values())
+    share_dups_corr = (w_c["dup_b1"] + w_c["dup_b2"]) / sum(w_c.values())
+    # Plain inverse-vol gives orth_a ~33%, dups ~67%; corr-penalized restores ~50% vs ~50%!
+    assert share_orth_plain < 0.40
+    assert abs(share_orth_corr - 0.50) < 0.06
+    assert abs(share_dups_corr - 0.50) < 0.06
+
+    # Negatively correlated hedge is NEVER penalized by positive-correlation crowding.
+    res_hedge = model.combine_sleeves(
+        [
+            model.SleeveSeries("orth_a", "track_a", "return_driver", dates, tuple(r_orth)),
+            model.SleeveSeries("neg_hedge", "track_a", "crisis_hedge", dates, tuple(r_hedge)),
+        ],
+        config=cfg_corr,
+        capital_usd=50_000.0,
+        risk_free_returns=rf_map,
+    )
+    w_h = res_hedge.weights_history[-1]
+    assert w_h["neg_hedge"] > 0.35 * sum(w_h.values())
+
+    # Strict causality: mutating future returns at >= cut leaves weights[<= cut] identical!
+    cut = 140
+    r_mut = list(r_base)
+    for t in range(cut, n):
+        r_mut[t] = -0.20 if t % 2 == 0 else 0.25
+    res_mut = model.combine_sleeves(
+        [
+            sleeves[0],
+            model.SleeveSeries("dup_b1", "track_a", "return_driver", dates, tuple(r_mut)),
+            sleeves[2],
+        ],
+        config=cfg_corr,
+        capital_usd=50_000.0,
+        risk_free_returns=rf_map,
+    )
+    for t in range(cut + 1):
+        assert res_corr.weights_history[t] == res_mut.weights_history[t]
+
+    # Capital invariance (B4) and S2 skill_basis_key rejection across budgeting methods.
+    res_corr_small = model.combine_sleeves(
+        sleeves, config=cfg_corr, capital_usd=1_500.0, risk_free_returns=rf_map
+    )
+    assert res_corr_small.skill_excess_returns == res_corr.skill_excess_returns
+    assert res_corr_small.evaluation == res_corr.evaluation
+    with pytest.raises(ValueError, match="不一致"):
+        model.evaluate_signal_admission(
+            model.AdmissionSpec(
+                "H-0091", "u1.corr-check", "return_driver", "marginal_contribution"
+            ),
+            existing_family_roles={},
+            baseline_result=res_plain,
+            augmented_result=res_corr,
+        )
+
+
+def test_stage0_stepped_drawdown_tiers_band_bypass_recovery_and_weekend_reopen():
+    """Stepped drawdown_tiers escalate strictly causally, bypass bands, and reset at new peak."""
+    from sqp.research import calendar
+
+    # Validation fails closed on malformed tiers.
+    for bad_tiers in (
+        ((0.20, 0.70), (0.15, 0.40)),  # non-ascending thresholds
+        ((0.15, 0.50), (0.22, 0.60)),  # non-descending scales
+        ((0.0, 0.70),),  # zero threshold
+        ((0.15, 1.0),),  # scale >= 1.0
+        ((1.0, 0.50),),  # threshold >= 1.0
+    ):
+        with pytest.raises(ValueError):
+            model.UnifiedModelConfig(drawdown_tiers=bad_tiers)
+
+    n = 150
+    dates = _biz_dates(n)
+    # Warmup 25 days flat-ish low vol so weight is ~1.0, then lose ~17% (tier 1 -> 0.70x),
+    # then lose further past 22% (tier 2 -> 0.40x), then rally back to a new equity peak.
+    rets: list[float] = []
+    for i in range(n):
+        if i < 25:
+            rets.append(0.002 if i % 2 == 0 else -0.001)
+        elif i < 36:
+            rets.append(-0.017)  # ~17% drop -> trips 15% tier
+        elif i < 46:
+            rets.append(-0.016)  # deeper past 22% -> trips 22% tier
+        elif i < 55:
+            rets.append(0.005)  # partial bounce, still below peak -> stays ratcheted
+        else:
+            rets.append(0.008)  # full recovery past peak -> resets to 1.0x
+
+    sleeve = model.SleeveSeries("s", "track_s", "return_driver", dates, tuple(rets))
+    cfg = model.UnifiedModelConfig(
+        min_vol_periods=20,
+        target_annual_vol=0.25,
+        max_gross_leverage=1.0,
+        max_single_sleeve_weight=1.0,
+        no_trade_band_abs=0.05,
+        rebalance_every_n_periods=5,
+        drawdown_tiers=((0.15, 0.70), (0.22, 0.40)),
+    )
+    res = model.combine_sleeves([sleeve], config=cfg, capital_usd=50_000.0)
+    assert any(res.drawdown_cap_active), "stepped drawdown tiers never activated"
+    first_active = res.drawdown_cap_active.index(True)
+    # Tier 1 triggered immediately, cutting weight despite no_trade_band_abs=0.05 & 5-day cadence!
+    assert (
+        res.weights_history[first_active]["s"] < res.weights_history[first_active - 1]["s"] * 0.80
+    )
+    # Tier 2 cuts even deeper than Tier 1!
+    min_w_during_dd = min(w["s"] for w in res.weights_history[first_active:60])
+    assert min_w_during_dd < res.weights_history[first_active]["s"] * 0.75
+    # After full equity recovery, drawdown_cap_active resets to False!
+    assert res.drawdown_cap_active[-1] is False
+
+    # Weekend crypto crash triggers tier while NYSE is closed -> NYSE immediately cuts on Monday!
+    cal_dates = _calendar_dates(90, start=date(2022, 1, 1))
+    nyse_dates = tuple(d for d in cal_dates if calendar.is_trading_day("nyse_trading_days", d))
+    # Pick a Saturday strictly after t=40 (so U2 has >20 NYSE days and entered at t=40) where
+    # Monday is NOT a cadence day (mon_idx % 10 != 0).
+    sat_idx = next(
+        i for i, d in enumerate(cal_dates) if i >= 41 and d.weekday() == 5 and (i + 2) % 10 != 0
+    )
+    u1_rets = [0.001 if i % 2 == 0 else -0.0005 for i in range(len(cal_dates))]
+    u1_rets[sat_idx] = -0.35  # Saturday crash trips 10% tier on Sunday!
+    u2_rets = [0.001 if i % 2 == 0 else -0.0005 for i in range(len(nyse_dates))]
+
+    res_wknd = model.combine_sleeves(
+        [
+            model.SleeveSeries(
+                "u1",
+                "track_a",
+                "return_driver",
+                cal_dates,
+                tuple(u1_rets),
+                is_long_only=False,
+                calendar_id="crypto_utc_daily",
+                cost_model_key="u1",
+            ),
+            model.SleeveSeries(
+                "u2",
+                "track_s",
+                "return_driver",
+                nyse_dates,
+                tuple(u2_rets),
+                is_long_only=True,
+                calendar_id="nyse_trading_days",
+                cost_model_key="u2",
+            ),
+        ],
+        config=model.UnifiedModelConfig(
+            periods_per_year=365.0,
+            min_vol_periods=20,
+            target_annual_vol=0.20,
+            max_single_sleeve_weight=0.60,
+            no_trade_band_abs=0.04,
+            rebalance_every_n_periods=10,  # Monday is off-cadence
+            drawdown_tiers=((0.10, 0.50),),
+        ),
+        capital_usd=50_000.0,
+    )
+    sun_idx = sat_idx + 1
+    mon_idx = next(
+        i
+        for i in range(sun_idx + 1, len(cal_dates))
+        if calendar.is_trading_day("nyse_trading_days", cal_dates[i])
+    )
+    assert mon_idx % 10 != 0
+    assert res_wknd.drawdown_cap_active[sun_idx] is True
+    assert res_wknd.weights_history[sun_idx]["u2"] > 0.20
+    # Zero U2 trade legs on Sunday while NYSE is closed, then immediate cut on off-cadence Monday!
+    assert all(leg.cost_model_key != "u2" for leg in res_wknd.executions[sun_idx].legs)
+    assert any(leg.cost_model_key == "u2" for leg in res_wknd.executions[mon_idx].legs)
+    assert res_wknd.weights_history[mon_idx]["u2"] < res_wknd.weights_history[sun_idx]["u2"] * 0.70

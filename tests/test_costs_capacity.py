@@ -525,3 +525,162 @@ def test_tbill_direct_rebalance_charges_commission_and_spread_including_full_exi
     assert sum(sim_3k.exec_cost_returns) > 0.025
     assert sum(sim_10k.exec_cost_returns) > 0.007
     assert sum(sim_3k.exec_cost_returns) > sum(sim_10k.exec_cost_returns)
+
+
+def test_ireland_ucits_lse_cost_model_commission_and_split_tax_rates():
+    """Decision 0060: Ireland UCITS LSE 5 bps / $1.70 min + 15% equity WHT / 0% T-bill WHT."""
+    ucits = costs.EtfCostModel.ibkr_lse_ireland_ucits()
+    assert ucits.commission_plan == "ibkr_lse_ucits_tiered"
+    assert ucits.dividend_withholding_tax_rate == 0.15
+    assert ucits.idle_cash_tax_rate == 0.0
+    assert ucits.min_commission_usd == 1.70
+    assert ucits.commission_bps == 5.0
+
+    # Small leg ($500) hits $1.70 floor + 0.45 bps pass-through + 2 bps spread + impact.
+    c_small, _, _ = ucits.leg_cost_usd(500.0, daily_vol=0.01, adv_usd=50_000_000.0)
+    exp_small_comm = 1.70 + 500.0 * 0.45e-4
+    exp_small_mkt = 500.0 * (2.0e-4 + 0.15 * 0.01 * math.sqrt(500.0 / 50_000_000.0))
+    assert math.isclose(c_small, exp_small_comm + exp_small_mkt, rel_tol=1e-12)
+
+    # Large leg ($50,000) switches to proportional 5 bps ($25 > $1.70) + pass-through.
+    c_large, _, _ = ucits.leg_cost_usd(50_000.0, daily_vol=0.01, adv_usd=50_000_000.0)
+    exp_large_comm = 50_000.0 * (5.0e-4 + 0.45e-4)
+    exp_large_mkt = 50_000.0 * (2.0e-4 + 0.15 * 0.01 * math.sqrt(50_000.0 / 50_000_000.0))
+    assert math.isclose(c_large, exp_large_comm + exp_large_mkt, rel_tol=1e-12)
+
+    # Equity holding drag uses 15% WHT, while Ireland UCITS T-bill ETF idle cash pays 0% WHT!
+    rf_daily = 0.04 / 252.0
+    assert math.isclose(ucits.holding_drag_per_period(252.0), 0.014 * 0.15 / 252.0, rel_tol=1e-12)
+    carry_ie, _ = ucits.idle_cash_period_effect(
+        capital_usd=20_000.0,
+        idle_cash_weight=0.50,
+        prev_idle_cash_weight=0.50,
+        risk_free_return=rf_daily,
+        periods_per_year=252.0,
+    )
+    assert math.isclose(carry_ie, 0.50 * (0.04 - 0.0007) / 252.0, rel_tol=1e-12)
+
+    us_tbill = costs.EtfCostModel.ibkr_pro_tiered(
+        dividend_withholding_tax_rate=0.30, idle_cash_model="tbill_etf"
+    )
+    carry_us, _ = us_tbill.idle_cash_period_effect(
+        capital_usd=20_000.0,
+        idle_cash_weight=0.50,
+        prev_idle_cash_weight=0.50,
+        risk_free_return=rf_daily,
+        periods_per_year=252.0,
+    )
+    assert carry_ie > carry_us * 1.40
+
+
+def test_crypto_cost_model_optional_yield_bearing_collateral():
+    """Default CryptoCostModel yields 0%; opting into yield_collateral accrues net spread carry."""
+    base = costs.CryptoCostModel()
+    assert base.idle_cash_model == "none"
+    assert base.idle_cash_period_effect(
+        capital_usd=10_000.0,
+        idle_cash_weight=0.80,
+        prev_idle_cash_weight=0.80,
+        risk_free_return=0.04 / 365.0,
+        periods_per_year=365.0,
+    ) == (0.0, 0.0)
+
+    yielding = costs.CryptoCostModel(
+        use_maker=True,
+        collateral_yield_fraction=0.80,
+        collateral_yield_spread_annual=0.005,
+    )
+    assert yielding.idle_cash_model == "yield_collateral"
+    carry, exec_c = yielding.idle_cash_period_effect(
+        capital_usd=10_000.0,
+        idle_cash_weight=0.75,
+        prev_idle_cash_weight=0.75,
+        risk_free_return=0.04 / 365.0,
+        periods_per_year=365.0,
+    )
+    assert exec_c == 0.0
+    assert math.isclose(carry, 0.75 * 0.80 * (0.04 - 0.005) / 365.0, rel_tol=1e-12)
+
+    with pytest.raises(ValueError, match="collateral_yield_fraction"):
+        costs.CryptoCostModel(collateral_yield_fraction=1.2)
+
+
+def test_mixed_cost_model_heterogeneous_u1_u2_routing_and_capacity_curve():
+    """MixedCostModel prices U1 crypto legs and U2 UCITS legs by key and fails closed on unknown."""
+    u1_m = costs.CryptoCostModel(use_maker=True, half_spread_bps=1.0, impact_coeff=0.10)
+    u2_m = costs.EtfCostModel.ibkr_lse_ireland_ucits(idle_cash_model="tbill_etf")
+    mixed = costs.MixedCostModel.from_models(
+        {"u1_crypto": u1_m, "u2_ucits": u2_m},
+        default_key="u1_crypto",
+        cash_model_key="u2_ucits",
+        holding_model_key="u2_ucits",
+    )
+    assert mixed.name == "mixed(u1_crypto+u2_ucits)"
+    assert mixed.idle_cash_model == "tbill_etf"
+    assert mixed.dividend_withholding_tax_rate == 0.15
+
+    rng = random.Random(20261230)
+    n = 120
+    execs = [
+        costs.PeriodExecution(
+            gross_return=0.0008 + rng.gauss(0.0, 0.004),
+            invested_weight=0.40,
+            idle_cash_weight=0.60,
+            risk_free_return=0.04 / 365.0,
+            legs=(
+                (
+                    costs.TradeLeg(
+                        0.10, adv_usd=20_000_000.0, daily_vol=0.03, cost_model_key="u1_crypto"
+                    ),
+                    costs.TradeLeg(
+                        0.10, adv_usd=100_000_000.0, daily_vol=0.01, cost_model_key="u2_ucits"
+                    ),
+                )
+                if i % 7 == 0
+                else ()
+            ),
+        )
+        for i in range(n)
+    ]
+
+    sim = costs.simulate_cost_adjusted_returns(
+        execs, mixed, capital_usd=20_000.0, periods_per_year=365.0
+    )
+    # Check period 0 exact leg cost = u1_m($2,000) + u2_m($2,000) + u2_m idle-cash entry cost!
+    c_u1, _, _ = u1_m.leg_cost_usd(2_000.0, daily_vol=0.03, adv_usd=20_000_000.0)
+    c_u2, _, _ = u2_m.leg_cost_usd(2_000.0, daily_vol=0.01, adv_usd=100_000_000.0)
+    _, idle_e0 = u2_m.idle_cash_period_effect(
+        capital_usd=20_000.0,
+        idle_cash_weight=0.60,
+        prev_idle_cash_weight=0.0,
+        risk_free_return=0.04 / 365.0,
+        periods_per_year=365.0,
+    )
+    assert math.isclose(sim.exec_cost_returns[0], (c_u1 + c_u2) / 20_000.0 + idle_e0, rel_tol=1e-12)
+
+    curve = costs.build_capacity_curve(
+        execs,
+        mixed,
+        periods_per_year=365.0,
+        capital_grid_usd=(3_000.0, 20_000.0, 100_000.0),
+        label="U1+U2 Mixed",
+    )
+    assert len(curve.points) == 3
+    assert curve.cost_model_name == "mixed(u1_crypto+u2_ucits)"
+
+    # Unknown cost_model_key fails closed!
+    bad_execs = [
+        costs.PeriodExecution(
+            gross_return=0.001,
+            invested_weight=0.5,
+            idle_cash_weight=0.5,
+            legs=(
+                costs.TradeLeg(0.1, adv_usd=1e7, daily_vol=0.01, cost_model_key="unknown_venue"),
+            ),
+        )
+        for _ in range(4)
+    ]
+    with pytest.raises(ValueError, match="未知的成本模型键"):
+        costs.simulate_cost_adjusted_returns(
+            bad_execs, mixed, capital_usd=10_000.0, periods_per_year=365.0
+        )

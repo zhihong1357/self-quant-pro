@@ -437,3 +437,273 @@ def test_results_are_rounded_to_ten_digits():
     # A sum that should be 0 can come out as 1e-17 on one machine and 0 on another.
     assert engine.rounded(1.1102230246251565e-16) == 0.0
     assert engine.rounded(-3e-13) == 0.0
+
+
+# --- Stage 0 (Decision 0060): EWMA vol, rank hysteresis, beta neutrality, liquidation stress ---
+
+
+def test_ewma_volatility_table_matches_gates_and_is_strictly_causal():
+    import random
+
+    from sqp.research import gates
+
+    rng = random.Random(20261230)
+    closes = [100.0]
+    for _ in range(80):
+        closes.append(closes[-1] * (1.0 + rng.gauss(0.0, 0.015)))
+    rets = [closes[i] / closes[i - 1] - 1.0 for i in range(1, len(closes))]
+    expected_vols = gates.ewma_volatility(
+        rets, half_life=24.0, periods_per_year=8760.0, min_periods=12
+    )
+
+    k = klines({"A": [(i, c) for i, c in enumerate(closes)]})
+    query_times = [at(10), at(20), at(50), at(80)]
+    vt = engine.ewma_volatility_table(
+        k, query_times, half_life_bars=24.0, min_bars=12, periods_per_year=8760.0
+    )
+    by_t = {r["time"]: (r["vol"], r["knowable_time"]) for r in vt.to_dicts()}
+    assert at(10) not in by_t  # only 10 returns < min_bars=12
+    assert by_t[at(20)][0] == pytest.approx(expected_vols[19], rel=1e-10)
+    assert by_t[at(50)][0] == pytest.approx(expected_vols[49], rel=1e-10)
+    assert by_t[at(80)][0] == pytest.approx(expected_vols[79], rel=1e-10)
+    assert all(kt <= t for t, (_, kt) in by_t.items())
+
+    # Causality: mutating closes after hour 50 MUST NOT change vol at <= hour 50!
+    closes_mut = list(closes)
+    for i in range(51, len(closes_mut)):
+        closes_mut[i] = closes_mut[i - 1] * (1.30 if i % 2 == 0 else 0.75)
+    vt_mut = engine.ewma_volatility_table(
+        klines({"A": [(i, c) for i, c in enumerate(closes_mut)]}),
+        query_times,
+        half_life_bars=24.0,
+        min_bars=12,
+        periods_per_year=8760.0,
+    )
+    by_t_mut = {r["time"]: r["vol"] for r in vt_mut.to_dicts()}
+    assert by_t_mut[at(20)] == pytest.approx(by_t[at(20)][0], rel=1e-12)
+    assert by_t_mut[at(50)] == pytest.approx(by_t[at(50)][0], rel=1e-12)
+    assert by_t_mut[at(80)] > by_t[at(80)][0] * 3.0
+
+
+def test_rank_buffer_weights_hysteresis_inverse_vol_max_names_and_causality():
+    syms = [f"S{i:02d}" for i in range(20)]
+    t0, t1 = at(0), at(24)
+
+    # At t0, S00..S02 are top 3 longs (lowest signal), S17..S19 are top 3 shorts.
+    # At t1, S02 slips from rank 2 (15%) to rank 4 (25%, still inside exit_frac=0.35),
+    # while S03 rises to rank 2. Hysteresis keeps S02 rather than churning it out!
+    vals_t0 = [float(i) for i in range(20)]
+    vals_t1 = [float(i) for i in range(20)]
+    vals_t1[2] = 4.5  # S02 slips to rank 4
+    vals_t1[3] = 2.5  # S03 moves into rank 2
+    vals_t1[4] = 3.5
+
+    sig = pl.DataFrame(
+        {
+            "symbol": syms + syms,
+            "time": [t0] * 20 + [t1] * 20,
+            "value": vals_t0 + vals_t1,
+            "knowable_time": [t0] * 20 + [t1] * 20,
+        }
+    )
+    trad = pl.DataFrame({"symbol": syms + syms, "time": [t0] * 20 + [t1] * 20, "fresh": True})
+    vol = pl.DataFrame(
+        {
+            "symbol": syms + syms,
+            "time": [t0] * 20 + [t1] * 20,
+            "vol": ([0.20 if i == 0 else 0.80 for i in range(20)]) * 2,
+            "knowable_time": [t0] * 20 + [t1] * 20,
+        }
+    )
+
+    w_sharp = engine.rank_buffer_weights(
+        sig, trad, long="low", enter_frac=0.15, exit_frac=0.15, min_names=10
+    )
+    w_buf = engine.rank_buffer_weights(
+        sig,
+        trad,
+        long="low",
+        enter_frac=0.15,
+        exit_frac=0.35,
+        min_names=10,
+        volatility=vol,
+        vol_floor=0.10,
+        gross_exposure=2.0,
+    )
+    # Sharp cutoff drops S02 at t1; hysteresis retains S02!
+    sharp_t1 = set(w_sharp.filter(pl.col("time") == t1)["symbol"].to_list())
+    buf_t1_rows = w_buf.filter(pl.col("time") == t1).to_dicts()
+    buf_t1 = {r["symbol"]: r["weight"] for r in buf_t1_rows}
+    assert "S02" not in sharp_t1
+    assert "S02" in buf_t1 and buf_t1["S02"] > 0.0
+
+    # Exact dollar neutrality, gross exposure = 2.0, and inverse-vol ratio 4:1 (0.80/0.20).
+    assert sum(buf_t1.values()) == pytest.approx(0.0, abs=1e-12)
+    assert sum(abs(v) for v in buf_t1.values()) == pytest.approx(2.0, abs=1e-12)
+    assert buf_t1["S00"] / buf_t1["S01"] == pytest.approx(0.80 / 0.20, rel=1e-10)
+
+    # Small-capital max_names_per_side cap keeps <= 2 names per side and matches gross.
+    w_cap = engine.rank_buffer_weights(
+        sig,
+        trad,
+        long="low",
+        enter_frac=0.25,
+        exit_frac=0.40,
+        min_names=10,
+        max_names_per_side=2,
+        max_single_weight=0.20,
+        gross_exposure=1.0,
+    )
+    for t in (t0, t1):
+        wt = w_cap.filter(pl.col("time") == t)
+        assert wt.filter(pl.col("weight") > 0).height <= 2
+        assert wt.filter(pl.col("weight") < 0).height <= 2
+        assert wt["weight"].sum() == pytest.approx(0.0, abs=1e-12)
+        assert wt["weight"].abs().max() <= 0.20 + 1e-12
+
+    # All-equal signal values still produce strictly disjoint long & short legs.
+    tied = sig.filter(pl.col("time") == t0).with_columns(value=pl.lit(1.0))
+    w_tied = engine.rank_buffer_weights(
+        tied, trad.filter(pl.col("time") == t0), long="low", enter_frac=0.20, exit_frac=0.40
+    )
+    assert w_tied.height == 8
+    assert w_tied["weight"].sum() == pytest.approx(0.0, abs=1e-12)
+
+    # Future knowable_time in volatility fails closed!
+    bad_vol = vol.with_columns(knowable_time=pl.col("time") + H)
+    with pytest.raises(ValueError, match="前视"):
+        engine.rank_buffer_weights(sig, trad, long="low", volatility=bad_vol)
+
+
+def test_beta_neutralize_weights_exact_neutrality_cap_and_causality():
+    import random
+
+    rng = random.Random(20270202)
+    n_bars = 120
+    btc_rets = [rng.gauss(0.0, 0.015) for _ in range(n_bars)]
+    # Construct 6 alts with clear overlapping betas (longs avg ~1.8, shorts avg ~0.9).
+    target_betas = {
+        "L0": 2.4,
+        "L1": 1.8,
+        "L2": 1.2,
+        "S0": 1.6,
+        "S1": 0.8,
+        "S2": 0.4,
+    }
+    bars_dict: dict[str, list[tuple[int, float]]] = {}
+    btc_px = 100.0
+    btc_series = [(0, btc_px)]
+    for h, r in enumerate(btc_rets, start=1):
+        btc_px *= 1.0 + r
+        btc_series.append((h, btc_px))
+    bars_dict["BTCUSDT"] = btc_series
+
+    for sym, beta in target_betas.items():
+        px = 10.0
+        series = [(0, px)]
+        for h, br in enumerate(btc_rets, start=1):
+            r = beta * br + rng.gauss(0.0, 0.002)
+            px *= 1.0 + r
+            series.append((h, px))
+        bars_dict[sym] = series
+
+    k = klines(bars_dict)
+    t_reb = at(100)
+    raw_w = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "L2", "S0", "S1", "S2"],
+            "time": [t_reb] * 6,
+            "weight": [1 / 6, 1 / 6, 1 / 6, -1 / 6, -1 / 6, -1 / 6],
+        }
+    )
+    bn = engine.beta_neutralize_weights(
+        raw_w, k, benchmark_symbol="BTCUSDT", lookback_bars=80, min_bars=30
+    )
+    w_map = dict(zip(bn["symbol"], bn["weight"], strict=True))
+    # Exact dollar neutrality, exact gross exposure = 1.0, and same sign for every leg!
+    assert sum(w_map.values()) == pytest.approx(0.0, abs=1e-12)
+    assert sum(abs(v) for v in w_map.values()) == pytest.approx(1.0, abs=1e-12)
+    assert all(w_map[s] > 0 for s in ("L0", "L1", "L2"))
+    assert all(w_map[s] < 0 for s in ("S0", "S1", "S2"))
+    # Net true BTC beta slashed from ~+0.45 down to near zero (< 0.03 residual estimation noise)!
+    raw_net_beta = sum((1 / 6) * target_betas[s] for s in ("L0", "L1", "L2")) - sum(
+        (1 / 6) * target_betas[s] for s in ("S0", "S1", "S2")
+    )
+    adj_net_beta = sum(w * target_betas[s] for s, w in w_map.items())
+    assert abs(raw_net_beta) > 0.40
+    assert abs(adj_net_beta) < 0.03
+
+    # max_single_weight cap is respected cleanly.
+    bn_cap = engine.beta_neutralize_weights(
+        raw_w, k, benchmark_symbol="BTCUSDT", lookback_bars=80, min_bars=30, max_single_weight=0.28
+    )
+    assert bn_cap["weight"].abs().max() <= 0.28 + 1e-10
+    assert bn_cap["weight"].sum() == pytest.approx(0.0, abs=1e-12)
+
+    # Strict causality: mutating future klines after t_reb leaves weights bit-for-bit identical!
+    bars_mut = {
+        s: [(h, p * (2.5 if h > 100 and s == "L0" else 1.0)) for h, p in items]
+        for s, items in bars_dict.items()
+    }
+    bn_mut = engine.beta_neutralize_weights(
+        raw_w, klines(bars_mut), benchmark_symbol="BTCUSDT", lookback_bars=80, min_bars=30
+    )
+    assert bn_mut.equals(bn)
+
+    # One-sided weights fail closed.
+    with pytest.raises(ValueError, match="多头和空头"):
+        engine.beta_neutralize_weights(raw_w.filter(pl.col("weight") > 0), k)
+
+
+def test_hourly_liquidation_stress_catches_intraday_wicks_and_gap_shocks():
+    # Flat period closes (+0%), but hour 3 has a violent adverse wick: L drops -35%, S spikes +35%!
+    rows = []
+    for h in range(7):
+        if h == 3:
+            rows.append(("L", at(h), 100.0, 65.0, 100.0))  # high, low, close
+            rows.append(("S", at(h), 135.0, 100.0, 100.0))
+        else:
+            rows.append(("L", at(h), 101.0, 99.0, 100.0))
+            rows.append(("S", at(h), 101.0, 99.0, 100.0))
+    ohlc = pl.DataFrame(
+        rows, schema=["symbol", "knowable_time", "high", "low", "close"], orient="row"
+    )
+    wts = pl.DataFrame({"symbol": ["L", "S"], "time": [at(0), at(0)], "weight": [0.5, -0.5]})
+    times = [at(0), at(6)]
+
+    # 1.0x leverage survives the -35%/+35% wick with 0.65 equity vs 0.05 MMR (~13x buffer).
+    res_1x = engine.hourly_liquidation_stress(
+        wts, ohlc, times=times, leverage_multiplier=1.0, maintenance_margin_rate=0.05
+    )
+    assert res_1x.passed is True
+    assert res_1x.liquidation_events == 0
+    assert res_1x.hours_checked == 6
+    assert res_1x.worst_bar_time == at(3)
+    assert res_1x.worst_hourly_drawdown == pytest.approx(0.35, abs=1e-9)
+    assert res_1x.min_margin_buffer > 10.0
+
+    # 3.0x leverage gets wiped out mid-period at hour 3 despite flat period-end close!
+    res_3x = engine.hourly_liquidation_stress(
+        wts, ohlc, times=times, leverage_multiplier=3.0, maintenance_margin_rate=0.05
+    )
+    assert res_3x.passed is False
+    assert res_3x.liquidation_events == 1
+    assert res_3x.min_margin_buffer == 0.0
+    assert res_3x.final_equity == 0.0
+    assert res_3x.worst_bar_time == at(3)
+
+    # Calm bars at 2.5x leverage pass without shock, but fail under a 35% simultaneous gap shock!
+    calm_rows = [(sym, at(h), 101.0, 99.0, 100.0) for h in range(7) for sym in ("L", "S")]
+    calm = pl.DataFrame(
+        calm_rows, schema=["symbol", "knowable_time", "high", "low", "close"], orient="row"
+    )
+    res_calm = engine.hourly_liquidation_stress(
+        wts, calm, times=times, leverage_multiplier=2.5, shock_adverse_move=0.0
+    )
+    assert res_calm.passed is True
+    res_shock = engine.hourly_liquidation_stress(
+        wts, calm, times=times, leverage_multiplier=2.5, shock_adverse_move=0.35
+    )
+    assert res_shock.passed is False
+    assert res_shock.liquidation_events >= 1
+    assert isinstance(res_shock.to_dict()["min_margin_buffer"], float)
