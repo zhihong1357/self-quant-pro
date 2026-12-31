@@ -38,7 +38,7 @@ import bisect
 import functools
 import itertools
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -85,21 +85,33 @@ def _times(times: list[datetime]) -> pl.DataFrame:
 
 
 def prices_at(
-    klines: pl.DataFrame, times: list[datetime], max_staleness: timedelta
+    klines: pl.DataFrame,
+    times: list[datetime],
+    max_staleness: timedelta,
+    *,
+    strict: bool = False,
 ) -> pl.DataFrame:
     """symbol, time, price, fresh: the close of the latest bar knowable at each time.
 
     `klines` needs symbol, close and knowable_time. A symbol has rows from its first
-    bar on; `fresh` says whether that bar is at most `max_staleness` old at `time`. A
-    bar without a positive, finite close is ignored. If two bars of a symbol become
-    knowable at the same time, the larger close is used, the same way on every run.
+    bar on; `fresh` says whether that bar is at most `max_staleness` old at `time`.
+    - Default (`strict=False`, legacy behavior): a bar without a positive, finite close is
+      ignored; duplicate `(symbol, knowable_time)` closes resolve deterministically to the
+      larger close.
+    - `strict=True`: validates via `_clean_close_bars` before price selection, rejecting any
+      null/non-finite/non-positive close (`[invalid_close_bars]`) or conflicting duplicate
+      close (`[conflicting_duplicate_bar]`), while deterministically deduplicating identical
+      duplicate rows.
     """
-    bars = (
-        klines.select("symbol", "close", pl.col("knowable_time").cast(TIME))
-        .drop_nulls()
-        .filter(pl.col("close").is_finite() & (pl.col("close") > 0))
-        .sort("knowable_time", "symbol", "close")  # every column: duplicates resolve alike
-    )
+    if strict:
+        bars = _clean_close_bars(klines).sort("knowable_time", "symbol")
+    else:
+        bars = (
+            klines.select("symbol", "close", pl.col("knowable_time").cast(TIME))
+            .drop_nulls()
+            .filter(pl.col("close").is_finite() & (pl.col("close") > 0))
+            .sort("knowable_time", "symbol", "close")  # every column: duplicates resolve alike
+        )
     grid = _times(times).join(bars.select("symbol").unique(), how="cross").sort("time")
     # Both sides are sorted by time as a whole, hence within every symbol too; polars
     # cannot verify that when `by` is given, so it is said here instead.
@@ -1185,14 +1197,166 @@ def _expected_bar_grid(
     return [_EPOCH_UTC + timedelta(microseconds=k * step_us) for k in range(first_k, last_k + 1)]
 
 
+def _validate_and_dedup_ohlc_bars(
+    klines: pl.DataFrame,
+    *,
+    max_knowable_time_by_sym: Mapping[str, datetime],
+) -> tuple[pl.DataFrame, dict[tuple[str, datetime], tuple[float, float, float]]]:
+    """Validate OHLC integrity & reject conflicting duplicates before price lookup or stress.
+
+    Checks EVERY raw row of every active symbol up to `max_knowable_time_by_sym[sym]`
+    (covering entry `t_start`, any pre-entry fallback reference bar, every holding bar inside
+    `(t_start, t_end]`, and exit `t_end`):
+    - Rejects missing required columns (`symbol`, `high`, `low`, `close`, `knowable_time`),
+      non-string `symbol`, timezone-naive or null `knowable_time`, and null/bool/non-numeric/
+      non-finite/non-positive or inconsistent OHLC (`high < low`, `close` outside `[low, high]`,
+      or optional `open` outside `[low, high]`) with `[invalid_ohlc]`.
+    - Rejects duplicate `(symbol, knowable_time)` rows if ANY OHLC field differs (including
+      optional `open`) with `[conflicting_duplicate_bar]` naming symbol, timestamp, and exact
+      conflicting fields; never silently picks one row via sorting or `unique(keep="last")`.
+    - Deterministically deduplicates identical duplicate rows into canonical
+      `(symbol, knowable_time)` order independent of input row ordering.
+    """
+    required_kline_cols = {"symbol", "high", "low", "close", "knowable_time"}
+    missing_kcols = sorted(required_kline_cols - set(klines.columns))
+    if missing_kcols:
+        raise ValueError(f"klines 缺少小时强平压测必需列：{', '.join(missing_kcols)}")
+    if klines.schema["symbol"] != pl.String:
+        raise ValueError("[invalid_ohlc] klines.symbol 列必须是字符串类型")
+    kt_dtype = klines.schema["knowable_time"]
+    if not isinstance(kt_dtype, pl.Datetime) or kt_dtype.time_zone is None:
+        raise ValueError("[invalid_ohlc] klines.knowable_time 必须是带时区的 Datetime")
+
+    empty_df = pl.DataFrame(
+        schema={
+            "symbol": pl.String,
+            "knowable_time": TIME,
+            "high": pl.Float64,
+            "low": pl.Float64,
+            "close": pl.Float64,
+        }
+    )
+    if not max_knowable_time_by_sym or klines.is_empty():
+        return empty_df, {}
+
+    active_syms = sorted(max_knowable_time_by_sym)
+    has_open = "open" in klines.columns
+    select_cols: list[pl.Expr | str] = [
+        "symbol",
+        pl.col("knowable_time").cast(TIME),
+        "high",
+        "low",
+        "close",
+    ]
+    if has_open:
+        select_cols.append("open")
+
+    sub = klines.filter(pl.col("symbol").is_in(active_syms)).select(select_cols)
+    if sub.filter(pl.col("knowable_time").is_null()).height:
+        raise ValueError("[invalid_ohlc] 持仓标的 klines 中存在缺失 knowable_time")
+
+    seen_full: dict[tuple[str, datetime], tuple[float, float, float, float | None]] = {}
+    validated_bars: dict[tuple[str, datetime], tuple[float, float, float]] = {}
+
+    for row in sub.sort("symbol", "knowable_time").to_dicts():
+        sym = str(row["symbol"])
+        kt = row["knowable_time"]
+        if kt > max_knowable_time_by_sym[sym]:
+            continue
+
+        hi_raw = row["high"]
+        lo_raw = row["low"]
+        cl_raw = row["close"]
+        op_raw = row["open"] if has_open else None
+
+        raw_vals: list[tuple[str, object]] = [
+            ("high", hi_raw),
+            ("low", lo_raw),
+            ("close", cl_raw),
+        ]
+        if has_open:
+            raw_vals.append(("open", op_raw))
+
+        parsed: dict[str, float] = {}
+        for fname, val in raw_vals:
+            if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(
+                    f"[invalid_ohlc] 标的 {sym} 在 {kt.isoformat()} "
+                    f"字段 {fname} 为空或非法值：{val!r}"
+                )
+            fval = float(val)
+            if not math.isfinite(fval):
+                raise ValueError(
+                    f"[invalid_ohlc] 标的 {sym} 在 {kt.isoformat()} 字段 {fname} 非有限：{fval!r}"
+                )
+            if fval <= 0.0:
+                raise ValueError(
+                    f"[invalid_ohlc] 标的 {sym} 在 {kt.isoformat()} 字段 {fname} 非正：{fval:g}"
+                )
+            parsed[fname] = fval
+
+        hi = parsed["high"]
+        lo = parsed["low"]
+        cl = parsed["close"]
+        op = parsed["open"] if has_open else None
+        if hi < lo or cl < lo - 1e-12 or cl > hi + 1e-12:
+            raise ValueError(
+                f"[invalid_ohlc] 标的 {sym} 在 {kt.isoformat()} OHLC 关系非法"
+                f"（high={hi:g}, low={lo:g}, close={cl:g}）"
+            )
+        if op is not None and (op < lo - 1e-12 or op > hi + 1e-12):
+            raise ValueError(
+                f"[invalid_ohlc] 标的 {sym} 在 {kt.isoformat()} OHLC 关系非法"
+                f"（open={op:g}, high={hi:g}, low={lo:g}, close={cl:g}）"
+            )
+
+        key = (sym, kt)
+        existing = seen_full.get(key)
+        if existing is not None:
+            prev_hi, prev_lo, prev_cl, prev_op = existing
+            diff_fields: list[str] = []
+            if has_open and prev_op != op:
+                diff_fields.append(f"open({prev_op:.12g} vs {op:.12g})")
+            if prev_hi != hi:
+                diff_fields.append(f"high({prev_hi:.12g} vs {hi:.12g})")
+            if prev_lo != lo:
+                diff_fields.append(f"low({prev_lo:.12g} vs {lo:.12g})")
+            if prev_cl != cl:
+                diff_fields.append(f"close({prev_cl:.12g} vs {cl:.12g})")
+            if diff_fields:
+                raise ValueError(
+                    f"[conflicting_duplicate_bar] 标的 {sym} 在 {kt.isoformat()} "
+                    f"存在重复冲突 OHLC（冲突字段：{', '.join(diff_fields)}）"
+                )
+            continue
+
+        seen_full[key] = (hi, lo, cl, op)
+        validated_bars[key] = (lo, hi, cl)
+
+    if not validated_bars:
+        return empty_df, validated_bars
+
+    ordered_keys = sorted(validated_bars)
+    clean_df = pl.DataFrame(
+        {
+            "symbol": [k[0] for k in ordered_keys],
+            "knowable_time": pl.Series([k[1] for k in ordered_keys]).cast(TIME),
+            "high": [validated_bars[k][1] for k in ordered_keys],
+            "low": [validated_bars[k][0] for k in ordered_keys],
+            "close": [validated_bars[k][2] for k in ordered_keys],
+        }
+    )
+    return clean_df, validated_bars
+
+
 @dataclass(frozen=True)
 class LiquidationStressResult:
     """Outcome of conservative bar-by-bar maintenance-margin & gap stress verification.
 
     `data_complete=True` guarantees that every active holding interval `(t_k, t_{k+1}]`
     evaluated before any liquidation event was exactly aligned to `bar_interval` UTC grid
-    boundaries and had valid, non-conflicting OHLC bars covering 100% of head, middle, and
-    tail sub-intervals for every held symbol.
+    boundaries and had valid, non-conflicting OHLC bars covering 100% of entry, head, middle,
+    and tail sub-intervals for every held symbol.
     """
 
     passed: bool
@@ -1248,15 +1412,16 @@ def hourly_liquidation_stress(
 
     Bar granularity, interval coverage, and fail-closed integrity rules:
     - Bars are indexed by bar-end `knowable_time` (UTC, covering `(kt - bar_interval, kt]`).
+    - Unified OHLC validation (`_validate_and_dedup_ohlc_bars`) runs BEFORE `prices_at(...,
+      strict=True)` across every active symbol's entry `t_start`, pre-entry reference bars,
+      holding interval `(t_start, t_end]`, and exit `t_end`. Identical duplicates deduplicate
+      deterministically independent of row order; any conflicting duplicate or invalid OHLC
+      raises `[conflicting_duplicate_bar]` / `[invalid_ohlc]` and is never silently resolved.
     - Every active holding interval `(t_k, t_{k+1}]` MUST align exactly to UTC `bar_interval`
       boundaries (`[unaligned_interval]` otherwise) so that the union of checked OHLC bars
       equals `(t_k, t_{k+1}]` with zero uncovered leading or trailing stubs.
     - `max_staleness` checks entry/exit reference price availability ONLY and NEVER waives
-      OHLC grid coverage; every held symbol must have a valid, non-conflicting OHLC bar at
-      every grid timestamp in `(t_k, t_{k+1}]` (including when all symbols miss a bar).
-    - Any unaligned interval, missing bar, invalid OHLC (`high < low`, non-positive/non-finite,
-      `close` outside `[low, high]`), conflicting duplicate `(symbol, knowable_time)`, or stale
-      entry/exit price raises `ValueError` with full diagnostics.
+      OHLC grid coverage or duplicate/OHLC conflict rejection.
     - Within each verified bar `kt`, assumes every long simultaneously hits
       `low * (1 - shock_adverse_move)` while every short simultaneously hits
       `high * (1 + shock_adverse_move)`.
@@ -1293,15 +1458,14 @@ def hourly_liquidation_stress(
     shock = float(shock_adverse_move)
     bar_interval_sec = int(bar_interval.total_seconds())
 
-    required_kline_cols = {"symbol", "high", "low", "close", "knowable_time"}
-    missing_kcols = sorted(required_kline_cols - set(klines.columns))
-    if missing_kcols:
-        raise ValueError(f"klines 缺少小时强平压测必需列：{', '.join(missing_kcols)}")
-    kt_dtype = klines.schema["knowable_time"]
-    if not isinstance(kt_dtype, pl.Datetime) or kt_dtype.time_zone is None:
-        raise ValueError("[invalid_ohlc] klines.knowable_time 必须是带时区的 Datetime")
-
     _unique(weights, "权重表")
+    if (
+        weights.height
+        and weights.filter(
+            pl.col("symbol").is_null() | (pl.col("symbol").str.strip_chars() == "")
+        ).height
+    ):
+        raise ValueError("权重表包含空或缺失 symbol")
     if weights.height and weights.filter(~pl.col("weight").is_finite()).height:
         raise ValueError("权重表包含缺失或非有限权重")
     if any(t.tzinfo is None or t.utcoffset() is None for t in times):
@@ -1310,29 +1474,30 @@ def hourly_liquidation_stress(
     if len(times_norm) < 2:
         raise ValueError("times 至少需要 2 个调仓时刻")
 
-    px = prices_at(klines, times_norm, max_staleness=max_staleness)
-    px_map: dict[tuple[str, datetime], tuple[float, bool]] = {
-        (str(r["symbol"]), r["time"]): (float(r["price"]), bool(r["fresh"])) for r in px.to_dicts()
-    }
-
     w_norm = weights.select("symbol", pl.col("time").cast(TIME), "weight").sort("time", "symbol")
-    held_syms = sorted(w_norm["symbol"].unique().to_list())
     w_by_time: dict[datetime, list[tuple[str, float]]] = {}
     for row in w_norm.to_dicts():
         w_by_time.setdefault(row["time"], []).append((str(row["symbol"]), float(row["weight"])))
 
-    raw_ohlc = klines.filter(pl.col("symbol").is_in(held_syms)).select(
-        "symbol", "high", "low", "close", pl.col("knowable_time").cast(TIME)
-    )
-    if raw_ohlc.filter(pl.col("knowable_time").is_null()).height:
-        raise ValueError("[invalid_ohlc] 持仓标的 klines 中存在缺失 knowable_time")
+    # Collect per-symbol causal horizon across all active intervals BEFORE validating OHLC.
+    max_end_by_sym: dict[str, datetime] = {}
+    for t_start, t_end in itertools.pairwise(times_norm):
+        for sym, raw_w in w_by_time.get(t_start, ()):
+            if abs(raw_w) > TINY:
+                prev_end = max_end_by_sym.get(sym)
+                if prev_end is None or t_end > prev_end:
+                    max_end_by_sym[sym] = t_end
 
-    # Group raw rows by symbol without silently dropping invalid/duplicate rows.
-    raw_rows_by_sym: dict[str, list[tuple[datetime, object, object, object]]] = {}
-    for row in raw_ohlc.sort("symbol", "knowable_time").to_dicts():
-        raw_rows_by_sym.setdefault(str(row["symbol"]), []).append(
-            (row["knowable_time"], row["high"], row["low"], row["close"])
-        )
+    # Unified fail-closed OHLC validation & deterministic dedup BEFORE prices_at().
+    # Guarantees conflicting/invalid bars at t_start, pre-entry reference bars, interior bars,
+    # and exit t_end are rejected before any entry/exit price selection occurs.
+    clean_klines, validated_bars = _validate_and_dedup_ohlc_bars(
+        klines, max_knowable_time_by_sym=max_end_by_sym
+    )
+    px = prices_at(clean_klines, times_norm, max_staleness=max_staleness, strict=True)
+    px_map: dict[tuple[str, datetime], tuple[float, bool]] = {
+        (str(r["symbol"]), r["time"]): (float(r["price"]), bool(r["fresh"])) for r in px.to_dicts()
+    }
 
     equity = 1.0
     peak_equity = 1.0
@@ -1385,68 +1550,13 @@ def hourly_liquidation_stress(
 
         expected_hours_total += len(expected_grid)
 
-        # Validate EVERY raw OHLC bar for held symbols inside (t_start, t_end] before stepping.
-        interval_bars: dict[tuple[str, datetime], tuple[float, float, float]] = {}
-        active_syms = sorted(sym for sym, _, _, _ in scaled_legs)
-        for sym in active_syms:
-            for kt, hi_raw, lo_raw, cl_raw in raw_rows_by_sym.get(sym, ()):
-                if not (t_start < kt <= t_end):
-                    continue
-                if (
-                    hi_raw is None
-                    or lo_raw is None
-                    or cl_raw is None
-                    or isinstance(hi_raw, bool)
-                    or isinstance(lo_raw, bool)
-                    or isinstance(cl_raw, bool)
-                ):
-                    raise ValueError(
-                        f"[invalid_ohlc] 标的 {sym} 在 {kt.isoformat()} 存在空或非法 OHLC"
-                        f"（区间 ({t_start.isoformat()}, {t_end.isoformat()}]）"
-                    )
-                hi = float(hi_raw)
-                lo = float(lo_raw)
-                cl = float(cl_raw)
-                if not (math.isfinite(hi) and math.isfinite(lo) and math.isfinite(cl)):
-                    raise ValueError(
-                        f"[invalid_ohlc] 标的 {sym} 在 {kt.isoformat()} 存在非有限 OHLC"
-                        f"（区间 ({t_start.isoformat()}, {t_end.isoformat()}]）"
-                    )
-                if hi <= 0.0 or lo <= 0.0 or cl <= 0.0:
-                    raise ValueError(
-                        f"[invalid_ohlc] 标的 {sym} 在 {kt.isoformat()} 存在非正 OHLC"
-                        f"（high={hi}, low={lo}, close={cl}，"
-                        f"区间 ({t_start.isoformat()}, {t_end.isoformat()}]）"
-                    )
-                if hi < lo or cl < lo - 1e-12 or cl > hi + 1e-12:
-                    raise ValueError(
-                        f"[invalid_ohlc] 标的 {sym} 在 {kt.isoformat()} OHLC 关系非法"
-                        f"（high={hi}, low={lo}, close={cl}，"
-                        f"区间 ({t_start.isoformat()}, {t_end.isoformat()}]）"
-                    )
-                key = (sym, kt)
-                existing = interval_bars.get(key)
-                if existing is not None:
-                    prev_lo, prev_hi, prev_cl = existing
-                    if not (
-                        math.isclose(prev_lo, lo, rel_tol=0.0, abs_tol=1e-12)
-                        and math.isclose(prev_hi, hi, rel_tol=0.0, abs_tol=1e-12)
-                        and math.isclose(prev_cl, cl, rel_tol=0.0, abs_tol=1e-12)
-                    ):
-                        raise ValueError(
-                            f"[conflicting_duplicate_bar] 标的 {sym} 在 {kt.isoformat()} "
-                            "存在重复冲突 OHLC"
-                            f"（区间 ({t_start.isoformat()}, {t_end.isoformat()}]）"
-                        )
-                else:
-                    interval_bars[key] = (lo, hi, cl)
-
         # Explicit grid completeness check across EVERY expected bar and EVERY held symbol.
+        active_syms = sorted(sym for sym, _, _, _ in scaled_legs)
         missing_pairs = [
             (sym, kt)
             for kt in expected_grid
             for sym in active_syms
-            if (sym, kt) not in interval_bars
+            if (sym, kt) not in validated_bars
         ]
         if missing_pairs:
             sample = ", ".join(f"{s}@{k.isoformat()}" for s, k in missing_pairs[:8])
@@ -1461,7 +1571,7 @@ def hourly_liquidation_stress(
             pnl_frac = 0.0
             gross_frac = 0.0
             for sym, w_i, p0, _ in scaled_legs:
-                lo_h, hi_h, _ = interval_bars[(sym, kt)]
+                lo_h, hi_h, _ = validated_bars[(sym, kt)]
                 p_worst = max(0.0, lo_h * (1.0 - shock)) if w_i > 0.0 else hi_h * (1.0 + shock)
                 pnl_frac += w_i * (p_worst / p0 - 1.0)
                 gross_frac += abs(w_i) * (p_worst / p0)

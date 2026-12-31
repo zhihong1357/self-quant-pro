@@ -1267,3 +1267,168 @@ def test_p66_05_beta_neutralize_matched_intervals_conflicts_and_samples():
     )
     with pytest.raises(ValueError, match=rf"insufficient_beta_samples.*{t2_iso}.*L0.*25"):
         engine.beta_neutralize_weights(wts_multi, k_multi_date, lookback_bars=35, min_bars=30)
+
+
+def test_p66_08_hourly_liquidation_stress_entry_exit_conflicts_and_order_invariance():
+    """P66-08 regression: entry t_start, pre-entry, interior, and exit OHLC conflicts must fail
+    closed before prices_at() selects prices; identical duplicates deduplicate order-invariantly."""
+    import random
+
+    base_rows = [(sym, at(h), 101.0, 99.0, 100.0) for h in range(7) for sym in ("L", "S")]
+    wts = pl.DataFrame({"symbol": ["L", "S"], "time": [at(0), at(0)], "weight": [0.5, -0.5]})
+    times = [at(0), at(6)]
+    schema = ["symbol", "knowable_time", "high", "low", "close"]
+
+    clean_df = pl.DataFrame(base_rows, schema=schema, orient="row")
+    baseline = engine.hourly_liquidation_stress(wts, clean_df, times=times)
+    assert baseline.passed is True
+    assert baseline.data_complete is True
+    assert baseline.hours_checked == 6
+
+    t0_iso = at(0).isoformat().replace("+", r"\+")
+    t3_iso = at(3).isoformat().replace("+", r"\+")
+    t6_iso = at(6).isoformat().replace("+", r"\+")
+
+    # A1. Entry t_start conflicting close (100 vs 101) MUST reject with symbol, timestamp, field!
+    entry_close_conflict = pl.DataFrame(
+        [*base_rows, ("L", at(0), 101.0, 99.0, 101.0)], schema=schema, orient="row"
+    )
+    with pytest.raises(ValueError, match=rf"conflicting_duplicate_bar.*L.*{t0_iso}.*close"):
+        engine.hourly_liquidation_stress(wts, entry_close_conflict, times=times)
+
+    # A2. Entry t_start identical close (100) but conflicting high (101 vs 105) MUST reject!
+    entry_high_conflict = pl.DataFrame(
+        [*base_rows, ("L", at(0), 105.0, 99.0, 100.0)], schema=schema, orient="row"
+    )
+    with pytest.raises(ValueError, match=rf"conflicting_duplicate_bar.*L.*{t0_iso}.*high"):
+        engine.hourly_liquidation_stress(wts, entry_high_conflict, times=times)
+
+    # A3. Optional `open` column conflict at t_start (high/low/close identical, open differs)!
+    open_rows = [(s, t, hi, lo, cl, 100.0) for s, t, hi, lo, cl in base_rows]
+    open_conflict = pl.DataFrame(
+        [*open_rows, ("L", at(0), 101.0, 99.0, 100.0, 100.5)],
+        schema=[*schema, "open"],
+        orient="row",
+    )
+    with pytest.raises(ValueError, match=rf"conflicting_duplicate_bar.*L.*{t0_iso}.*open"):
+        engine.hourly_liquidation_stress(wts, open_conflict, times=times)
+
+    # A4. Invalid OHLC at t_start (high < low / NaN close) MUST reject even with a valid prior bar!
+    prior_bar = [("L", at(0) - H, 101.0, 99.0, 100.0), ("S", at(0) - H, 101.0, 99.0, 100.0)]
+    bad_entry_nan = pl.DataFrame(
+        [
+            *prior_bar,
+            *[
+                (s, t, hi, lo, float("nan")) if (s == "L" and t == at(0)) else (s, t, hi, lo, cl)
+                for s, t, hi, lo, cl in base_rows
+            ],
+        ],
+        schema=schema,
+        orient="row",
+    )
+    with pytest.raises(ValueError, match=rf"invalid_ohlc.*L.*{t0_iso}.*close"):
+        engine.hourly_liquidation_stress(wts, bad_entry_nan, times=times, max_staleness=2 * H)
+
+    bad_entry_hilo = pl.DataFrame(
+        [
+            *prior_bar,
+            *[
+                (s, t, 98.0, 102.0, 100.0) if (s == "L" and t == at(0)) else (s, t, hi, lo, cl)
+                for s, t, hi, lo, cl in base_rows
+            ],
+        ],
+        schema=schema,
+        orient="row",
+    )
+    with pytest.raises(ValueError, match=rf"invalid_ohlc.*L.*{t0_iso}"):
+        engine.hourly_liquidation_stress(wts, bad_entry_hilo, times=times, max_staleness=2 * H)
+
+    # A5. Pre-entry fallback bar conflict (no bar at t_start, two conflicting bars at t_start-30m):
+    # relaxing max_staleness MUST NOT waive conflict detection!
+    t_pre = at(0) - timedelta(minutes=30)
+    t_pre_iso = t_pre.isoformat().replace("+", r"\+")
+    fallback_rows = [
+        *[r for r in base_rows if not (r[0] == "L" and r[1] == at(0))],
+        ("L", t_pre, 101.0, 99.0, 100.0),
+        ("L", t_pre, 101.0, 99.0, 100.5),
+    ]
+    fallback_df = pl.DataFrame(fallback_rows, schema=schema, orient="row")
+    for stale in (H, timedelta(hours=24)):
+        with pytest.raises(ValueError, match=rf"conflicting_duplicate_bar.*L.*{t_pre_iso}.*close"):
+            engine.hourly_liquidation_stress(wts, fallback_df, times=times, max_staleness=stale)
+
+    # B. Identical duplicate OHLC rows at t_start, interior at(3), and exit t_end deduplicate
+    # deterministically to the EXACT same result as single-row data.
+    dup_identical_rows = [
+        *base_rows,
+        ("L", at(0), 101.0, 99.0, 100.0),
+        ("S", at(0), 101.0, 99.0, 100.0),
+        ("L", at(3), 101.0, 99.0, 100.0),
+        ("S", at(6), 101.0, 99.0, 100.0),
+    ]
+    dup_identical_df = pl.DataFrame(dup_identical_rows, schema=schema, orient="row")
+    res_dup_ident = engine.hourly_liquidation_stress(wts, dup_identical_df, times=times)
+    assert res_dup_ident == baseline
+
+    # C. Interior conflict at at(3) continues to fail closed with symbol, timestamp, and field.
+    interior_conflict = pl.DataFrame(
+        [*base_rows, ("S", at(3), 104.0, 99.0, 100.0)], schema=schema, orient="row"
+    )
+    with pytest.raises(ValueError, match=rf"conflicting_duplicate_bar.*S.*{t3_iso}.*high"):
+        engine.hourly_liquidation_stress(wts, interior_conflict, times=times)
+
+    # D. Exit boundary t_end conflict MUST reject even with relaxed max_staleness=24h;
+    # missing exit continues to fail closed; direct prices_at(strict=True) rejects conflicts.
+    exit_conflict = pl.DataFrame(
+        [*base_rows, ("S", at(6), 101.0, 98.0, 100.0)], schema=schema, orient="row"
+    )
+    for stale in (H, timedelta(hours=24)):
+        with pytest.raises(ValueError, match=rf"conflicting_duplicate_bar.*S.*{t6_iso}.*low"):
+            engine.hourly_liquidation_stress(wts, exit_conflict, times=times, max_staleness=stale)
+
+    missing_exit = pl.DataFrame(
+        [r for r in base_rows if r[1] != at(6)], schema=schema, orient="row"
+    )
+    with pytest.raises(ValueError, match="stale_exit_price"):
+        engine.hourly_liquidation_stress(
+            wts, missing_exit, times=times, max_staleness=timedelta(minutes=30)
+        )
+    with pytest.raises(ValueError, match="missing_hourly_bars"):
+        engine.hourly_liquidation_stress(
+            wts, missing_exit, times=times, max_staleness=timedelta(hours=2)
+        )
+
+    with pytest.raises(ValueError, match=rf"conflicting_duplicate_bar.*L.*{t0_iso}"):
+        engine.prices_at(entry_close_conflict, times, max_staleness=H, strict=True)
+
+    # E. Input row-order invariance across forward, reverse, and 5 deterministic shuffles:
+    # conflicting data ALWAYS fails closed; identical duplicates ALWAYS match baseline.
+    rng = random.Random(20261231)
+    for df_conflict, pat in (
+        (entry_close_conflict, rf"conflicting_duplicate_bar.*L.*{t0_iso}.*close"),
+        (interior_conflict, rf"conflicting_duplicate_bar.*S.*{t3_iso}.*high"),
+        (exit_conflict, rf"conflicting_duplicate_bar.*S.*{t6_iso}.*low"),
+    ):
+        rows_list = df_conflict.to_dicts()
+        orderings = [rows_list, list(reversed(rows_list))]
+        for _ in range(5):
+            perm = list(rows_list)
+            rng.shuffle(perm)
+            orderings.append(perm)
+        for perm in orderings:
+            with pytest.raises(ValueError, match=pat):
+                engine.hourly_liquidation_stress(
+                    wts, pl.DataFrame(perm).select(schema), times=times
+                )
+
+    ident_list = dup_identical_df.to_dicts()
+    ident_orderings = [ident_list, list(reversed(ident_list))]
+    for _ in range(5):
+        perm = list(ident_list)
+        rng.shuffle(perm)
+        ident_orderings.append(perm)
+    for perm in ident_orderings:
+        res_perm = engine.hourly_liquidation_stress(
+            wts, pl.DataFrame(perm).select(schema), times=times
+        )
+        assert res_perm == baseline

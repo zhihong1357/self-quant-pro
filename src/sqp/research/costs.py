@@ -44,18 +44,26 @@ DEFAULT_CAPITAL_GRID_USD: tuple[float, ...] = (
 VALID_IDLE_CASH_MODELS = frozenset({"none", "risk_free", "ibkr_cash", "tbill_etf", "tbill_direct"})
 U2_IDLE_CASH_MODELS: tuple[str, ...] = ("ibkr_cash", "tbill_etf", "tbill_direct")
 
-# Official IBKR UK LSE (LSE and LSEIOB1) ETF external fees, verified live 2026-12-31
-# (Asia/Kuala_Lumpur; 2026-12-30 UTC) at:
-# https://www.interactivebrokers.co.uk/en/accounts/fees/LSEstkfees.php
-# - ETFs Exchange Fee: max(Trade Value * 0.000045, GBP 0.10 per Trade)
-# - Clearing Fee (All): GBP 0.06 per Trade
-# - External fees are charged in the product settlement currency; GBP-defined fixed/minimum
-#   fees convert via an explicit reproducible FX snapshot (`gbp_to_settlement_rate`).
+# Official IBKR UK LSE (LSE, LSEETF, LSEIOB1) ETF fee schedules, verified live 2026-12-31
+# (Asia/Kuala_Lumpur; 2026-12-30 UTC):
+# - Third-party venue fees: https://www.interactivebrokers.co.uk/en/accounts/fees/LSEstkfees.php
+#   * ETFs Exchange Fee: max(Trade Value * 0.000045, GBP 0.10 per Trade)
+#   * Clearing Fee (All): GBP 0.06 per Trade
+# - Brokerage tiered commissions (UK):
+#   https://www.interactivebrokers.co.uk/en/pricing/commissions-stocks-europe.php
+#   * 0.05% (5 bps) of trade value; per-order minimum USD 1.70 / GBP 1.00 / EUR 1.25.
+# - All internal cost outputs (`leg_cost_usd`, `simulate_cost_adjusted_returns`, capacity curves)
+#   are strictly denominated in USD. FX rates are NEVER hardcoded or fetched at runtime and must
+#   be provided explicitly by the caller (fail-closed if omitted or invalid).
 LSE_FEE_SCHEDULE_VERIFIED_DATE = "2026-12-31"
 LSE_ETF_EXCHANGE_FEE_BPS = 0.45
 LSE_ETF_EXCHANGE_MIN_FEE_GBP = 0.10
 LSE_CLEARING_FEE_GBP = 0.06
-DEFAULT_LSE_GBP_TO_USD_RATE = 1.27
+LSE_TIERED_MIN_COMMISSION_BY_CURRENCY: Mapping[str, float] = {
+    "USD": 1.70,
+    "GBP": 1.00,
+    "EUR": 1.25,
+}
 VALID_SETTLEMENT_CURRENCIES = frozenset({"USD", "GBP", "EUR"})
 
 
@@ -120,7 +128,7 @@ class CryptoCostModel:
         return f"u1_binance_um_{tier}"
 
     def config_dict(self) -> dict[str, object]:
-        return {"model_type": "CryptoCostModel", **asdict(self)}
+        return {"model_type": "CryptoCostModel", "output_currency": "USD", **asdict(self)}
 
     def config_sha256(self) -> str:
         return _config_sha256(self.config_dict())
@@ -212,11 +220,23 @@ class CryptoCostModel:
 class EtfCostModel:
     """U2 IBKR Pro ETF cost, tax, and realistic idle-cash model (Decision 0034, 0044, 0060).
 
-    Fee granularity assumption:
-    - Each non-zero `TradeLeg` is priced as ONE single executed order/trade (one brokerage
-      minimum check, one external exchange-fee minimum check, and one fixed clearing fee).
-      Split/multi-fill execution across multiple exchange fills is not modeled per child fill;
-      capacity curves stress execution friction via `cost_multiplier = 2.0`.
+    Strict USD output invariant:
+    - All inputs (`notional_usd`, `adv_usd`, `share_price_usd`, `capital_usd`) and ALL outputs
+      (`leg_cost_usd`, `_commission_and_passthrough_usd`, `simulate_cost_adjusted_returns`,
+      capacity curves) are strictly denominated in USD regardless of `settlement_currency` or
+      `external_fee_currency`.
+    - Non-USD brokerage minimums (`min_commission_native` in `settlement_currency`) convert to
+      USD via explicit `settlement_to_usd_rate` (1 settlement unit = x USD).
+    - Non-USD venue minimums and fixed clearing fees (`pass_through_min_fee_native`,
+      `clearing_fee_per_trade_native` in `external_fee_currency`, e.g. GBP on LSE) convert to
+      USD via explicit `external_fee_to_usd_rate` (1 external-fee unit = x USD).
+    - FX rates are NEVER hardcoded or fetched at runtime; missing or invalid FX fails closed.
+
+    Model fee granularity assumption:
+    - Each non-zero `TradeLeg` is billed as ONE model trade/order (one brokerage minimum check,
+      one external exchange-fee minimum check, and one fixed clearing fee). This is a simulation
+      model granularity, NOT a claim of matching broker per-child-fill statements if an order
+      splits across multiple exchange fills; capacity curves stress execution friction at 2x.
 
     Idle-cash models (`idle_cash_model`, Decision 0044 / Model B Round-17 B1 & Round-18 B3):
     - `risk_free`: capital-invariant statistical testing basis (`idle_weight * rf`, zero idle
@@ -262,12 +282,15 @@ class EtfCostModel:
     tbill_direct_half_spread_bps: float = 0.5
     commission_bps: float = 0.0
     idle_cash_tax_rate: float | None = None
+    min_commission_native: float | None = None
     pass_through_min_fee_native: float = 0.0
     clearing_fee_per_trade_native: float = 0.0
-    external_fee_currency: str = "USD"
     settlement_currency: str = "USD"
-    external_fee_fx_to_settlement: float = 1.0
+    settlement_to_usd_rate: float | None = None
+    external_fee_currency: str = "USD"
+    external_fee_to_usd_rate: float | None = None
     external_fee_schedule_as_of: str = ""
+    fx_as_of: str = ""
 
     def __post_init__(self) -> None:
         if self.commission_plan not in (
@@ -286,7 +309,7 @@ class EtfCostModel:
             )
         _check_non_negative(self.per_share_usd, "per_share_usd")
         _check_non_negative(self.commission_bps, "commission_bps")
-        _check_non_negative(self.min_commission_usd, "min_commission_usd")
+        min_comm_usd = _check_non_negative(self.min_commission_usd, "min_commission_usd")
         max_pct = _check_non_negative(self.max_commission_pct, "max_commission_pct")
         if max_pct > 1.0:
             raise ValueError("max_commission_pct 不能超过 1.0")
@@ -294,24 +317,83 @@ class EtfCostModel:
         _check_non_negative(self.pass_through_bps, "pass_through_bps")
         _check_non_negative(self.pass_through_min_fee_native, "pass_through_min_fee_native")
         _check_non_negative(self.clearing_fee_per_trade_native, "clearing_fee_per_trade_native")
-        if self.external_fee_currency not in VALID_SETTLEMENT_CURRENCIES:
-            raise ValueError(
-                f"external_fee_currency 必须是 {'/'.join(sorted(VALID_SETTLEMENT_CURRENCIES))} 之一"
-            )
         if self.settlement_currency not in VALID_SETTLEMENT_CURRENCIES:
             raise ValueError(
                 f"settlement_currency 必须是 {'/'.join(sorted(VALID_SETTLEMENT_CURRENCIES))} 之一"
             )
-        fx = _check_positive(self.external_fee_fx_to_settlement, "external_fee_fx_to_settlement")
+        if self.external_fee_currency not in VALID_SETTLEMENT_CURRENCIES:
+            raise ValueError(
+                f"external_fee_currency 必须是 {'/'.join(sorted(VALID_SETTLEMENT_CURRENCIES))} 之一"
+            )
+
+        if self.settlement_currency == "USD":
+            if self.settlement_to_usd_rate is None:
+                set_fx = 1.0
+            else:
+                set_fx = _check_positive(self.settlement_to_usd_rate, "settlement_to_usd_rate")
+                if not math.isclose(set_fx, 1.0, abs_tol=1e-12):
+                    raise ValueError(
+                        "settlement_currency='USD' 时 settlement_to_usd_rate 必须为 1.0"
+                    )
+        else:
+            if self.settlement_to_usd_rate is None:
+                raise ValueError(
+                    f"settlement_currency={self.settlement_currency!r} 必须显式提供 "
+                    f"settlement_to_usd_rate（1 {self.settlement_currency} 折合 USD 汇率），"
+                    "禁止静默使用 1.0"
+                )
+            set_fx = _check_positive(self.settlement_to_usd_rate, "settlement_to_usd_rate")
+
+        if self.external_fee_currency == "USD":
+            if self.external_fee_to_usd_rate is None:
+                ext_fx = 1.0
+            else:
+                ext_fx = _check_positive(self.external_fee_to_usd_rate, "external_fee_to_usd_rate")
+                if not math.isclose(ext_fx, 1.0, abs_tol=1e-12):
+                    raise ValueError(
+                        "external_fee_currency='USD' 时 external_fee_to_usd_rate 必须为 1.0"
+                    )
+        else:
+            if self.external_fee_to_usd_rate is None:
+                raise ValueError(
+                    f"external_fee_currency={self.external_fee_currency!r} 必须显式提供 "
+                    f"external_fee_to_usd_rate（1 {self.external_fee_currency} 折合 USD 汇率），"
+                    "禁止静默使用 1.0"
+                )
+            ext_fx = _check_positive(self.external_fee_to_usd_rate, "external_fee_to_usd_rate")
+
         if self.external_fee_currency == self.settlement_currency and not math.isclose(
-            fx, 1.0, abs_tol=1e-12
+            ext_fx, set_fx, rel_tol=1e-12, abs_tol=1e-12
         ):
             raise ValueError(
-                "external_fee_currency 与 settlement_currency 相同时 "
-                "external_fee_fx_to_settlement 必须为 1.0"
+                "external_fee_currency 与 settlement_currency 相同时，"
+                "external_fee_to_usd_rate 必须与 settlement_to_usd_rate 一致"
             )
+
+        object.__setattr__(self, "settlement_to_usd_rate", set_fx)
+        object.__setattr__(self, "external_fee_to_usd_rate", ext_fx)
+
+        if self.min_commission_native is None:
+            if self.settlement_currency != "USD":
+                raise ValueError(
+                    f"settlement_currency={self.settlement_currency!r} 必须显式提供原始币种 "
+                    "min_commission_native（禁止直接把非 USD 数值写入 min_commission_usd）"
+                )
+        else:
+            min_comm_native = _check_non_negative(
+                self.min_commission_native, "min_commission_native"
+            )
+            expected_usd = min_comm_native * set_fx
+            if not math.isclose(min_comm_usd, expected_usd, rel_tol=1e-12, abs_tol=1e-12):
+                raise ValueError(
+                    f"min_commission_usd={min_comm_usd:g} 与 "
+                    f"min_commission_native * settlement_to_usd_rate={expected_usd:g} 不一致"
+                )
+
         if not isinstance(self.external_fee_schedule_as_of, str):
             raise ValueError("external_fee_schedule_as_of 必须是字符串")
+        if not isinstance(self.fx_as_of, str):
+            raise ValueError("fx_as_of 必须是字符串")
         _check_non_negative(self.half_spread_bps, "half_spread_bps")
         _check_non_negative(self.impact_coeff, "impact_coeff")
         part = _check_positive(self.max_adv_participation, "max_adv_participation")
@@ -398,6 +480,10 @@ class EtfCostModel:
     def ibkr_lse_ireland_ucits(
         cls,
         *,
+        gbp_to_usd_rate: float | None = None,
+        settlement_currency: str = "USD",
+        eur_to_usd_rate: float | None = None,
+        fx_as_of: str = "",
         dividend_withholding_tax_rate: float = 0.15,
         idle_cash_tax_rate: float = 0.0,
         annual_expense_ratio: float = 0.0,
@@ -405,66 +491,84 @@ class EtfCostModel:
         dividend_yield_annual: float = 0.014,
         idle_cash_model: str = "tbill_etf",
         commission_bps: float = 5.0,
-        min_commission_usd: float = 1.70,
+        min_commission_native: float | None = None,
         pass_through_bps: float = LSE_ETF_EXCHANGE_FEE_BPS,
         pass_through_min_fee_gbp: float = LSE_ETF_EXCHANGE_MIN_FEE_GBP,
         clearing_fee_gbp: float = LSE_CLEARING_FEE_GBP,
-        settlement_currency: str = "USD",
-        gbp_to_settlement_rate: float | None = None,
         tbill_etf_expense_ratio: float = 0.0007,
         tbill_etf_half_spread_bps: float = 1.0,
     ) -> EtfCostModel:
-        """IBKR Pro Tiered LSE Ireland-domiciled accumulating UCITS ETFs.
+        """IBKR Pro Tiered LSE Ireland-domiciled accumulating UCITS ETFs (all outputs in USD).
 
-        External fee schedule verified live on 2026-12-31 (Asia/Kuala_Lumpur) from
-        `https://www.interactivebrokers.co.uk/en/accounts/fees/LSEstkfees.php` (IBKR Pro
-        Tiered, LSE and LSEIOB1 ETFs; IBKR may revise external fees over time):
-        - Brokerage commission: `min(max(min_commission, notional * 5 bps), 1% * notional)`
-        - LSE ETF Exchange Fee: `max(notional * 0.45 bps, GBP 0.10 * gbp_to_settlement_rate)`
-        - LSE Clearing Fee (All): `GBP 0.06 * gbp_to_settlement_rate` per trade leg
+        Official IBKR UK fee schedules verified live on 2026-12-31 (Asia/Kuala_Lumpur; IBKR may
+        revise rates over time):
+        - Brokerage (`https://www.interactivebrokers.co.uk/en/pricing/commissions-stocks-europe.php`,
+          UK Tiered): `5 bps` of trade value in `settlement_currency`, minimum `USD 1.70` /
+          `GBP 1.00` / `EUR 1.25` per order, converted to USD via `settlement_to_usd_rate`.
+        - LSE ETF Exchange Fee (`https://www.interactivebrokers.co.uk/en/accounts/fees/LSEstkfees.php`):
+          `max(trade_value_gbp * 0.000045, GBP 0.10)`, converted to USD via `gbp_to_usd_rate`.
+        - LSE Clearing Fee (All): `GBP 0.06` per model `TradeLeg`, converted to USD via
+          `gbp_to_usd_rate`.
         - UK SDRT (0.5%) is excluded because Ireland-domiciled UCITS ETFs are exempt.
 
-        Granularity & FX reproducibility:
-        - Each non-zero `TradeLeg` is billed as one single executed order/trade (buy and sell
-          legs are separate `TradeLeg` entries).
-        - `gbp_to_settlement_rate` converts 1 GBP into 1 unit of `settlement_currency` using an
-          explicit reproducible snapshot (defaults to `1.0` for `GBP`, `DEFAULT_LSE_GBP_TO_USD_RATE`
-          = `1.27` for `USD`, and must be explicitly supplied for `EUR`). Included in
-          `config_sha256()` and `CapacityCurve.cost_model_sha256`.
+        Explicit FX & reproducibility:
+        - `gbp_to_usd_rate` (1 GBP = x USD) is ALWAYS REQUIRED (never hardcoded or fetched);
+          omitting it or passing a non-positive/non-finite/non-numeric value fails closed.
+        - When `settlement_currency == "EUR"`, `eur_to_usd_rate` (1 EUR = x USD) is ALSO REQUIRED
+          to convert EUR brokerage minimums to USD; supplying `eur_to_usd_rate` for non-EUR
+          settlement is rejected to avoid unused configuration.
+        - Regardless of `settlement_currency`, `leg_cost_usd(notional_usd, ...)` ALWAYS returns
+          USD. FX rates, currency fields, and `fx_as_of` are hashed into `config_sha256()` and
+          `CapacityCurve.cost_model_sha256`.
         """
         if settlement_currency not in VALID_SETTLEMENT_CURRENCIES:
             raise ValueError(
                 f"settlement_currency 必须是 {'/'.join(sorted(VALID_SETTLEMENT_CURRENCIES))} 之一"
             )
-        if settlement_currency == "GBP":
-            fx_rate = 1.0 if gbp_to_settlement_rate is None else gbp_to_settlement_rate
-        elif settlement_currency == "USD":
-            fx_rate = (
-                DEFAULT_LSE_GBP_TO_USD_RATE
-                if gbp_to_settlement_rate is None
-                else gbp_to_settlement_rate
+        if gbp_to_usd_rate is None:
+            raise ValueError(
+                "必须显式提供 gbp_to_usd_rate（1 GBP 折合 USD 汇率），禁止硬编码汇率或静默使用 1.0"
             )
-        else:
-            if gbp_to_settlement_rate is None:
+        gbp_fx = _check_positive(gbp_to_usd_rate, "gbp_to_usd_rate")
+
+        if settlement_currency == "USD":
+            if eur_to_usd_rate is not None:
+                raise ValueError("settlement_currency='USD' 时不应提供 eur_to_usd_rate")
+            set_fx = 1.0
+        elif settlement_currency == "GBP":
+            if eur_to_usd_rate is not None:
+                raise ValueError("settlement_currency='GBP' 时不应提供 eur_to_usd_rate")
+            set_fx = gbp_fx
+        else:  # EUR
+            if eur_to_usd_rate is None:
                 raise ValueError(
-                    f"settlement_currency={settlement_currency!r} 必须显式提供 "
-                    "gbp_to_settlement_rate（1 GBP 折合结算币种汇率）"
+                    "settlement_currency='EUR' 必须显式提供 eur_to_usd_rate"
+                    "（1 EUR 折合 USD 汇率），禁止静默使用 1.0"
                 )
-            fx_rate = gbp_to_settlement_rate
+            set_fx = _check_positive(eur_to_usd_rate, "eur_to_usd_rate")
+
+        min_comm_nat = (
+            LSE_TIERED_MIN_COMMISSION_BY_CURRENCY[settlement_currency]
+            if min_commission_native is None
+            else _check_non_negative(min_commission_native, "min_commission_native")
+        )
         return cls(
             commission_plan="ibkr_lse_ucits_tiered",
             per_share_usd=0.0,
             commission_bps=commission_bps,
-            min_commission_usd=min_commission_usd,
+            min_commission_native=min_comm_nat,
+            min_commission_usd=min_comm_nat * set_fx,
             max_commission_pct=0.01,
             pass_through_per_share_usd=0.0,
             pass_through_bps=pass_through_bps,
             pass_through_min_fee_native=pass_through_min_fee_gbp,
             clearing_fee_per_trade_native=clearing_fee_gbp,
-            external_fee_currency="GBP",
             settlement_currency=settlement_currency,
-            external_fee_fx_to_settlement=fx_rate,
+            settlement_to_usd_rate=set_fx,
+            external_fee_currency="GBP",
+            external_fee_to_usd_rate=gbp_fx,
             external_fee_schedule_as_of=LSE_FEE_SCHEDULE_VERIFIED_DATE,
+            fx_as_of=fx_as_of,
             half_spread_bps=half_spread_bps,
             annual_expense_ratio=annual_expense_ratio,
             dividend_yield_annual=dividend_yield_annual,
@@ -489,7 +593,7 @@ class EtfCostModel:
         return f"u2_{self.commission_plan}_{self.idle_cash_model}_tax{pct}pct"
 
     def config_dict(self) -> dict[str, object]:
-        return {"model_type": "EtfCostModel", **asdict(self)}
+        return {"model_type": "EtfCostModel", "output_currency": "USD", **asdict(self)}
 
     def config_sha256(self) -> str:
         return _config_sha256(self.config_dict())
@@ -516,16 +620,38 @@ class EtfCostModel:
         share_price_usd: float,
     ) -> float:
         shares = notional_usd / share_price_usd
-        var_comm = shares * self.per_share_usd + notional_usd * self.commission_bps * 1e-4
-        raw_comm = max(self.min_commission_usd, var_comm)
-        commission = min(raw_comm, self.max_commission_pct * notional_usd)
-        var_exchange_pt = (
-            shares * self.pass_through_per_share_usd + notional_usd * self.pass_through_bps * 1e-4
+        assert self.settlement_to_usd_rate is not None
+        assert self.external_fee_to_usd_rate is not None
+        set_fx = self.settlement_to_usd_rate
+        ext_fx = self.external_fee_to_usd_rate
+
+        # 1. Brokerage commission: evaluate in `settlement_currency` when `min_commission_native`
+        #    is explicitly specified, then convert to USD via `settlement_to_usd_rate`.
+        if self.min_commission_native is not None:
+            trade_value_settlement = notional_usd / set_fx
+            var_comm_settlement = (
+                trade_value_settlement * (self.commission_bps * 1e-4)
+                + (shares * self.per_share_usd) / set_fx
+            )
+            raw_comm_usd = max(self.min_commission_native, var_comm_settlement) * set_fx
+        else:
+            var_comm_usd = shares * self.per_share_usd + notional_usd * (self.commission_bps * 1e-4)
+            raw_comm_usd = max(self.min_commission_usd, var_comm_usd)
+        commission_usd = min(raw_comm_usd, self.max_commission_pct * notional_usd)
+
+        # 2. Exchange fee: evaluate `max(trade_value_ext * bps, min_fee_native)` in
+        #    `external_fee_currency` (e.g. GBP on LSE), then convert to USD via
+        #    `external_fee_to_usd_rate` (1 external-fee unit = ext_fx USD).
+        trade_value_ext = notional_usd / ext_fx
+        var_exchange_ext = trade_value_ext * (self.pass_through_bps * 1e-4)
+        exchange_fee_usd = (
+            max(var_exchange_ext, self.pass_through_min_fee_native) * ext_fx
+            + shares * self.pass_through_per_share_usd
         )
-        min_exchange_pt = self.pass_through_min_fee_native * self.external_fee_fx_to_settlement
-        exchange_fee = max(var_exchange_pt, min_exchange_pt)
-        clearing_fee = self.clearing_fee_per_trade_native * self.external_fee_fx_to_settlement
-        return commission + exchange_fee + clearing_fee
+
+        # 3. Fixed clearing fee in `external_fee_currency` (e.g. GBP 0.06), converted to USD.
+        clearing_fee_usd = self.clearing_fee_per_trade_native * ext_fx
+        return commission_usd + exchange_fee_usd + clearing_fee_usd
 
     def idle_cash_period_effect(
         self,
@@ -724,6 +850,7 @@ class MixedCostModel:
     def config_dict(self) -> dict[str, object]:
         return {
             "model_type": "MixedCostModel",
+            "output_currency": "USD",
             "default_key": self.default_key,
             "cash_model_key": self.cash_model_key,
             "holding_model_key": self.holding_model_key,
@@ -780,6 +907,7 @@ class MixedCostModel:
         cost_multiplier: float = 1.0,
         cost_model_key: str | None = None,
     ) -> tuple[float, bool, bool]:
+        """Delegate one trade leg once to its routed model and return USD execution cost."""
         return self.model_for_key(cost_model_key).leg_cost_usd(
             notional_usd,
             daily_vol=daily_vol,
@@ -794,10 +922,13 @@ CostModel = CryptoCostModel | EtfCostModel | MixedCostModel
 
 @dataclass(frozen=True)
 class TradeLeg:
-    """Single asset rebalance leg within one evaluation period (billed as one trade/order).
+    """Single asset rebalance leg within one evaluation period (USD notional = capital_usd * |dw|).
 
-    Each non-zero `TradeLeg` (buy or sell) incurs one brokerage minimum check, one external
-    exchange-fee minimum check, and one fixed clearing fee under the routed `CostModel`.
+    Model billing granularity: each non-zero `TradeLeg` (buy or sell) is billed ONCE as a single
+    model trade/order under its routed `CostModel` (one brokerage minimum check, one external
+    exchange-fee minimum check, and one fixed clearing fee, all returned in USD). This is a
+    simulation model granularity and does not claim equivalence to broker per-child-fill billing
+    when a live order splits across multiple exchange executions.
     """
 
     weight_delta: float
