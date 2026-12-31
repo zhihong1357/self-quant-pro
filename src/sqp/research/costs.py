@@ -20,9 +20,11 @@ evaluates Gate D (`bartlett_ewc_floor_hac`, `ewc_nu = 12`) risk-adjusted metrics
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 
 from sqp.research import calibration
 
@@ -41,6 +43,25 @@ DEFAULT_CAPITAL_GRID_USD: tuple[float, ...] = (
 
 VALID_IDLE_CASH_MODELS = frozenset({"none", "risk_free", "ibkr_cash", "tbill_etf", "tbill_direct"})
 U2_IDLE_CASH_MODELS: tuple[str, ...] = ("ibkr_cash", "tbill_etf", "tbill_direct")
+
+# Official IBKR UK LSE (LSE and LSEIOB1) ETF external fees, verified live 2026-12-31
+# (Asia/Kuala_Lumpur; 2026-12-30 UTC) at:
+# https://www.interactivebrokers.co.uk/en/accounts/fees/LSEstkfees.php
+# - ETFs Exchange Fee: max(Trade Value * 0.000045, GBP 0.10 per Trade)
+# - Clearing Fee (All): GBP 0.06 per Trade
+# - External fees are charged in the product settlement currency; GBP-defined fixed/minimum
+#   fees convert via an explicit reproducible FX snapshot (`gbp_to_settlement_rate`).
+LSE_FEE_SCHEDULE_VERIFIED_DATE = "2026-12-31"
+LSE_ETF_EXCHANGE_FEE_BPS = 0.45
+LSE_ETF_EXCHANGE_MIN_FEE_GBP = 0.10
+LSE_CLEARING_FEE_GBP = 0.06
+DEFAULT_LSE_GBP_TO_USD_RATE = 1.27
+VALID_SETTLEMENT_CURRENCIES = frozenset({"USD", "GBP", "EUR"})
+
+
+def _config_sha256(payload: Mapping[str, object]) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _check_finite(value: float, label: str) -> float:
@@ -97,6 +118,12 @@ class CryptoCostModel:
     def name(self) -> str:
         tier = "maker" if self.use_maker else "taker"
         return f"u1_binance_um_{tier}"
+
+    def config_dict(self) -> dict[str, object]:
+        return {"model_type": "CryptoCostModel", **asdict(self)}
+
+    def config_sha256(self) -> str:
+        return _config_sha256(self.config_dict())
 
     @property
     def idle_cash_model(self) -> str:
@@ -183,7 +210,13 @@ class CryptoCostModel:
 
 @dataclass(frozen=True)
 class EtfCostModel:
-    """U2 IBKR Pro US-listed ETF cost, tax, and realistic idle-cash model (Decision 0034, 0044).
+    """U2 IBKR Pro ETF cost, tax, and realistic idle-cash model (Decision 0034, 0044, 0060).
+
+    Fee granularity assumption:
+    - Each non-zero `TradeLeg` is priced as ONE single executed order/trade (one brokerage
+      minimum check, one external exchange-fee minimum check, and one fixed clearing fee).
+      Split/multi-fill execution across multiple exchange fills is not modeled per child fill;
+      capacity curves stress execution friction via `cost_multiplier = 2.0`.
 
     Idle-cash models (`idle_cash_model`, Decision 0044 / Model B Round-17 B1 & Round-18 B3):
     - `risk_free`: capital-invariant statistical testing basis (`idle_weight * rf`, zero idle
@@ -229,6 +262,12 @@ class EtfCostModel:
     tbill_direct_half_spread_bps: float = 0.5
     commission_bps: float = 0.0
     idle_cash_tax_rate: float | None = None
+    pass_through_min_fee_native: float = 0.0
+    clearing_fee_per_trade_native: float = 0.0
+    external_fee_currency: str = "USD"
+    settlement_currency: str = "USD"
+    external_fee_fx_to_settlement: float = 1.0
+    external_fee_schedule_as_of: str = ""
 
     def __post_init__(self) -> None:
         if self.commission_plan not in (
@@ -253,6 +292,26 @@ class EtfCostModel:
             raise ValueError("max_commission_pct 不能超过 1.0")
         _check_non_negative(self.pass_through_per_share_usd, "pass_through_per_share_usd")
         _check_non_negative(self.pass_through_bps, "pass_through_bps")
+        _check_non_negative(self.pass_through_min_fee_native, "pass_through_min_fee_native")
+        _check_non_negative(self.clearing_fee_per_trade_native, "clearing_fee_per_trade_native")
+        if self.external_fee_currency not in VALID_SETTLEMENT_CURRENCIES:
+            raise ValueError(
+                f"external_fee_currency 必须是 {'/'.join(sorted(VALID_SETTLEMENT_CURRENCIES))} 之一"
+            )
+        if self.settlement_currency not in VALID_SETTLEMENT_CURRENCIES:
+            raise ValueError(
+                f"settlement_currency 必须是 {'/'.join(sorted(VALID_SETTLEMENT_CURRENCIES))} 之一"
+            )
+        fx = _check_positive(self.external_fee_fx_to_settlement, "external_fee_fx_to_settlement")
+        if self.external_fee_currency == self.settlement_currency and not math.isclose(
+            fx, 1.0, abs_tol=1e-12
+        ):
+            raise ValueError(
+                "external_fee_currency 与 settlement_currency 相同时 "
+                "external_fee_fx_to_settlement 必须为 1.0"
+            )
+        if not isinstance(self.external_fee_schedule_as_of, str):
+            raise ValueError("external_fee_schedule_as_of 必须是字符串")
         _check_non_negative(self.half_spread_bps, "half_spread_bps")
         _check_non_negative(self.impact_coeff, "impact_coeff")
         part = _check_positive(self.max_adv_participation, "max_adv_participation")
@@ -347,16 +406,51 @@ class EtfCostModel:
         idle_cash_model: str = "tbill_etf",
         commission_bps: float = 5.0,
         min_commission_usd: float = 1.70,
-        pass_through_bps: float = 0.45,
+        pass_through_bps: float = LSE_ETF_EXCHANGE_FEE_BPS,
+        pass_through_min_fee_gbp: float = LSE_ETF_EXCHANGE_MIN_FEE_GBP,
+        clearing_fee_gbp: float = LSE_CLEARING_FEE_GBP,
+        settlement_currency: str = "USD",
+        gbp_to_settlement_rate: float | None = None,
         tbill_etf_expense_ratio: float = 0.0007,
         tbill_etf_half_spread_bps: float = 1.0,
     ) -> EtfCostModel:
-        """IBKR Pro Tiered LSE USD-denominated Ireland-domiciled accumulating UCITS ETFs.
+        """IBKR Pro Tiered LSE Ireland-domiciled accumulating UCITS ETFs.
 
-        Models 0.05% (5 bps) tiered brokerage with $1.70 minimum + LSE exchange/clearing
-        pass-through, 15% US-Ireland treaty equity dividend WHT (0% on US Treasury interest
-        inside Ireland UCITS T-bill ETFs via `idle_cash_tax_rate=0.0`), and zero US estate tax.
+        External fee schedule verified live on 2026-12-31 (Asia/Kuala_Lumpur) from
+        `https://www.interactivebrokers.co.uk/en/accounts/fees/LSEstkfees.php` (IBKR Pro
+        Tiered, LSE and LSEIOB1 ETFs; IBKR may revise external fees over time):
+        - Brokerage commission: `min(max(min_commission, notional * 5 bps), 1% * notional)`
+        - LSE ETF Exchange Fee: `max(notional * 0.45 bps, GBP 0.10 * gbp_to_settlement_rate)`
+        - LSE Clearing Fee (All): `GBP 0.06 * gbp_to_settlement_rate` per trade leg
+        - UK SDRT (0.5%) is excluded because Ireland-domiciled UCITS ETFs are exempt.
+
+        Granularity & FX reproducibility:
+        - Each non-zero `TradeLeg` is billed as one single executed order/trade (buy and sell
+          legs are separate `TradeLeg` entries).
+        - `gbp_to_settlement_rate` converts 1 GBP into 1 unit of `settlement_currency` using an
+          explicit reproducible snapshot (defaults to `1.0` for `GBP`, `DEFAULT_LSE_GBP_TO_USD_RATE`
+          = `1.27` for `USD`, and must be explicitly supplied for `EUR`). Included in
+          `config_sha256()` and `CapacityCurve.cost_model_sha256`.
         """
+        if settlement_currency not in VALID_SETTLEMENT_CURRENCIES:
+            raise ValueError(
+                f"settlement_currency 必须是 {'/'.join(sorted(VALID_SETTLEMENT_CURRENCIES))} 之一"
+            )
+        if settlement_currency == "GBP":
+            fx_rate = 1.0 if gbp_to_settlement_rate is None else gbp_to_settlement_rate
+        elif settlement_currency == "USD":
+            fx_rate = (
+                DEFAULT_LSE_GBP_TO_USD_RATE
+                if gbp_to_settlement_rate is None
+                else gbp_to_settlement_rate
+            )
+        else:
+            if gbp_to_settlement_rate is None:
+                raise ValueError(
+                    f"settlement_currency={settlement_currency!r} 必须显式提供 "
+                    "gbp_to_settlement_rate（1 GBP 折合结算币种汇率）"
+                )
+            fx_rate = gbp_to_settlement_rate
         return cls(
             commission_plan="ibkr_lse_ucits_tiered",
             per_share_usd=0.0,
@@ -365,6 +459,12 @@ class EtfCostModel:
             max_commission_pct=0.01,
             pass_through_per_share_usd=0.0,
             pass_through_bps=pass_through_bps,
+            pass_through_min_fee_native=pass_through_min_fee_gbp,
+            clearing_fee_per_trade_native=clearing_fee_gbp,
+            external_fee_currency="GBP",
+            settlement_currency=settlement_currency,
+            external_fee_fx_to_settlement=fx_rate,
+            external_fee_schedule_as_of=LSE_FEE_SCHEDULE_VERIFIED_DATE,
             half_spread_bps=half_spread_bps,
             annual_expense_ratio=annual_expense_ratio,
             dividend_yield_annual=dividend_yield_annual,
@@ -387,6 +487,12 @@ class EtfCostModel:
     def name(self) -> str:
         pct = round(self.dividend_withholding_tax_rate * 100)
         return f"u2_{self.commission_plan}_{self.idle_cash_model}_tax{pct}pct"
+
+    def config_dict(self) -> dict[str, object]:
+        return {"model_type": "EtfCostModel", **asdict(self)}
+
+    def config_sha256(self) -> str:
+        return _config_sha256(self.config_dict())
 
     def holding_drag_per_period(
         self,
@@ -413,10 +519,13 @@ class EtfCostModel:
         var_comm = shares * self.per_share_usd + notional_usd * self.commission_bps * 1e-4
         raw_comm = max(self.min_commission_usd, var_comm)
         commission = min(raw_comm, self.max_commission_pct * notional_usd)
-        pass_through = (
+        var_exchange_pt = (
             shares * self.pass_through_per_share_usd + notional_usd * self.pass_through_bps * 1e-4
         )
-        return commission + pass_through
+        min_exchange_pt = self.pass_through_min_fee_native * self.external_fee_fx_to_settlement
+        exchange_fee = max(var_exchange_pt, min_exchange_pt)
+        clearing_fee = self.clearing_fee_per_trade_native * self.external_fee_fx_to_settlement
+        return commission + exchange_fee + clearing_fee
 
     def idle_cash_period_effect(
         self,
@@ -612,6 +721,18 @@ class MixedCostModel:
         joined = "+".join(k for k, _ in self.entries)
         return f"mixed({joined})"
 
+    def config_dict(self) -> dict[str, object]:
+        return {
+            "model_type": "MixedCostModel",
+            "default_key": self.default_key,
+            "cash_model_key": self.cash_model_key,
+            "holding_model_key": self.holding_model_key,
+            "entries": {k: mdl.config_dict() for k, mdl in self.entries},
+        }
+
+    def config_sha256(self) -> str:
+        return _config_sha256(self.config_dict())
+
     @property
     def idle_cash_model(self) -> str:
         return self.model_for_key(self.cash_model_key).idle_cash_model
@@ -673,7 +794,11 @@ CostModel = CryptoCostModel | EtfCostModel | MixedCostModel
 
 @dataclass(frozen=True)
 class TradeLeg:
-    """Single asset rebalance leg within one evaluation period."""
+    """Single asset rebalance leg within one evaluation period (billed as one trade/order).
+
+    Each non-zero `TradeLeg` (buy or sell) incurs one brokerage minimum check, one external
+    exchange-fee minimum check, and one fixed clearing fee under the routed `CostModel`.
+    """
 
     weight_delta: float
     adv_usd: float
@@ -933,11 +1058,13 @@ class CapacityCurve:
     optimal_capital_range_usd: tuple[float, float] | None
     max_capacity_usd: float | None
     points: tuple[CapacityPoint, ...]
+    cost_model_sha256: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {
             "label": self.label,
             "cost_model_name": self.cost_model_name,
+            "cost_model_sha256": self.cost_model_sha256,
             "idle_cash_model": self.idle_cash_model,
             "dividend_withholding_tax_rate": self.dividend_withholding_tax_rate,
             "stressed_cost_multiplier": self.stressed_cost_multiplier,
@@ -1186,6 +1313,7 @@ def build_capacity_curve(
     return CapacityCurve(
         label=label,
         cost_model_name=cost_model.name,
+        cost_model_sha256=cost_model.config_sha256(),
         idle_cash_model=cost_model.idle_cash_model,
         dividend_withholding_tax_rate=cost_model.dividend_withholding_tax_rate,
         stressed_cost_multiplier=stress_mult,

@@ -468,15 +468,77 @@ def _check_knowable(table: pl.DataFrame, label: str) -> None:
 
 
 def _clean_close_bars(klines: pl.DataFrame) -> pl.DataFrame:
-    """Valid positive finite close bars deduplicated identically to `prices_at`."""
-    return (
-        klines.select("symbol", "close", pl.col("knowable_time").cast(TIME))
-        .drop_nulls()
-        .filter(pl.col("close").is_finite() & (pl.col("close") > 0))
-        .sort("symbol", "knowable_time", "close")
-        .unique(subset=["symbol", "knowable_time"], keep="last", maintain_order=True)
-        .sort("symbol", "knowable_time")
+    """Validate positive finite close bars and deduplicate identical `(symbol, knowable_time)`.
+
+    Fails closed (`[invalid_close_bars]` / `[conflicting_duplicate_bar]`) on missing columns,
+    null/blank symbols, null/timezone-naive timestamps, null/non-finite/non-positive closes,
+    or duplicate `(symbol, knowable_time)` rows carrying differing close prices.
+    """
+    required_cols = {"symbol", "close", "knowable_time"}
+    missing_cols = sorted(required_cols - set(klines.columns))
+    if missing_cols:
+        raise ValueError(f"[invalid_close_bars] klines 缺少必需列：{', '.join(missing_cols)}")
+
+    empty = pl.DataFrame(schema={"symbol": pl.String, "knowable_time": TIME, "close": pl.Float64})
+    if klines.is_empty():
+        return empty
+
+    if klines.schema["symbol"] != pl.String:
+        raise ValueError("[invalid_close_bars] klines.symbol 列必须是字符串类型")
+    kt_dtype = klines.schema["knowable_time"]
+    if not isinstance(kt_dtype, pl.Datetime) or kt_dtype.time_zone is None:
+        raise ValueError("[invalid_close_bars] klines.knowable_time 必须是带时区的 Datetime")
+    if not klines.schema["close"].is_numeric():
+        raise ValueError("[invalid_close_bars] klines.close 列必须是数值类型")
+
+    if klines.filter(
+        pl.col("symbol").is_null() | (pl.col("symbol").str.strip_chars() == "")
+    ).height:
+        raise ValueError("[invalid_close_bars] klines 包含空或缺失 symbol")
+    if klines.filter(pl.col("knowable_time").is_null()).height:
+        raise ValueError("[invalid_close_bars] klines 包含缺失 knowable_time")
+
+    casted = klines.select(
+        pl.col("symbol"),
+        pl.col("knowable_time").cast(TIME),
+        pl.col("close").cast(pl.Float64),
     )
+    bad_close = casted.filter(
+        pl.col("close").is_null() | ~pl.col("close").is_finite() | (pl.col("close") <= 0.0)
+    )
+    if bad_close.height:
+        first = bad_close.sort("symbol", "knowable_time").row(0, named=True)
+        raise ValueError(
+            f"[invalid_close_bars] klines 包含 {bad_close.height} 条非法 close（示例："
+            f"{first['symbol']}@{first['knowable_time'].isoformat()} "
+            f"close={first['close']}）"
+        )
+
+    dedup_rows: list[tuple[str, datetime, float]] = []
+    seen: dict[tuple[str, datetime], float] = {}
+    for row in casted.sort("symbol", "knowable_time").to_dicts():
+        sym = str(row["symbol"])
+        kt = row["knowable_time"]
+        cl = float(row["close"])
+        key = (sym, kt)
+        prev = seen.get(key)
+        if prev is not None:
+            if not math.isclose(prev, cl, rel_tol=0.0, abs_tol=1e-12):
+                raise ValueError(
+                    f"[conflicting_duplicate_bar] 标的 {sym} 在 {kt.isoformat()} "
+                    f"存在重复冲突 close：{prev:g} vs {cl:g}"
+                )
+            continue
+        seen[key] = cl
+        dedup_rows.append((sym, kt, cl))
+
+    return pl.DataFrame(
+        {
+            "symbol": [r[0] for r in dedup_rows],
+            "knowable_time": pl.Series([r[1] for r in dedup_rows]).cast(TIME),
+            "close": [r[2] for r in dedup_rows],
+        }
+    ).sort("symbol", "knowable_time")
 
 
 def ewma_volatility_table(
@@ -787,16 +849,20 @@ def beta_neutralize_weights(
     At each rebalance time `t`:
     1. Enforces valid input schema/types and strict dollar neutrality (`long_gross == short_gross`
        within `dollar_neutral_tol * max(1.0, long_gross, short_gross)`) before tilting.
-    2. Estimates each held symbol's OLS beta against `benchmark_symbol` using ONLY overlapping
-       bar returns with `knowable_time <= t` over the latest `lookback_bars` benchmark bars
-       (falling back to beta=1.0 when fewer than `min_bars` overlap).
+    2. Estimates each held symbol's OLS beta against `benchmark_symbol` using ONLY close-to-close
+       return intervals whose exact `(start_knowable_time, end_knowable_time)` pair matches a
+       benchmark return interval with `end_knowable_time <= t` over the latest `lookback_bars`
+       benchmark intervals. Fails closed (`[insufficient_beta_samples]`) whenever fewer than
+       `min_bars` exact-interval pairs exist or benchmark return variance is zero; fails closed
+       (`[invalid_close_bars]` / `[conflicting_duplicate_bar]`) on bad or conflicting bars.
     3. Solves the monotone 1D KL-projection `w_L(theta) ~ w_L * exp(-theta * beta)` and
        `w_S(theta) ~ |w_S| * exp(+theta * beta)` on `[-max_tilt_theta, +max_tilt_theta]`.
     4. Runs unified post-condition validation across EVERY branch (including initially neutral
        inputs): exact leg & sign preservation, exact long/short gross & dollar neutrality,
        strict `max_single_weight` compliance, and `|net_beta| <= beta_tol`. Fails closed with
-       a tagged `ValueError` (`[input_infeasible]`, `[max_single_weight_breach]`, or
-       `[boundary_not_neutral]`) rather than silently returning an approximate or over-cap book.
+       a tagged `ValueError` (`[input_infeasible]`, `[insufficient_beta_samples]`,
+       `[max_single_weight_breach]`, or `[boundary_not_neutral]`) rather than silently
+       returning an approximate, fallback, or over-cap book.
     """
     if not isinstance(benchmark_symbol, str) or not benchmark_symbol.strip():
         raise ValueError("benchmark_symbol 必须是非空字符串")
@@ -896,26 +962,47 @@ def beta_neutralize_weights(
         sides_by_time[t] = (longs, shorts, h_l, h_s)
 
     needed_syms = sorted(set(w_norm["symbol"].unique().to_list()) | {benchmark_symbol})
-    bars = _clean_close_bars(klines.filter(pl.col("symbol").is_in(needed_syms)))
+    max_rebal_time = rebal_times[-1]
+    k_sub = klines.filter(pl.col("symbol").is_in(needed_syms))
+    if not k_sub.is_empty():
+        if "knowable_time" not in k_sub.columns:
+            raise ValueError("[invalid_close_bars] klines 缺少必需列：knowable_time")
+        kt_dtype = k_sub.schema["knowable_time"]
+        if not isinstance(kt_dtype, pl.Datetime) or kt_dtype.time_zone is None:
+            raise ValueError("[invalid_close_bars] klines.knowable_time 必须是带时区的 Datetime")
+        if k_sub.filter(pl.col("knowable_time").is_null()).height:
+            raise ValueError("[invalid_close_bars] klines 包含缺失 knowable_time")
+        k_sub = k_sub.filter(pl.col("knowable_time").cast(TIME) <= max_rebal_time)
+    bars = _clean_close_bars(k_sub)
     ret_df = (
-        bars.with_columns(ret=(pl.col("close") / pl.col("close").shift(1).over("symbol") - 1.0))
-        .filter(pl.col("ret").is_finite())
-        .select("symbol", "knowable_time", "ret")
-        .sort("symbol", "knowable_time")
+        bars.with_columns(
+            start_knowable_time=pl.col("knowable_time").shift(1).over("symbol"),
+            prev_close=pl.col("close").shift(1).over("symbol"),
+        )
+        .filter(pl.col("start_knowable_time").is_not_null())
+        .with_columns(ret=(pl.col("close") / pl.col("prev_close") - 1.0))
+        .select(
+            "symbol",
+            "start_knowable_time",
+            pl.col("knowable_time").alias("end_knowable_time"),
+            "ret",
+        )
+        .sort("symbol", "end_knowable_time", "start_knowable_time")
     )
 
-    # Index per-symbol `(knowable_time, ret)` maps for deterministic strictly causal lookups.
-    sym_returns: dict[str, dict[datetime, float]] = {}
-    bench_times: list[datetime] = []
-    bench_rets: list[float] = []
+    # Index exact `(start_knowable_time, end_knowable_time) -> ret` maps for strict pairing.
+    sym_interval_returns: dict[str, dict[tuple[datetime, datetime], float]] = {}
+    bench_intervals: list[tuple[datetime, datetime, float]] = []
+    bench_end_times: list[datetime] = []
     for row in ret_df.to_dicts():
         sym = str(row["symbol"])
-        kt = row["knowable_time"]
+        start_kt = row["start_knowable_time"]
+        end_kt = row["end_knowable_time"]
         r = float(row["ret"])
         if sym == benchmark_symbol:
-            bench_times.append(kt)
-            bench_rets.append(r)
-        sym_returns.setdefault(sym, {})[kt] = r
+            bench_intervals.append((start_kt, end_kt, r))
+            bench_end_times.append(end_kt)
+        sym_interval_returns.setdefault(sym, {})[(start_kt, end_kt)] = r
 
     out_rows: list[tuple[str, datetime, float]] = []
     lo_clip, hi_clip = float(beta_clip[0]), float(beta_clip[1])
@@ -924,35 +1011,39 @@ def beta_neutralize_weights(
         longs, shorts, h_l, h_s = sides_by_time[t]
         dn_limit = dn_tol * max(1.0, h_l, h_s)
 
-        end_pos = bisect.bisect_right(bench_times, t)
+        end_pos = bisect.bisect_right(bench_end_times, t)
         start_pos = max(0, end_pos - lb)
-        win_ts = bench_times[start_pos:end_pos]
-        win_br = bench_rets[start_pos:end_pos]
+        win_bench = bench_intervals[start_pos:end_pos]
 
         betas: dict[str, float] = {}
         for sym in sorted(set(longs) | set(shorts)):
-            if sym == benchmark_symbol:
-                betas[sym] = 1.0
-                continue
-            s_map = sym_returns.get(sym, {})
+            s_map = sym_interval_returns.get(sym, {})
             xs: list[float] = []
             ys: list[float] = []
-            for kt, br in zip(win_ts, win_br, strict=True):
-                sr = s_map.get(kt)
+            for b_start, b_end, br in win_bench:
+                sr = s_map.get((b_start, b_end))
                 if sr is not None:
                     xs.append(br)
                     ys.append(sr)
             if len(xs) < mb:
-                betas[sym] = 1.0
-                continue
+                raise ValueError(
+                    f"[insufficient_beta_samples] 调仓时刻 {t.isoformat()} 标的 {sym} "
+                    f"有效同区间收益配对样本仅 {len(xs)} 条，少于 min_bars={mb}"
+                    f"（lookback_bars={lb}），拒绝贝塔中性化"
+                )
             mx = sum(xs) / len(xs)
-            my = sum(ys) / len(ys)
             vx = sum((x - mx) * (x - mx) for x in xs)
             if vx <= 1e-18:
+                raise ValueError(
+                    f"[insufficient_beta_samples] 调仓时刻 {t.isoformat()} 标的 {sym} "
+                    f"配对基准收益方差为零（{len(xs)} 条样本），无法估计 OLS 贝塔"
+                )
+            if sym == benchmark_symbol:
                 betas[sym] = 1.0
-                continue
-            cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True))
-            betas[sym] = max(lo_clip, min(hi_clip, cov / vx))
+            else:
+                my = sum(ys) / len(ys)
+                cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True))
+                betas[sym] = max(lo_clip, min(hi_clip, cov / vx))
 
         min_b_l = min(betas[s] for s in longs)
         max_b_l = max(betas[s] for s in longs)
@@ -1071,10 +1162,22 @@ def beta_neutralize_weights(
 def _expected_bar_grid(
     t_start: datetime, t_end: datetime, bar_interval: timedelta
 ) -> list[datetime]:
-    """Canonical UTC bar-end grid aligned to `bar_interval` multiples in (t_start, t_end]."""
+    """Build exact UTC `bar_interval` grid partitioning `(t_start, t_end]` with zero gaps.
+
+    Each bar indexed by bar-end `kt` covers `(kt - bar_interval, kt]`. Full OHLC coverage
+    of `(t_start, t_end]` requires BOTH `t_start` and `t_end` to lie on exact UTC multiples
+    of `bar_interval`; any unaligned leading/trailing stub fails closed (`[unaligned_interval]`).
+    """
     step_us = int(bar_interval // timedelta(microseconds=1))
     start_us = int((t_start - _EPOCH_UTC) // timedelta(microseconds=1))
     end_us = int((t_end - _EPOCH_UTC) // timedelta(microseconds=1))
+    if start_us % step_us != 0 or end_us % step_us != 0:
+        raise ValueError(
+            f"[unaligned_interval] 持仓区间 ({t_start.isoformat()}, {t_end.isoformat()}] "
+            f"未对齐 bar_interval={bar_interval} 的 UTC 网格边界，存在未被 OHLC 覆盖的"
+            "首/尾残段，拒绝通过强平压力检验（如需非整点检验，请提供匹配的更细粒度 "
+            "bar_interval 与完整 OHLC）"
+        )
     first_k = (start_us // step_us) + 1
     last_k = end_us // step_us
     if last_k < first_k:
@@ -1084,7 +1187,13 @@ def _expected_bar_grid(
 
 @dataclass(frozen=True)
 class LiquidationStressResult:
-    """Outcome of conservative hour-by-hour maintenance-margin & gap stress verification."""
+    """Outcome of conservative bar-by-bar maintenance-margin & gap stress verification.
+
+    `data_complete=True` guarantees that every active holding interval `(t_k, t_{k+1}]`
+    evaluated before any liquidation event was exactly aligned to `bar_interval` UTC grid
+    boundaries and had valid, non-conflicting OHLC bars covering 100% of head, middle, and
+    tail sub-intervals for every held symbol.
+    """
 
     passed: bool
     leverage_multiplier: float
@@ -1135,20 +1244,20 @@ def hourly_liquidation_stress(
     min_required_margin_buffer: float = 2.5,
     shock_adverse_move: float = 0.0,
 ) -> LiquidationStressResult:
-    """Verify hour-by-hour worst-case intraday margin safety across rebalance intervals.
+    """Verify bar-by-bar worst-case intraday margin safety across rebalance intervals.
 
-    Bar granularity, timestamp semantics, and fail-closed integrity rules:
+    Bar granularity, interval coverage, and fail-closed integrity rules:
     - Bars are indexed by bar-end `knowable_time` (UTC, covering `(kt - bar_interval, kt]`).
-    - For each active holding interval `(t_k, t_{k+1}]`, builds the explicit canonical UTC
-      `bar_interval` grid strictly inside `(t_k, t_{k+1}]` and verifies that EVERY held symbol
-      has a valid, non-conflicting OHLC bar at EVERY expected grid timestamp (including when
-      all symbols simultaneously miss a bar). Never fabricates missing bars as flat `last_close`.
-    - Both entry (`t_k`) and exit (`t_{k+1}`) prices must be fresh within `max_staleness`.
-    - Any missing bar, invalid OHLC (`high < low`, non-positive/non-finite, `close` outside
-      `[low, high]`), conflicting duplicate `(symbol, knowable_time)`, empty expected grid, or
-      stale entry/exit price raises `ValueError` with full diagnostic context so incomplete data
-      can never be mistaken for `passed=True` or `liquidation_events == 0`.
-    - Within each verified hour `kt`, assumes every long simultaneously hits
+    - Every active holding interval `(t_k, t_{k+1}]` MUST align exactly to UTC `bar_interval`
+      boundaries (`[unaligned_interval]` otherwise) so that the union of checked OHLC bars
+      equals `(t_k, t_{k+1}]` with zero uncovered leading or trailing stubs.
+    - `max_staleness` checks entry/exit reference price availability ONLY and NEVER waives
+      OHLC grid coverage; every held symbol must have a valid, non-conflicting OHLC bar at
+      every grid timestamp in `(t_k, t_{k+1}]` (including when all symbols miss a bar).
+    - Any unaligned interval, missing bar, invalid OHLC (`high < low`, non-positive/non-finite,
+      `close` outside `[low, high]`), conflicting duplicate `(symbol, knowable_time)`, or stale
+      entry/exit price raises `ValueError` with full diagnostics.
+    - Within each verified bar `kt`, assumes every long simultaneously hits
       `low * (1 - shock_adverse_move)` while every short simultaneously hits
       `high * (1 + shock_adverse_move)`.
     - Passes iff `data_complete`, `hours_checked > 0`, `liquidation_events == 0`, and
@@ -1188,10 +1297,15 @@ def hourly_liquidation_stress(
     missing_kcols = sorted(required_kline_cols - set(klines.columns))
     if missing_kcols:
         raise ValueError(f"klines 缺少小时强平压测必需列：{', '.join(missing_kcols)}")
+    kt_dtype = klines.schema["knowable_time"]
+    if not isinstance(kt_dtype, pl.Datetime) or kt_dtype.time_zone is None:
+        raise ValueError("[invalid_ohlc] klines.knowable_time 必须是带时区的 Datetime")
 
     _unique(weights, "权重表")
     if weights.height and weights.filter(~pl.col("weight").is_finite()).height:
         raise ValueError("权重表包含缺失或非有限权重")
+    if any(t.tzinfo is None or t.utcoffset() is None for t in times):
+        raise ValueError("[unaligned_interval] times 必须全部为带时区的 UTC 时间戳")
     times_norm: list[datetime] = _times(times)["time"].to_list()
     if len(times_norm) < 2:
         raise ValueError("times 至少需要 2 个调仓时刻")
@@ -1236,10 +1350,23 @@ def hourly_liquidation_stress(
         legs = w_by_time.get(t_start)
         if not legs:
             continue
+        active_raw = [
+            (sym, raw_w) for sym, raw_w in sorted(legs, key=lambda kv: kv[0]) if abs(raw_w) > TINY
+        ]
+        if not active_raw:
+            continue
+
+        # Check exact UTC grid boundary alignment BEFORE price freshness so unaligned
+        # leading/trailing stubs can NEVER pass by relaxing max_staleness.
+        expected_grid = _expected_bar_grid(t_start, t_end, bar_interval)
+        if not expected_grid:
+            raise ValueError(
+                f"[empty_expected_grid] 持仓区间 ({t_start.isoformat()}, {t_end.isoformat()}] "
+                f"内无任何完整 {bar_interval} 预期网格点，无法执行强平压力检验"
+            )
+
         scaled_legs: list[tuple[str, float, float, float]] = []
-        for sym, raw_w in sorted(legs, key=lambda kv: kv[0]):
-            if abs(raw_w) <= TINY:
-                continue
+        for sym, raw_w in active_raw:
             entry_rec = px_map.get((sym, t_start))
             exit_rec = px_map.get((sym, t_end))
             if entry_rec is None or not entry_rec[1]:
@@ -1256,15 +1383,6 @@ def hourly_liquidation_stress(
                 )
             scaled_legs.append((sym, raw_w * lev, entry_rec[0], exit_rec[0]))
 
-        if not scaled_legs:
-            continue
-
-        expected_grid = _expected_bar_grid(t_start, t_end, bar_interval)
-        if not expected_grid:
-            raise ValueError(
-                f"[empty_expected_grid] 持仓区间 ({t_start.isoformat()}, {t_end.isoformat()}] "
-                f"内无任何完整 {bar_interval} 预期网格点，无法执行强平压力检验"
-            )
         expected_hours_total += len(expected_grid)
 
         # Validate EVERY raw OHLC bar for held symbols inside (t_start, t_end] before stepping.

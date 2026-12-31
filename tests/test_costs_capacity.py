@@ -528,23 +528,29 @@ def test_tbill_direct_rebalance_charges_commission_and_spread_including_full_exi
 
 
 def test_ireland_ucits_lse_cost_model_commission_and_split_tax_rates():
-    """Decision 0060: Ireland UCITS LSE 5 bps / $1.70 min + 15% equity WHT / 0% T-bill WHT."""
+    """Decision 0060: Ireland UCITS LSE 5 bps/$1.70 + GBP 0.10 min exch + GBP 0.06 clearing."""
     ucits = costs.EtfCostModel.ibkr_lse_ireland_ucits()
     assert ucits.commission_plan == "ibkr_lse_ucits_tiered"
     assert ucits.dividend_withholding_tax_rate == 0.15
     assert ucits.idle_cash_tax_rate == 0.0
     assert ucits.min_commission_usd == 1.70
     assert ucits.commission_bps == 5.0
+    assert ucits.pass_through_min_fee_native == 0.10
+    assert ucits.clearing_fee_per_trade_native == 0.06
+    assert ucits.external_fee_currency == "GBP"
+    assert ucits.settlement_currency == "USD"
+    assert ucits.external_fee_fx_to_settlement == costs.DEFAULT_LSE_GBP_TO_USD_RATE
 
-    # Small leg ($500) hits $1.70 floor + 0.45 bps pass-through + 2 bps spread + impact.
+    fx = costs.DEFAULT_LSE_GBP_TO_USD_RATE  # 1.27 USD/GBP
+    # Small leg ($500): $1.70 min + max($0.0225, £0.10*1.27) exch + £0.06*1.27 clearing.
     c_small, _, _ = ucits.leg_cost_usd(500.0, daily_vol=0.01, adv_usd=50_000_000.0)
-    exp_small_comm = 1.70 + 500.0 * 0.45e-4
+    exp_small_comm = 1.70 + 0.10 * fx + 0.06 * fx
     exp_small_mkt = 500.0 * (2.0e-4 + 0.15 * 0.01 * math.sqrt(500.0 / 50_000_000.0))
     assert math.isclose(c_small, exp_small_comm + exp_small_mkt, rel_tol=1e-12)
 
-    # Large leg ($50,000) switches to proportional 5 bps ($25 > $1.70) + pass-through.
+    # Large leg ($50,000): 5 bps ($25) + 0.45 bps ($2.25 > $0.127 min) + £0.06*1.27 clearing.
     c_large, _, _ = ucits.leg_cost_usd(50_000.0, daily_vol=0.01, adv_usd=50_000_000.0)
-    exp_large_comm = 50_000.0 * (5.0e-4 + 0.45e-4)
+    exp_large_comm = 50_000.0 * (5.0e-4 + 0.45e-4) + 0.06 * fx
     exp_large_mkt = 50_000.0 * (2.0e-4 + 0.15 * 0.01 * math.sqrt(50_000.0 / 50_000_000.0))
     assert math.isclose(c_large, exp_large_comm + exp_large_mkt, rel_tol=1e-12)
 
@@ -667,6 +673,7 @@ def test_mixed_cost_model_heterogeneous_u1_u2_routing_and_capacity_curve():
     )
     assert len(curve.points) == 3
     assert curve.cost_model_name == "mixed(u1_crypto+u2_ucits)"
+    assert curve.cost_model_sha256 == mixed.config_sha256()
 
     # Unknown cost_model_key fails closed!
     bad_execs = [
@@ -684,3 +691,146 @@ def test_mixed_cost_model_heterogeneous_u1_u2_routing_and_capacity_curve():
         costs.simulate_cost_adjusted_returns(
             bad_execs, mixed, capital_usd=10_000.0, periods_per_year=365.0
         )
+
+
+def test_p66_06_lse_ucits_exchange_min_clearing_fee_fx_and_identity():
+    """P66-06 regression: LSE ETF exchange min (GBP 0.10), clearing (GBP 0.06), FX & identity."""
+    # 1. GBP settlement currency (fx=1.0): exact £0.10 min below £2,222.22, 0.45 bps above, + £0.06.
+    from dataclasses import replace
+
+    gbp_m = costs.EtfCostModel.ibkr_lse_ireland_ucits(
+        settlement_currency="GBP",
+        min_commission_usd=1.00,
+        half_spread_bps=0.0,
+    )
+    assert gbp_m.external_fee_fx_to_settlement == 1.0
+    gbp_m_no_imp = replace(gbp_m, impact_coeff=0.0)
+    # Small trade (£500): broker £1.00 + exchange min £0.10 (NOT £0.0225!) + clearing £0.06 = £1.16.
+    c_gbp_small, _, _ = gbp_m_no_imp.leg_cost_usd(500.0, daily_vol=0.01, adv_usd=50_000_000.0)
+    assert math.isclose(c_gbp_small, 1.00 + 0.10 + 0.06, abs_tol=1e-12)
+
+    # Large trade (£50,000): broker £25.00 + proportional exchange £2.25 + clearing £0.06 = £27.31.
+    c_gbp_large, _, _ = gbp_m_no_imp.leg_cost_usd(50_000.0, daily_vol=0.01, adv_usd=50_000_000.0)
+    assert math.isclose(c_gbp_large, 25.00 + 2.25 + 0.06, abs_tol=1e-12)
+
+    # Reject non-1.0 FX when settlement_currency == external_fee_currency == GBP.
+    with pytest.raises(ValueError, match=r"external_fee_fx_to_settlement 必须为 1\.0"):
+        costs.EtfCostModel.ibkr_lse_ireland_ucits(
+            settlement_currency="GBP", gbp_to_settlement_rate=1.25
+        )
+
+    # Reject EUR settlement without explicit gbp_to_settlement_rate.
+    with pytest.raises(ValueError, match="gbp_to_settlement_rate"):
+        costs.EtfCostModel.ibkr_lse_ireland_ucits(settlement_currency="EUR")
+
+    # 2. USD settlement currency: FX direction & exact numerical sensitivity (1.25 vs 1.35 USD/GBP).
+    usd_125 = costs.EtfCostModel.ibkr_lse_ireland_ucits(
+        settlement_currency="USD",
+        gbp_to_settlement_rate=1.25,
+        half_spread_bps=0.0,
+    )
+    usd_135 = costs.EtfCostModel.ibkr_lse_ireland_ucits(
+        settlement_currency="USD",
+        gbp_to_settlement_rate=1.35,
+        half_spread_bps=0.0,
+    )
+    # Stronger GBP (1.35 > 1.25) MUST increase USD cost by exactly (£0.10 + £0.06) * 0.10 = $0.016
+    # on a small $500 trade, and by £0.06 * 0.10 = $0.006 on a large $50,000 trade!
+    c_s_125, _, _ = usd_125.leg_cost_usd(500.0, daily_vol=0.0, adv_usd=50_000_000.0)
+    c_s_135, _, _ = usd_135.leg_cost_usd(500.0, daily_vol=0.0, adv_usd=50_000_000.0)
+    assert math.isclose(c_s_125, 1.70 + 0.10 * 1.25 + 0.06 * 1.25, abs_tol=1e-12)
+    assert math.isclose(c_s_135, 1.70 + 0.10 * 1.35 + 0.06 * 1.35, abs_tol=1e-12)
+    assert math.isclose(c_s_135 - c_s_125, 0.16 * 0.10, abs_tol=1e-12)
+
+    c_l_125, _, _ = usd_125.leg_cost_usd(50_000.0, daily_vol=0.0, adv_usd=50_000_000.0)
+    c_l_135, _, _ = usd_135.leg_cost_usd(50_000.0, daily_vol=0.0, adv_usd=50_000_000.0)
+    assert math.isclose(c_l_125, 25.0 + 2.25 + 0.06 * 1.25, abs_tol=1e-12)
+    assert math.isclose(c_l_135, 25.0 + 2.25 + 0.06 * 1.35, abs_tol=1e-12)
+    assert math.isclose(c_l_135 - c_l_125, 0.06 * 0.10, abs_tol=1e-12)
+
+    # Identical config + FX snapshot produces deterministic identical costs & SHA-256 identity.
+    usd_125_clone = costs.EtfCostModel.ibkr_lse_ireland_ucits(
+        settlement_currency="USD",
+        gbp_to_settlement_rate=1.25,
+        half_spread_bps=0.0,
+    )
+    assert usd_125.config_sha256() == usd_125_clone.config_sha256()
+    assert usd_125.leg_cost_usd(500.0, daily_vol=0.01, adv_usd=50_000_000.0) == (
+        usd_125_clone.leg_cost_usd(500.0, daily_vol=0.01, adv_usd=50_000_000.0)
+    )
+
+    # 3. Buy (+0.05) and sell (-0.05) TradeLegs in same period each incur one trade's LSE fees
+    #    under MixedCostModel, while crypto TradeLeg is completely unaffected by LSE fees.
+    crypto = costs.CryptoCostModel(use_maker=True, half_spread_bps=1.0, impact_coeff=0.0)
+    mixed_125 = costs.MixedCostModel.from_models(
+        {"u1": crypto, "u2": usd_125},
+        default_key="u1",
+        cash_model_key="u1",
+        holding_model_key="u2",
+    )
+    mixed_135 = costs.MixedCostModel.from_models(
+        {"u1": crypto, "u2": usd_135},
+        default_key="u1",
+        cash_model_key="u1",
+        holding_model_key="u2",
+    )
+    execs = [
+        costs.PeriodExecution(
+            gross_return=0.002,
+            invested_weight=0.5,
+            idle_cash_weight=0.5,
+            legs=(
+                (
+                    costs.TradeLeg(0.05, adv_usd=50_000_000.0, daily_vol=0.0, cost_model_key="u2"),
+                    costs.TradeLeg(-0.05, adv_usd=50_000_000.0, daily_vol=0.0, cost_model_key="u2"),
+                    costs.TradeLeg(0.05, adv_usd=50_000_000.0, daily_vol=0.0, cost_model_key="u1"),
+                )
+                if i == 0
+                else ()
+            ),
+        )
+        for i in range(6)
+    ]
+    sim = costs.simulate_cost_adjusted_returns(
+        execs, mixed_125, capital_usd=10_000.0, periods_per_year=252.0
+    )
+    # Two $500 LSE legs (buy + sell) + one $500 crypto leg (2 bps maker + 1 bps spread = $0.15).
+    exp_p0_usd = 2.0 * (1.70 + 0.16 * 1.25) + 500.0 * 3.0e-4
+    assert math.isclose(sim.exec_cost_returns[0] * 10_000.0, exp_p0_usd, abs_tol=1e-12)
+
+    # 4. Changing FX or LSE external fee params MUST change cost model & CapacityCurve identity!
+    usd_diff_clear = costs.EtfCostModel.ibkr_lse_ireland_ucits(
+        settlement_currency="USD",
+        gbp_to_settlement_rate=1.25,
+        clearing_fee_gbp=0.08,
+        half_spread_bps=0.0,
+    )
+    assert (
+        len({usd_125.config_sha256(), usd_135.config_sha256(), usd_diff_clear.config_sha256()}) == 3
+    )
+    assert mixed_125.config_sha256() != mixed_135.config_sha256()
+
+    rng = random.Random(20261231)
+    cap_execs = [
+        costs.PeriodExecution(
+            gross_return=0.001 + rng.gauss(0.0, 0.005),
+            invested_weight=0.5,
+            idle_cash_weight=0.5,
+            legs=(
+                (costs.TradeLeg(0.05, adv_usd=50_000_000.0, daily_vol=0.01, cost_model_key="u2"),)
+                if i % 5 == 0
+                else ()
+            ),
+        )
+        for i in range(60)
+    ]
+    curve_125 = costs.build_capacity_curve(
+        cap_execs, mixed_125, periods_per_year=252.0, capital_grid_usd=(5_000.0, 50_000.0)
+    )
+    curve_135 = costs.build_capacity_curve(
+        cap_execs, mixed_135, periods_per_year=252.0, capital_grid_usd=(5_000.0, 50_000.0)
+    )
+    assert curve_125.cost_model_sha256 == mixed_125.config_sha256()
+    assert curve_135.cost_model_sha256 == mixed_135.config_sha256()
+    assert curve_125.cost_model_sha256 != curve_135.cost_model_sha256
+    assert curve_125.to_dict()["cost_model_sha256"] == mixed_125.config_sha256()

@@ -38,15 +38,15 @@
    - **修复 Bug #2（跨日历休市持仓）**：`SleeveSeries`（及 `TsmomSleeveResult.to_sleeve_series`）新增可选字段 `calendar_id: str | None = None`（纳入 `_hash_sleeve_series` 指纹）与 `cost_model_key: str | None = None`（透传至 `TradeLeg`）。当 `calendar_id` 非空且某日为确定性市场休市日（`not is_trading_day(calendar_id, dt)` 且该槽位已开跑）时，**严格因果地冻结既有漂移权重不动（0 交易腿、0 收益、延续上次已知槽内投资比例与股息率、不诱发其他开市槽位周末来回换手）**；若在正常交易日缺席仍强制清仓。`calendar_id=None` 保持完全兼容旧行为。
    - **接入 `gates.ewma_correlation`**：`UnifiedModelConfig` 新增 `risk_budgeting_method`（默认 `"inverse_ewma_vol"`，可选 `"corr_penalized_inverse_vol"`）、`ewma_corr_half_life = 40.0`、`min_corr_periods = 20`，均纳入 `UnifiedRunSettings.skill_basis_key()`。在 `"corr_penalized_inverse_vol"` 模式下，基于共同交易日严格滞后至 `t-1` 的 `gates.ewma_correlation` 按克隆不变因子 $1 + \sum_{j \neq i} \max(0, \rho_{ij})$ 对高相关抱团槽位降权，并用因果协方差估计预热期 `ex_ante_vol`。
    - **前置阶梯回撤熔断**：`UnifiedModelConfig` 新增可选 `drawdown_tiers: tuple[tuple[float, float], ...] = ()`（严格递增回撤门槛配严格递减风险缩放系数，例如 `((0.15, 0.70), (0.22, 0.40))`，纳入 `skill_basis_key()`），严格基于 `t-1` 统计口径权益触发、单向升档并在升档当日绕过不交易带立即减仓、回到历史新高后复位；空元组保持原有 `hard_drawdown_cap_sigma` 逻辑不变。
-4. **扩展 `src/sqp/research/costs.py` 支持爱尔兰 UCITS、生息抵押与异构成本路由**：
-   - `EtfCostModel` 新增可选 `commission_bps = 0.0` 与 `idle_cash_tax_rate: float | None = None`（零改动现有默认值行为），并新增工厂方法 `EtfCostModel.ibkr_lse_ireland_ucits(...)`（IBKR Pro LSE 美元计价阶梯佣金 `5 bps` / 最低 `$1.70`，美股默认 `15%` 美爱协定股息税、爱尔兰短债 ETF 默认 `0%` 闲置现金税）。
+4. **扩展 `src/sqp/research/costs.py` 支持爱尔兰 UCITS、生息抵押、异构成本路由与配置指纹（闭合第 53 轮 P66-06）**：
+   - `EtfCostModel` 新增可选 `commission_bps = 0.0`、`idle_cash_tax_rate: float | None = None`、`pass_through_min_fee_native = 0.0`、`clearing_fee_per_trade_native = 0.0`、`external_fee_currency = "USD"`、`settlement_currency = "USD"`、`external_fee_fx_to_settlement = 1.0` 与 `external_fee_schedule_as_of = ""`（零改动现有美国 ETF 默认值行为），并新增工厂方法 `EtfCostModel.ibkr_lse_ireland_ucits(...)`：按 2026-12-31 实时复核的 IBKR UK 官方 LSE 费率页（`interactivebrokers.co.uk/en/accounts/fees/LSEstkfees.php`）精确建模 IBKR Pro Tiered 佣金（`5 bps` / 最低 `$1.70`）、ETF 交易所费用 `max(Trade Value × 0.000045, GBP 0.10 × FX)` 与每笔固定清算费 `GBP 0.06 × FX`（显式可复现 FX 快照 `gbp_to_settlement_rate`，美元默认 `1.27`、英镑强制 `1.0`、欧元须显式传入；明示每条非零 `TradeLeg` 按单笔独立成交计费），美股默认 `15%` 美爱协定股息税、爱尔兰短债 ETF 默认 `0%` 闲置现金税。
    - `CryptoCostModel` 新增可选生息抵押字段 `collateral_yield_fraction = 0.0`、`collateral_yield_spread_annual = 0.0050`（默认 `0.0` 与旧行为逐比特一致）。
-   - `TradeLeg` 新增可选 `cost_model_key: str | None = None`，并新增 `MixedCostModel` 按腿路由异构成本模型，无缝兼容 `simulate_cost_adjusted_returns` 与 `build_capacity_curve`。
-5. **在 `src/sqp/research/engine.py` 新增四项纯确定性横截面组合与风控函数（天然受研究边界白名单覆盖）**：
-   - `ewma_volatility_table`：严格因果滞后单合约 EWMA 年化波动率表；
+   - `TradeLeg` 新增可选 `cost_model_key: str | None = None`，新增 `MixedCostModel` 按腿路由异构成本模型，并为 `CryptoCostModel`/`EtfCostModel`/`MixedCostModel` 增加确定性 `config_sha256()` 及写入 `CapacityCurve.cost_model_sha256`。
+5. **在 `src/sqp/research/engine.py` 新增四项纯确定性横截面组合与风控函数（天然受研究边界白名单覆盖，并闭合第 52/53 轮 P66-01..P66-05）**：
+   - `ewma_volatility_table`：严格因果滞后单合约 EWMA 年化波动率表（底层 `_clean_close_bars` 严格拒收非法/无时区/非正/重复冲突 close）；
    - `rank_buffer_weights`：支持滞后进/出排名缓冲带（`enter_frac <= exit_frac`）、小资金单侧最大持仓数上限（`max_names_per_side`）、逆波动率配权与单腿权重上限的严格因果美元中性权重构造；
-   - `beta_neutralize_weights`：基于严格滞后滚动 BTC 贝塔的指数倾斜（KL 最小扰动）贝塔中性化；前置逐日强检多空美元中性与合法输入，在所有分支（含初始已中性与初始超限）统一校验保号、精确多空总敞口、单腿权重上限 `max_single_weight` 与 `|net_beta| <= beta_tol`，任何输入不可行、超限或触及倾斜边界未达标一律按明确诊断标签（`[input_infeasible]` / `[max_single_weight_breach]` / `[boundary_not_neutral]`）fail-closed 拒收，绝不静默返回近似或超限组合；
-   - `hourly_liquidation_stress`（输出 `LiquidationStressResult`）：按显式规范 UTC 小时网格（`bar_interval`，默认 1h）逐小时校验每只持仓标的的完整 OHLC 连续性、OHLC 合法性与无冲突去重，同时校验入场与出场价格新鲜度（`max_staleness`）；任何单资产缺小时、全市场缺小时、连续缺口、无效/冲突 OHLC 或出场过期均 fail-closed 抛异常并列明标的、时间戳与区间，绝不用上期收盘价伪造零波动；在完整行情下执行最坏同向插针与可选闪崩跳空维持保证金安全垫检验。
+   - `beta_neutralize_weights`（闭合 P66-02 / P66-03 / P66-05）：前置逐日强检多空美元中性与合法输入；收益携带精确 `(start_knowable_time, end_knowable_time)` 区间键且仅允许起止完全一致的同区间配对（缺 bar 产生的跨期收益绝不与单期基准收益错配），重复冲突 close 显式拒收，有效配对少于 `min_bars` 或方差为零默认 `[insufficient_beta_samples]` fail-closed（绝不静默回退 `beta=1.0`）；所有分支统一校验保号、精确多空总敞口、`max_single_weight` 与 `|net_beta| <= beta_tol`，不可行/超限/触及边界一律带诊断标签拒收；
+   - `hourly_liquidation_stress`（输出 `LiquidationStressResult`，闭合 P66-01 / P66-04）：要求每个活跃持仓区间 `(t_k, t_{k+1}]` 严格对齐 `bar_interval`（默认 1h）的 UTC 网格边界（任何非整点首/尾未覆盖残段直接抛 `[unaligned_interval]`，绝不借 `max_staleness` 放行），逐 bar 逐持仓标的强检完整无冲突合法 OHLC 与出/入场价格新鲜度，在完整覆盖数据上执行最坏同向插针与可选闪崩跳空维持保证金安全垫检验。
 
 ## 后果
 
