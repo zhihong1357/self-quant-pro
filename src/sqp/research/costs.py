@@ -44,18 +44,23 @@ DEFAULT_CAPITAL_GRID_USD: tuple[float, ...] = (
 VALID_IDLE_CASH_MODELS = frozenset({"none", "risk_free", "ibkr_cash", "tbill_etf", "tbill_direct"})
 U2_IDLE_CASH_MODELS: tuple[str, ...] = ("ibkr_cash", "tbill_etf", "tbill_direct")
 
-# Official IBKR UK LSE (LSE, LSEETF, LSEIOB1) ETF fee schedules, verified live 2026-12-31
-# (Asia/Kuala_Lumpur; 2026-12-30 UTC):
+# Official IBKR UK LSE (LSE, LSEETF, LSEIOB1) ETF fee schedules, verified live 2027-01-02
+# (Asia/Kuala_Lumpur; 2027-01-01 UTC):
 # - Third-party venue fees: https://www.interactivebrokers.co.uk/en/accounts/fees/LSEstkfees.php
 #   * ETFs Exchange Fee: max(Trade Value * 0.000045, GBP 0.10 per Trade)
 #   * Clearing Fee (All): GBP 0.06 per Trade
-# - Brokerage tiered commissions (UK):
-#   https://www.interactivebrokers.co.uk/en/pricing/commissions-stocks-europe.php
-#   * 0.05% (5 bps) of trade value; per-order minimum USD 1.70 / GBP 1.00 / EUR 1.25.
+# - Brokerage tiered commissions (UK, Tier I rate):
+#   https://www.interactivebrokers.co.uk/en/pricing/commissions-stocks.php
+#   * Rate modeled: first monthly volume tier 0.05% (5 bps) of trade value (does NOT model
+#     monthly cumulative volume tier discounts below 5 bps).
+#   * Per-order minimum / maximum by settlement currency:
+#       USD: min USD 1.70, max USD 39.00
+#       GBP: min GBP 1.00, max None (uncapped)
+#       EUR: min EUR 1.25, max EUR 29.00
 # - All internal cost outputs (`leg_cost_usd`, `simulate_cost_adjusted_returns`, capacity curves)
 #   are strictly denominated in USD. FX rates are NEVER hardcoded or fetched at runtime and must
 #   be provided explicitly by the caller (fail-closed if omitted or invalid).
-LSE_FEE_SCHEDULE_VERIFIED_DATE = "2026-12-31"
+LSE_FEE_SCHEDULE_VERIFIED_DATE = "2027-01-02"
 LSE_ETF_EXCHANGE_FEE_BPS = 0.45
 LSE_ETF_EXCHANGE_MIN_FEE_GBP = 0.10
 LSE_CLEARING_FEE_GBP = 0.06
@@ -64,7 +69,13 @@ LSE_TIERED_MIN_COMMISSION_BY_CURRENCY: Mapping[str, float] = {
     "GBP": 1.00,
     "EUR": 1.25,
 }
+LSE_TIERED_MAX_COMMISSION_BY_CURRENCY: Mapping[str, float | None] = {
+    "USD": 39.00,
+    "GBP": None,
+    "EUR": 29.00,
+}
 VALID_SETTLEMENT_CURRENCIES = frozenset({"USD", "GBP", "EUR"})
+_UNSET = object()
 
 
 def _config_sha256(payload: Mapping[str, object]) -> str:
@@ -257,7 +268,7 @@ class EtfCostModel:
     commission_plan: str = "ibkr_pro_tiered"
     per_share_usd: float = 0.0035
     min_commission_usd: float = 0.35
-    max_commission_pct: float = 0.01
+    max_commission_pct: float | None = 0.01
     pass_through_per_share_usd: float = 0.0002
     pass_through_bps: float = 0.25
     half_spread_bps: float = 1.5
@@ -283,6 +294,7 @@ class EtfCostModel:
     commission_bps: float = 0.0
     idle_cash_tax_rate: float | None = None
     min_commission_native: float | None = None
+    max_commission_native: float | None = None
     pass_through_min_fee_native: float = 0.0
     clearing_fee_per_trade_native: float = 0.0
     settlement_currency: str = "USD"
@@ -310,9 +322,10 @@ class EtfCostModel:
         _check_non_negative(self.per_share_usd, "per_share_usd")
         _check_non_negative(self.commission_bps, "commission_bps")
         min_comm_usd = _check_non_negative(self.min_commission_usd, "min_commission_usd")
-        max_pct = _check_non_negative(self.max_commission_pct, "max_commission_pct")
-        if max_pct > 1.0:
-            raise ValueError("max_commission_pct 不能超过 1.0")
+        if self.max_commission_pct is not None:
+            max_pct = _check_non_negative(self.max_commission_pct, "max_commission_pct")
+            if max_pct > 1.0:
+                raise ValueError("max_commission_pct 不能超过 1.0")
         _check_non_negative(self.pass_through_per_share_usd, "pass_through_per_share_usd")
         _check_non_negative(self.pass_through_bps, "pass_through_bps")
         _check_non_negative(self.pass_through_min_fee_native, "pass_through_min_fee_native")
@@ -379,15 +392,23 @@ class EtfCostModel:
                     f"settlement_currency={self.settlement_currency!r} 必须显式提供原始币种 "
                     "min_commission_native（禁止直接把非 USD 数值写入 min_commission_usd）"
                 )
+            lower_native = min_comm_usd
         else:
-            min_comm_native = _check_non_negative(
-                self.min_commission_native, "min_commission_native"
-            )
-            expected_usd = min_comm_native * set_fx
+            lower_native = _check_non_negative(self.min_commission_native, "min_commission_native")
+            expected_usd = lower_native * set_fx
             if not math.isclose(min_comm_usd, expected_usd, rel_tol=1e-12, abs_tol=1e-12):
                 raise ValueError(
                     f"min_commission_usd={min_comm_usd:g} 与 "
                     f"min_commission_native * settlement_to_usd_rate={expected_usd:g} 不一致"
+                )
+
+        if self.max_commission_native is not None:
+            max_comm_native = _check_non_negative(
+                self.max_commission_native, "max_commission_native"
+            )
+            if max_comm_native < lower_native - 1e-12:
+                raise ValueError(
+                    f"max_commission_native={max_comm_native:g} 不能小于 最低佣金 {lower_native:g}"
                 )
 
         if not isinstance(self.external_fee_schedule_as_of, str):
@@ -492,6 +513,7 @@ class EtfCostModel:
         idle_cash_model: str = "tbill_etf",
         commission_bps: float = 5.0,
         min_commission_native: float | None = None,
+        max_commission_native: float | object | None = _UNSET,
         pass_through_bps: float = LSE_ETF_EXCHANGE_FEE_BPS,
         pass_through_min_fee_gbp: float = LSE_ETF_EXCHANGE_MIN_FEE_GBP,
         clearing_fee_gbp: float = LSE_CLEARING_FEE_GBP,
@@ -500,26 +522,30 @@ class EtfCostModel:
     ) -> EtfCostModel:
         """IBKR Pro Tiered LSE Ireland-domiciled accumulating UCITS ETFs (all outputs in USD).
 
-        Official IBKR UK fee schedules verified live on 2026-12-31 (Asia/Kuala_Lumpur; IBKR may
+        Official IBKR UK fee schedules verified live on 2027-01-02 (Asia/Kuala_Lumpur; IBKR may
         revise rates over time):
-        - Brokerage (`https://www.interactivebrokers.co.uk/en/pricing/commissions-stocks-europe.php`,
-          UK Tiered): `5 bps` of trade value in `settlement_currency`, minimum `USD 1.70` /
-          `GBP 1.00` / `EUR 1.25` per order, converted to USD via `settlement_to_usd_rate`.
+        - Brokerage (`https://www.interactivebrokers.co.uk/en/pricing/commissions-stocks.php`,
+          UK Tiered, Tier I scope only — does NOT model monthly cumulative volume discounts below
+          5 bps): `5 bps` of trade value in `settlement_currency`, bounded in `settlement_currency`
+          by per-order minimum / maximum (`USD`: `1.70` / `39.00`; `GBP`: `1.00` / `None` uncapped;
+          `EUR`: `1.25` / `29.00`), then converted to USD via `settlement_to_usd_rate`. No US 1%
+          percentage cap (`max_commission_pct=None`).
         - LSE ETF Exchange Fee (`https://www.interactivebrokers.co.uk/en/accounts/fees/LSEstkfees.php`):
-          `max(trade_value_gbp * 0.000045, GBP 0.10)`, converted to USD via `gbp_to_usd_rate`.
+          `max(trade_value_gbp * 0.000045, GBP 0.10)`, converted to USD via `gbp_to_usd_rate`
+          (strictly isolated from brokerage commission caps).
         - LSE Clearing Fee (All): `GBP 0.06` per model `TradeLeg`, converted to USD via
-          `gbp_to_usd_rate`.
+          `gbp_to_usd_rate` (strictly isolated from brokerage commission caps).
         - UK SDRT (0.5%) is excluded because Ireland-domiciled UCITS ETFs are exempt.
 
         Explicit FX & reproducibility:
         - `gbp_to_usd_rate` (1 GBP = x USD) is ALWAYS REQUIRED (never hardcoded or fetched);
           omitting it or passing a non-positive/non-finite/non-numeric value fails closed.
         - When `settlement_currency == "EUR"`, `eur_to_usd_rate` (1 EUR = x USD) is ALSO REQUIRED
-          to convert EUR brokerage minimums to USD; supplying `eur_to_usd_rate` for non-EUR
+          to convert EUR brokerage bounds to USD; supplying `eur_to_usd_rate` for non-EUR
           settlement is rejected to avoid unused configuration.
         - Regardless of `settlement_currency`, `leg_cost_usd(notional_usd, ...)` ALWAYS returns
-          USD. FX rates, currency fields, and `fx_as_of` are hashed into `config_sha256()` and
-          `CapacityCurve.cost_model_sha256`.
+          USD. FX rates, currency fields, min/max bounds, and `fx_as_of` are hashed into
+          `config_sha256()` and `CapacityCurve.cost_model_sha256`.
         """
         if settlement_currency not in VALID_SETTLEMENT_CURRENCIES:
             raise ValueError(
@@ -552,13 +578,23 @@ class EtfCostModel:
             if min_commission_native is None
             else _check_non_negative(min_commission_native, "min_commission_native")
         )
+        if max_commission_native is _UNSET:
+            max_comm_nat = LSE_TIERED_MAX_COMMISSION_BY_CURRENCY[settlement_currency]
+        elif max_commission_native is None:
+            max_comm_nat = None
+        else:
+            max_comm_nat = _check_non_negative(
+                max_commission_native,  # type: ignore[arg-type]
+                "max_commission_native",
+            )
         return cls(
             commission_plan="ibkr_lse_ucits_tiered",
             per_share_usd=0.0,
             commission_bps=commission_bps,
             min_commission_native=min_comm_nat,
+            max_commission_native=max_comm_nat,
             min_commission_usd=min_comm_nat * set_fx,
-            max_commission_pct=0.01,
+            max_commission_pct=None,
             pass_through_per_share_usd=0.0,
             pass_through_bps=pass_through_bps,
             pass_through_min_fee_native=pass_through_min_fee_gbp,
@@ -625,19 +661,33 @@ class EtfCostModel:
         set_fx = self.settlement_to_usd_rate
         ext_fx = self.external_fee_to_usd_rate
 
-        # 1. Brokerage commission: evaluate in `settlement_currency` when `min_commission_native`
-        #    is explicitly specified, then convert to USD via `settlement_to_usd_rate`.
+        # 1. Brokerage commission (strictly converted to USD; isolated from venue/clearing fees):
+        #    When `min_commission_native` is set, evaluate variable rate, currency-native floor,
+        #    and optional currency-native cap in `settlement_currency`, then convert to USD via
+        #    `settlement_to_usd_rate` (per-share USD fee converts USD / set_fx -> settlement).
         if self.min_commission_native is not None:
             trade_value_settlement = notional_usd / set_fx
-            var_comm_settlement = (
-                trade_value_settlement * (self.commission_bps * 1e-4)
-                + (shares * self.per_share_usd) / set_fx
+            per_share_settlement = (shares * self.per_share_usd) / set_fx
+            variable_native = (
+                trade_value_settlement * (self.commission_bps * 1e-4) + per_share_settlement
             )
-            raw_comm_usd = max(self.min_commission_native, var_comm_settlement) * set_fx
+            raw_native = max(self.min_commission_native, variable_native)
+            commission_native = (
+                min(raw_native, self.max_commission_native)
+                if self.max_commission_native is not None
+                else raw_native
+            )
+            commission_usd = commission_native * set_fx
         else:
             var_comm_usd = shares * self.per_share_usd + notional_usd * (self.commission_bps * 1e-4)
             raw_comm_usd = max(self.min_commission_usd, var_comm_usd)
-        commission_usd = min(raw_comm_usd, self.max_commission_pct * notional_usd)
+            commission_usd = (
+                min(raw_comm_usd, self.max_commission_native)
+                if self.max_commission_native is not None
+                else raw_comm_usd
+            )
+        if self.max_commission_pct is not None:
+            commission_usd = min(commission_usd, self.max_commission_pct * notional_usd)
 
         # 2. Exchange fee: evaluate `max(trade_value_ext * bps, min_fee_native)` in
         #    `external_fee_currency` (e.g. GBP on LSE), then convert to USD via

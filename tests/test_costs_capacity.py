@@ -1096,3 +1096,204 @@ def test_p66_07_etf_cost_model_usd_unit_invariant_fx_and_mixed_isolation():
     assert mixed_gbp.leg_cost_usd(
         500.0, daily_vol=0.03, adv_usd=50_000_000.0, cost_model_key="u1"
     ) == crypto.leg_cost_usd(500.0, daily_vol=0.03, adv_usd=50_000_000.0)
+
+
+def test_p66_09_lse_uk_tiered_currency_min_max_commission_bounds():
+    """P66-09 regression: IBKR UK Tiered currency-native brokerage min/max bounds
+    (USD 1.70/39.00, GBP 1.00/None, EUR 1.25/29.00), no US 1% cap, strict venue fee isolation."""
+    from dataclasses import replace
+
+    # Helper: brokerage-only models (zero spread, impact, exchange fee, clearing fee).
+    usd_broker = replace(
+        costs.EtfCostModel.ibkr_lse_ireland_ucits(
+            settlement_currency="USD",
+            gbp_to_usd_rate=1.25,
+            pass_through_bps=0.0,
+            pass_through_min_fee_gbp=0.0,
+            clearing_fee_gbp=0.0,
+            half_spread_bps=0.0,
+        ),
+        impact_coeff=0.0,
+    )
+    gbp_broker = replace(
+        costs.EtfCostModel.ibkr_lse_ireland_ucits(
+            settlement_currency="GBP",
+            gbp_to_usd_rate=1.25,
+            pass_through_bps=0.0,
+            pass_through_min_fee_gbp=0.0,
+            clearing_fee_gbp=0.0,
+            half_spread_bps=0.0,
+        ),
+        impact_coeff=0.0,
+    )
+    eur_broker = replace(
+        costs.EtfCostModel.ibkr_lse_ireland_ucits(
+            settlement_currency="EUR",
+            gbp_to_usd_rate=1.25,
+            eur_to_usd_rate=1.10,
+            pass_through_bps=0.0,
+            pass_through_min_fee_gbp=0.0,
+            clearing_fee_gbp=0.0,
+            half_spread_bps=0.0,
+        ),
+        impact_coeff=0.0,
+    )
+
+    assert usd_broker.min_commission_native == 1.70
+    assert usd_broker.max_commission_native == 39.00
+    assert usd_broker.max_commission_pct is None
+    assert gbp_broker.min_commission_native == 1.00
+    assert gbp_broker.max_commission_native is None
+    assert gbp_broker.max_commission_pct is None
+    assert eur_broker.min_commission_native == 1.25
+    assert eur_broker.max_commission_native == 29.00
+    assert eur_broker.max_commission_pct is None
+
+    # A. Minimum commission tests at notional_usd=$50 (1% = $0.50 MUST NOT depress UK minimums!):
+    # USD: $1.70; GBP (1.25): £1.00 * 1.25 = $1.25; EUR (1.10): €1.25 * 1.10 = $1.375.
+    c_usd_50, _, _ = usd_broker.leg_cost_usd(50.0, daily_vol=0.01, adv_usd=50_000_000.0)
+    c_gbp_50, _, _ = gbp_broker.leg_cost_usd(50.0, daily_vol=0.01, adv_usd=50_000_000.0)
+    c_eur_50, _, _ = eur_broker.leg_cost_usd(50.0, daily_vol=0.01, adv_usd=50_000_000.0)
+    assert math.isclose(c_usd_50, 1.70, abs_tol=1e-12)
+    assert math.isclose(c_gbp_50, 1.00 * 1.25, abs_tol=1e-12)
+    assert math.isclose(c_eur_50, 1.25 * 1.10, abs_tol=1e-12)
+
+    # B. Maximum commission tests (below / exact / above cap for USD & EUR; uncapped for GBP):
+    # USD cap = USD 39.00 (5 bps break-even = $78,000 USD).
+    for notional, expected in (
+        (50_000.0, 25.00),  # strictly inside (min, max)
+        (77_000.0, 38.50),  # just below cap
+        (78_000.0, 39.00),  # exact cap
+        (79_000.0, 39.00),  # just above cap -> capped at USD 39
+        (200_000.0, 39.00),  # large order -> capped at USD 39
+    ):
+        got, _, _ = usd_broker.leg_cost_usd(notional, daily_vol=0.01, adv_usd=500_000_000.0)
+        assert math.isclose(got, expected, abs_tol=1e-12)
+
+    # EUR cap = EUR 29.00 (5 bps break-even = €58,000 = $63,800 USD at eur_to_usd_rate=1.10).
+    for notional, expected in (
+        (50_000.0, 25.00),  # inside (min, max)
+        (60_000.0, 30.00),  # just below cap (€27.2727... * 1.10)
+        (63_800.0, 29.00 * 1.10),  # exact cap (€29.00 * 1.10 = $31.90)
+        (66_000.0, 29.00 * 1.10),  # just above cap -> capped at €29 * 1.10 = $31.90
+        (200_000.0, 29.00 * 1.10),  # large order -> capped at €29 * 1.10 = $31.90
+    ):
+        got, _, _ = eur_broker.leg_cost_usd(notional, daily_vol=0.01, adv_usd=500_000_000.0)
+        assert math.isclose(got, expected, abs_tol=1e-12)
+
+    # GBP cap = None (uncapped): grows linearly at 5 bps across large orders!
+    for notional, expected in (
+        (50_000.0, 25.00),
+        (200_000.0, 100.00),
+        (1_000_000.0, 500.00),
+    ):
+        got, _, _ = gbp_broker.leg_cost_usd(notional, daily_vol=0.01, adv_usd=5_000_000_000.0)
+        assert math.isclose(got, expected, abs_tol=1e-12)
+
+    # C. Strict fee isolation: brokerage cap NEVER truncates LSE exchange, clearing, spread, impact!
+    usd_full = costs.EtfCostModel.ibkr_lse_ireland_ucits(
+        settlement_currency="USD", gbp_to_usd_rate=1.25, half_spread_bps=2.0
+    )
+    eur_full = costs.EtfCostModel.ibkr_lse_ireland_ucits(
+        settlement_currency="EUR", gbp_to_usd_rate=1.25, eur_to_usd_rate=1.10, half_spread_bps=2.0
+    )
+    adv_big = 50_000_000.0
+    n_big = 100_000.0
+    exp_exch_big = max((n_big / 1.25) * 0.45e-4, 0.10) * 1.25  # $4.50 USD
+    exp_clear_big = 0.06 * 1.25  # $0.075 USD
+    exp_mkt_big = n_big * (2.0e-4 + 0.15 * 0.01 * math.sqrt(n_big / adv_big))
+
+    c_usd_full_big, _, _ = usd_full.leg_cost_usd(n_big, daily_vol=0.01, adv_usd=adv_big)
+    assert math.isclose(
+        c_usd_full_big, 39.00 + exp_exch_big + exp_clear_big + exp_mkt_big, abs_tol=1e-12
+    )
+    c_eur_full_big, _, _ = eur_full.leg_cost_usd(n_big, daily_vol=0.01, adv_usd=adv_big)
+    assert math.isclose(
+        c_eur_full_big, 29.00 * 1.10 + exp_exch_big + exp_clear_big + exp_mkt_big, abs_tol=1e-12
+    )
+
+    # Small $50 trade with real LSE venue fees:
+    # min broker $1.70 + min exchange $0.125 + clearing $0.075.
+    usd_full_nomkt = replace(usd_full, half_spread_bps=0.0, impact_coeff=0.0)
+    c_usd_full_50, _, _ = usd_full_nomkt.leg_cost_usd(50.0, daily_vol=0.01, adv_usd=adv_big)
+    assert math.isclose(c_usd_full_50, 1.70 + 0.10 * 1.25 + 0.06 * 1.25, abs_tol=1e-12)
+
+    # D. Configuration SHA stability & invalid max_commission_native rejection:
+    usd_full_clone = costs.EtfCostModel.ibkr_lse_ireland_ucits(
+        settlement_currency="USD", gbp_to_usd_rate=1.25, half_spread_bps=2.0
+    )
+    usd_custom_cap = costs.EtfCostModel.ibkr_lse_ireland_ucits(
+        settlement_currency="USD",
+        gbp_to_usd_rate=1.25,
+        half_spread_bps=2.0,
+        max_commission_native=50.0,
+    )
+    usd_uncapped = costs.EtfCostModel.ibkr_lse_ireland_ucits(
+        settlement_currency="USD",
+        gbp_to_usd_rate=1.25,
+        half_spread_bps=2.0,
+        max_commission_native=None,
+    )
+    gbp_uncapped = costs.EtfCostModel.ibkr_lse_ireland_ucits(
+        settlement_currency="GBP", gbp_to_usd_rate=1.25, half_spread_bps=2.0
+    )
+    gbp_capped = costs.EtfCostModel.ibkr_lse_ireland_ucits(
+        settlement_currency="GBP",
+        gbp_to_usd_rate=1.25,
+        half_spread_bps=2.0,
+        max_commission_native=25.0,
+    )
+    assert usd_full.config_sha256() == usd_full_clone.config_sha256()
+    assert gbp_uncapped.config_dict()["max_commission_native"] is None
+    assert gbp_uncapped.config_dict()["max_commission_pct"] is None
+    assert (
+        len(
+            {
+                usd_full.config_sha256(),
+                usd_custom_cap.config_sha256(),
+                usd_uncapped.config_sha256(),
+                gbp_uncapped.config_sha256(),
+                gbp_capped.config_sha256(),
+            }
+        )
+        == 5
+    )
+
+    for bad_max in (-1.0, True, False, float("nan"), float("inf"), float("-inf"), "39.0"):
+        with pytest.raises(ValueError, match="max_commission_native"):
+            costs.EtfCostModel.ibkr_lse_ireland_ucits(
+                settlement_currency="USD",
+                gbp_to_usd_rate=1.25,
+                max_commission_native=bad_max,  # type: ignore[arg-type]
+            )
+    # Contradictory bound (max < min) fails closed.
+    with pytest.raises(ValueError, match="max_commission_native"):
+        costs.EtfCostModel.ibkr_lse_ireland_ucits(
+            settlement_currency="USD",
+            gbp_to_usd_rate=1.25,
+            min_commission_native=1.70,
+            max_commission_native=1.00,
+        )
+
+    # E. Backward compatibility (US 1% cap unchanged) & MixedCostModel single-charge isolation:
+    us_fixed = replace(costs.EtfCostModel.ibkr_pro_fixed(half_spread_bps=0.0), impact_coeff=0.0)
+    # US Fixed: $50 trade -> $1.00 min capped by US 1% cap = $0.50 (historical behavior preserved!).
+    c_us_50, _, _ = us_fixed.leg_cost_usd(50.0, daily_vol=0.01, adv_usd=50_000_000.0)
+    assert math.isclose(c_us_50, 0.50, abs_tol=1e-12)
+
+    crypto = costs.CryptoCostModel(use_maker=True, half_spread_bps=1.0, impact_coeff=0.0)
+    mixed = costs.MixedCostModel.from_models(
+        {"u1": crypto, "u2_usd": usd_full, "u2_eur": eur_full},
+        default_key="u1",
+        cash_model_key="u1",
+        holding_model_key="u2_usd",
+    )
+    assert mixed.leg_cost_usd(
+        n_big, daily_vol=0.01, adv_usd=adv_big, cost_model_key="u2_eur"
+    ) == eur_full.leg_cost_usd(n_big, daily_vol=0.01, adv_usd=adv_big)
+    assert mixed.leg_cost_usd(
+        50.0, daily_vol=0.01, adv_usd=adv_big, cost_model_key="u2_usd"
+    ) == usd_full.leg_cost_usd(50.0, daily_vol=0.01, adv_usd=adv_big)
+    assert mixed.leg_cost_usd(
+        n_big, daily_vol=0.03, adv_usd=adv_big, cost_model_key="u1"
+    ) == crypto.leg_cost_usd(n_big, daily_vol=0.03, adv_usd=adv_big)
