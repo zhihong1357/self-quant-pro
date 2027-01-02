@@ -7,6 +7,7 @@ workload_identity_provider = "projects/207119464670/locations/global/workloadIde
 bucket = "self-quant-pro-sqp-data"
 
 [limits]
-# Downloads stop before the bucket would pass this size (decision 0018). The
-# always-free tier covers 5 GB-months of Standard storage in us-central1.
-max_bucket_bytes = 4_500_000_000
+# Downloads stop before the bucket would pass this size (decisions 0018 and 0060).
+# The always-free tier covers 5 GB-months in us-central1; 15 GB above free tier costs
+# ~$0.30/month at $0.020/GB-month, comfortably inside the $10/month GCP credit cap.
+max_bucket_bytes = 20_000_000_000

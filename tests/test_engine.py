@@ -437,3 +437,998 @@ def test_results_are_rounded_to_ten_digits():
     # A sum that should be 0 can come out as 1e-17 on one machine and 0 on another.
     assert engine.rounded(1.1102230246251565e-16) == 0.0
     assert engine.rounded(-3e-13) == 0.0
+
+
+# --- Stage 0 (Decision 0060): EWMA vol, rank hysteresis, beta neutrality, liquidation stress ---
+
+
+def test_ewma_volatility_table_matches_gates_and_is_strictly_causal():
+    import random
+
+    from sqp.research import gates
+
+    rng = random.Random(20261230)
+    closes = [100.0]
+    for _ in range(80):
+        closes.append(closes[-1] * (1.0 + rng.gauss(0.0, 0.015)))
+    rets = [closes[i] / closes[i - 1] - 1.0 for i in range(1, len(closes))]
+    expected_vols = gates.ewma_volatility(
+        rets, half_life=24.0, periods_per_year=8760.0, min_periods=12
+    )
+
+    k = klines({"A": [(i, c) for i, c in enumerate(closes)]})
+    query_times = [at(10), at(20), at(50), at(80)]
+    vt = engine.ewma_volatility_table(
+        k, query_times, half_life_bars=24.0, min_bars=12, periods_per_year=8760.0
+    )
+    by_t = {r["time"]: (r["vol"], r["knowable_time"]) for r in vt.to_dicts()}
+    assert at(10) not in by_t  # only 10 returns < min_bars=12
+    assert by_t[at(20)][0] == pytest.approx(expected_vols[19], rel=1e-10)
+    assert by_t[at(50)][0] == pytest.approx(expected_vols[49], rel=1e-10)
+    assert by_t[at(80)][0] == pytest.approx(expected_vols[79], rel=1e-10)
+    assert all(kt <= t for t, (_, kt) in by_t.items())
+
+    # Causality: mutating closes after hour 50 MUST NOT change vol at <= hour 50!
+    closes_mut = list(closes)
+    for i in range(51, len(closes_mut)):
+        closes_mut[i] = closes_mut[i - 1] * (1.30 if i % 2 == 0 else 0.75)
+    vt_mut = engine.ewma_volatility_table(
+        klines({"A": [(i, c) for i, c in enumerate(closes_mut)]}),
+        query_times,
+        half_life_bars=24.0,
+        min_bars=12,
+        periods_per_year=8760.0,
+    )
+    by_t_mut = {r["time"]: r["vol"] for r in vt_mut.to_dicts()}
+    assert by_t_mut[at(20)] == pytest.approx(by_t[at(20)][0], rel=1e-12)
+    assert by_t_mut[at(50)] == pytest.approx(by_t[at(50)][0], rel=1e-12)
+    assert by_t_mut[at(80)] > by_t[at(80)][0] * 3.0
+
+
+def test_rank_buffer_weights_hysteresis_inverse_vol_max_names_and_causality():
+    syms = [f"S{i:02d}" for i in range(20)]
+    t0, t1 = at(0), at(24)
+
+    # At t0, S00..S02 are top 3 longs (lowest signal), S17..S19 are top 3 shorts.
+    # At t1, S02 slips from rank 2 (15%) to rank 4 (25%, still inside exit_frac=0.35),
+    # while S03 rises to rank 2. Hysteresis keeps S02 rather than churning it out!
+    vals_t0 = [float(i) for i in range(20)]
+    vals_t1 = [float(i) for i in range(20)]
+    vals_t1[2] = 4.5  # S02 slips to rank 4
+    vals_t1[3] = 2.5  # S03 moves into rank 2
+    vals_t1[4] = 3.5
+
+    sig = pl.DataFrame(
+        {
+            "symbol": syms + syms,
+            "time": [t0] * 20 + [t1] * 20,
+            "value": vals_t0 + vals_t1,
+            "knowable_time": [t0] * 20 + [t1] * 20,
+        }
+    )
+    trad = pl.DataFrame({"symbol": syms + syms, "time": [t0] * 20 + [t1] * 20, "fresh": True})
+    vol = pl.DataFrame(
+        {
+            "symbol": syms + syms,
+            "time": [t0] * 20 + [t1] * 20,
+            "vol": ([0.20 if i == 0 else 0.80 for i in range(20)]) * 2,
+            "knowable_time": [t0] * 20 + [t1] * 20,
+        }
+    )
+
+    w_sharp = engine.rank_buffer_weights(
+        sig, trad, long="low", enter_frac=0.15, exit_frac=0.15, min_names=10
+    )
+    w_buf = engine.rank_buffer_weights(
+        sig,
+        trad,
+        long="low",
+        enter_frac=0.15,
+        exit_frac=0.35,
+        min_names=10,
+        volatility=vol,
+        vol_floor=0.10,
+        gross_exposure=2.0,
+    )
+    # Sharp cutoff drops S02 at t1; hysteresis retains S02!
+    sharp_t1 = set(w_sharp.filter(pl.col("time") == t1)["symbol"].to_list())
+    buf_t1_rows = w_buf.filter(pl.col("time") == t1).to_dicts()
+    buf_t1 = {r["symbol"]: r["weight"] for r in buf_t1_rows}
+    assert "S02" not in sharp_t1
+    assert "S02" in buf_t1 and buf_t1["S02"] > 0.0
+
+    # Exact dollar neutrality, gross exposure = 2.0, and inverse-vol ratio 4:1 (0.80/0.20).
+    assert sum(buf_t1.values()) == pytest.approx(0.0, abs=1e-12)
+    assert sum(abs(v) for v in buf_t1.values()) == pytest.approx(2.0, abs=1e-12)
+    assert buf_t1["S00"] / buf_t1["S01"] == pytest.approx(0.80 / 0.20, rel=1e-10)
+
+    # Small-capital max_names_per_side cap keeps <= 2 names per side and matches gross.
+    w_cap = engine.rank_buffer_weights(
+        sig,
+        trad,
+        long="low",
+        enter_frac=0.25,
+        exit_frac=0.40,
+        min_names=10,
+        max_names_per_side=2,
+        max_single_weight=0.20,
+        gross_exposure=1.0,
+    )
+    for t in (t0, t1):
+        wt = w_cap.filter(pl.col("time") == t)
+        assert wt.filter(pl.col("weight") > 0).height <= 2
+        assert wt.filter(pl.col("weight") < 0).height <= 2
+        assert wt["weight"].sum() == pytest.approx(0.0, abs=1e-12)
+        assert wt["weight"].abs().max() <= 0.20 + 1e-12
+
+    # All-equal signal values still produce strictly disjoint long & short legs.
+    tied = sig.filter(pl.col("time") == t0).with_columns(value=pl.lit(1.0))
+    w_tied = engine.rank_buffer_weights(
+        tied, trad.filter(pl.col("time") == t0), long="low", enter_frac=0.20, exit_frac=0.40
+    )
+    assert w_tied.height == 8
+    assert w_tied["weight"].sum() == pytest.approx(0.0, abs=1e-12)
+
+    # Future knowable_time in volatility fails closed!
+    bad_vol = vol.with_columns(knowable_time=pl.col("time") + H)
+    with pytest.raises(ValueError, match="前视"):
+        engine.rank_buffer_weights(sig, trad, long="low", volatility=bad_vol)
+
+
+def test_beta_neutralize_weights_exact_neutrality_cap_and_causality():
+    import random
+
+    rng = random.Random(20270202)
+    n_bars = 120
+    btc_rets = [rng.gauss(0.0, 0.015) for _ in range(n_bars)]
+    # Construct 6 alts with clear overlapping betas (longs avg ~1.8, shorts avg ~0.9).
+    target_betas = {
+        "L0": 2.4,
+        "L1": 1.8,
+        "L2": 1.2,
+        "S0": 1.6,
+        "S1": 0.8,
+        "S2": 0.4,
+    }
+    bars_dict: dict[str, list[tuple[int, float]]] = {}
+    btc_px = 100.0
+    btc_series = [(0, btc_px)]
+    for h, r in enumerate(btc_rets, start=1):
+        btc_px *= 1.0 + r
+        btc_series.append((h, btc_px))
+    bars_dict["BTCUSDT"] = btc_series
+
+    for sym, beta in target_betas.items():
+        px = 10.0
+        series = [(0, px)]
+        for h, br in enumerate(btc_rets, start=1):
+            r = beta * br + rng.gauss(0.0, 0.002)
+            px *= 1.0 + r
+            series.append((h, px))
+        bars_dict[sym] = series
+
+    k = klines(bars_dict)
+    t_reb = at(100)
+    raw_w = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "L2", "S0", "S1", "S2"],
+            "time": [t_reb] * 6,
+            "weight": [1 / 6, 1 / 6, 1 / 6, -1 / 6, -1 / 6, -1 / 6],
+        }
+    )
+    bn = engine.beta_neutralize_weights(
+        raw_w, k, benchmark_symbol="BTCUSDT", lookback_bars=80, min_bars=30
+    )
+    w_map = dict(zip(bn["symbol"], bn["weight"], strict=True))
+    # Exact dollar neutrality, exact gross exposure = 1.0, and same sign for every leg!
+    assert sum(w_map.values()) == pytest.approx(0.0, abs=1e-12)
+    assert sum(abs(v) for v in w_map.values()) == pytest.approx(1.0, abs=1e-12)
+    assert all(w_map[s] > 0 for s in ("L0", "L1", "L2"))
+    assert all(w_map[s] < 0 for s in ("S0", "S1", "S2"))
+    # Net true BTC beta slashed from ~+0.45 down to near zero (< 0.03 residual estimation noise)!
+    raw_net_beta = sum((1 / 6) * target_betas[s] for s in ("L0", "L1", "L2")) - sum(
+        (1 / 6) * target_betas[s] for s in ("S0", "S1", "S2")
+    )
+    adj_net_beta = sum(w * target_betas[s] for s, w in w_map.items())
+    assert abs(raw_net_beta) > 0.40
+    assert abs(adj_net_beta) < 0.03
+
+    # Feasible max_single_weight cap passes ALL post-conditions simultaneously;
+    # infeasible cap (0.28 cannot neutralize L=[2.4,1.8,1.2] vs S=[1.6,0.8,0.4]) fails closed.
+    bn_cap = engine.beta_neutralize_weights(
+        raw_w, k, benchmark_symbol="BTCUSDT", lookback_bars=80, min_bars=30, max_single_weight=0.42
+    )
+    assert bn_cap["weight"].abs().max() <= 0.42 + 1e-10
+    assert bn_cap["weight"].sum() == pytest.approx(0.0, abs=1e-12)
+    cap_map = dict(zip(bn_cap["symbol"], bn_cap["weight"], strict=True))
+    assert abs(sum(w * target_betas[s] for s, w in cap_map.items())) < 0.03
+
+    with pytest.raises(ValueError, match="max_single_weight_breach"):
+        engine.beta_neutralize_weights(
+            raw_w,
+            k,
+            benchmark_symbol="BTCUSDT",
+            lookback_bars=80,
+            min_bars=30,
+            max_single_weight=0.28,
+        )
+
+    # Strict causality: mutating future klines after t_reb leaves weights bit-for-bit identical!
+    bars_mut = {
+        s: [(h, p * (2.5 if h > 100 and s == "L0" else 1.0)) for h, p in items]
+        for s, items in bars_dict.items()
+    }
+    bn_mut = engine.beta_neutralize_weights(
+        raw_w, klines(bars_mut), benchmark_symbol="BTCUSDT", lookback_bars=80, min_bars=30
+    )
+    assert bn_mut.equals(bn)
+
+    # One-sided weights fail closed.
+    with pytest.raises(ValueError, match="多头和空头"):
+        engine.beta_neutralize_weights(raw_w.filter(pl.col("weight") > 0), k)
+
+
+def test_hourly_liquidation_stress_catches_intraday_wicks_and_gap_shocks():
+    # Flat period closes (+0%), but hour 3 has a violent adverse wick: L drops -35%, S spikes +35%!
+    rows = []
+    for h in range(7):
+        if h == 3:
+            rows.append(("L", at(h), 100.0, 65.0, 100.0))  # high, low, close
+            rows.append(("S", at(h), 135.0, 100.0, 100.0))
+        else:
+            rows.append(("L", at(h), 101.0, 99.0, 100.0))
+            rows.append(("S", at(h), 101.0, 99.0, 100.0))
+    ohlc = pl.DataFrame(
+        rows, schema=["symbol", "knowable_time", "high", "low", "close"], orient="row"
+    )
+    wts = pl.DataFrame({"symbol": ["L", "S"], "time": [at(0), at(0)], "weight": [0.5, -0.5]})
+    times = [at(0), at(6)]
+
+    # 1.0x leverage survives the -35%/+35% wick with 0.65 equity vs 0.05 MMR (~13x buffer).
+    res_1x = engine.hourly_liquidation_stress(
+        wts, ohlc, times=times, leverage_multiplier=1.0, maintenance_margin_rate=0.05
+    )
+    assert res_1x.passed is True
+    assert res_1x.liquidation_events == 0
+    assert res_1x.hours_checked == 6
+    assert res_1x.worst_bar_time == at(3)
+    assert res_1x.worst_hourly_drawdown == pytest.approx(0.35, abs=1e-9)
+    assert res_1x.min_margin_buffer > 10.0
+
+    # 3.0x leverage gets wiped out mid-period at hour 3 despite flat period-end close!
+    res_3x = engine.hourly_liquidation_stress(
+        wts, ohlc, times=times, leverage_multiplier=3.0, maintenance_margin_rate=0.05
+    )
+    assert res_3x.passed is False
+    assert res_3x.liquidation_events == 1
+    assert res_3x.min_margin_buffer == 0.0
+    assert res_3x.final_equity == 0.0
+    assert res_3x.worst_bar_time == at(3)
+
+    # Calm bars at 2.5x leverage pass without shock, but fail under a 35% simultaneous gap shock!
+    calm_rows = [(sym, at(h), 101.0, 99.0, 100.0) for h in range(7) for sym in ("L", "S")]
+    calm = pl.DataFrame(
+        calm_rows, schema=["symbol", "knowable_time", "high", "low", "close"], orient="row"
+    )
+    res_calm = engine.hourly_liquidation_stress(
+        wts, calm, times=times, leverage_multiplier=2.5, shock_adverse_move=0.0
+    )
+    assert res_calm.passed is True
+    res_shock = engine.hourly_liquidation_stress(
+        wts, calm, times=times, leverage_multiplier=2.5, shock_adverse_move=0.35
+    )
+    assert res_shock.passed is False
+    assert res_shock.liquidation_events >= 1
+    assert res_shock.data_complete is True
+    assert res_shock.expected_hours == 6
+    assert isinstance(res_shock.to_dict()["min_margin_buffer"], float)
+
+
+def test_p66_01_hourly_liquidation_stress_grid_completeness_and_freshness():
+    """P66-01 regression: missing hourly bars, market-wide gaps, stale exits, and bad OHLC
+    must fail closed and never produce passed=True or fabricate flat last_close."""
+    base_rows = [(sym, at(h), 101.0, 99.0, 100.0) for h in range(7) for sym in ("L", "S")]
+    wts = pl.DataFrame({"symbol": ["L", "S"], "time": [at(0), at(0)], "weight": [0.5, -0.5]})
+    times = [at(0), at(6)]
+
+    # 1. Single held asset missing one middle hour (L missing at(3)) -> fails closed.
+    single_gap = pl.DataFrame(
+        [r for r in base_rows if not (r[0] == "L" and r[1] == at(3))],
+        schema=["symbol", "knowable_time", "high", "low", "close"],
+        orient="row",
+    )
+    t3_iso = at(3).isoformat().replace("+", r"\+")
+    with pytest.raises(ValueError, match=rf"missing_hourly_bars.*L@{t3_iso}"):
+        engine.hourly_liquidation_stress(wts, single_gap, times=times)
+
+    # 2. All held assets simultaneously missing an hour (at(3) absent for both L and S) -> fails!
+    all_gap = pl.DataFrame(
+        [r for r in base_rows if r[1] != at(3)],
+        schema=["symbol", "knowable_time", "high", "low", "close"],
+        orient="row",
+    )
+    with pytest.raises(
+        ValueError,
+        match=rf"missing_hourly_bars.*L@{t3_iso}.*S@{t3_iso}",
+    ):
+        engine.hourly_liquidation_stress(wts, all_gap, times=times)
+
+    # 3. Consecutive multi-hour gap (hours 2, 3, 4 missing for L) -> fails closed with count 3.
+    multi_gap = pl.DataFrame(
+        [r for r in base_rows if not (r[0] == "L" and r[1] in {at(2), at(3), at(4)})],
+        schema=["symbol", "knowable_time", "high", "low", "close"],
+        orient="row",
+    )
+    with pytest.raises(ValueError, match=r"missing_hourly_bars.*缺失 3 条"):
+        engine.hourly_liquidation_stress(wts, multi_gap, times=times)
+
+    # 4. Exit price exists on an ALIGNED interval (00:00 -> 06:00) but is stale beyond
+    # max_staleness=30m (latest bar at 05:00 is 1h old) -> fails closed with stale_exit_price.
+    stale_exit_rows = [r for r in base_rows if r[1] != at(6)]
+    stale_exit_df = pl.DataFrame(
+        stale_exit_rows, schema=["symbol", "knowable_time", "high", "low", "close"], orient="row"
+    )
+    t6_iso = at(6).isoformat().replace("+", r"\+")
+    with pytest.raises(ValueError, match=rf"stale_exit_price.*{t6_iso}"):
+        engine.hourly_liquidation_stress(
+            wts,
+            stale_exit_df,
+            times=[at(0), at(6)],
+            bar_interval=timedelta(hours=1),
+            max_staleness=timedelta(minutes=30),
+        )
+
+    # 5. Conflicting duplicate OHLC bar at same (symbol, knowable_time) -> fails closed.
+    dup_conflict = pl.DataFrame(
+        [*base_rows, ("L", at(3), 105.0, 95.0, 100.0)],
+        schema=["symbol", "knowable_time", "high", "low", "close"],
+        orient="row",
+    )
+    with pytest.raises(ValueError, match=r"conflicting_duplicate_bar.*L.*03:00:00"):
+        engine.hourly_liquidation_stress(wts, dup_conflict, times=times)
+
+    # 6. Invalid OHLC (high < low) inside active interval -> fails closed.
+    bad_ohlc = pl.DataFrame(
+        [
+            (s, t, 98.0, 102.0, 100.0) if (s == "L" and t == at(4)) else (s, t, hi, lo, cl)
+            for s, t, hi, lo, cl in base_rows
+        ],
+        schema=["symbol", "knowable_time", "high", "low", "close"],
+        orient="row",
+    )
+    with pytest.raises(ValueError, match=r"invalid_ohlc.*L.*04:00:00"):
+        engine.hourly_liquidation_stress(wts, bad_ohlc, times=times)
+
+    # 7. Unaligned 00:01 -> 06:01 interval under 1h bar_interval has uncovered head/tail stubs ->
+    # MUST be rejected with [unaligned_interval], never passed via max_staleness!
+    offset_times = [at(0) + timedelta(minutes=1), at(6) + timedelta(minutes=1)]
+    offset_wts = pl.DataFrame(
+        {"symbol": ["L", "S"], "time": [offset_times[0], offset_times[0]], "weight": [0.5, -0.5]}
+    )
+    full_df = pl.DataFrame(
+        base_rows, schema=["symbol", "knowable_time", "high", "low", "close"], orient="row"
+    )
+    with pytest.raises(ValueError, match="unaligned_interval"):
+        engine.hourly_liquidation_stress(
+            offset_wts, full_df, times=offset_times, max_staleness=timedelta(hours=1)
+        )
+
+
+def _synthetic_beta_klines(
+    target_betas: dict[str, float], *, seed: int = 20270303, noise_std: float = 0.001
+) -> pl.DataFrame:
+    import random
+
+    rng = random.Random(seed)
+    n_bars = 120
+    btc_rets = [rng.gauss(0.0, 0.015) for _ in range(n_bars)]
+    bars_dict: dict[str, list[tuple[int, float]]] = {}
+    btc_px = 100.0
+    btc_series = [(0, btc_px)]
+    for h, r in enumerate(btc_rets, start=1):
+        btc_px *= 1.0 + r
+        btc_series.append((h, btc_px))
+    bars_dict["BTCUSDT"] = btc_series
+
+    for sym, beta in sorted(target_betas.items()):
+        px = 10.0
+        series = [(0, px)]
+        for h, br in enumerate(btc_rets, start=1):
+            r = beta * br + (rng.gauss(0.0, noise_std) if noise_std > 0.0 else 0.0)
+            px *= 1.0 + r
+            series.append((h, px))
+        bars_dict[sym] = series
+    return klines(bars_dict)
+
+
+def test_p66_02_beta_neutralize_weights_enforces_dollar_neutral_input():
+    """P66-02 regression: enforce strict long/short gross balance per rebalance time."""
+    target_betas = {"L0": 2.0, "L1": 1.0, "S0": 1.5, "S1": 0.5}
+    k = _synthetic_beta_klines(target_betas)
+    t1, t2 = at(90), at(100)
+    t1_iso = t1.isoformat().replace("+", r"\+")
+    t2_iso = t2.isoformat().replace("+", r"\+")
+
+    # 1. Imbalanced 60% long / 40% short -> rejected with timestamp, grosses, and diff.
+    imbalanced = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"],
+            "time": [t1] * 4,
+            "weight": [0.30, 0.30, -0.20, -0.20],
+        }
+    )
+    with pytest.raises(
+        ValueError,
+        match=rf"input_infeasible.*{t1_iso}.*long_gross=0\.6.*short_gross=0\.4.*diff=\+0\.2",
+    ):
+        engine.beta_neutralize_weights(imbalanced, k, lookback_bars=80, min_bars=30)
+
+    # 2. Balanced 50% long / 50% short -> allowed and preserves exact grosses, net 0, signs.
+    balanced = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"],
+            "time": [t1] * 4,
+            "weight": [0.25, 0.25, -0.25, -0.25],
+        }
+    )
+    out = engine.beta_neutralize_weights(balanced, k, lookback_bars=80, min_bars=30)
+    w_map = dict(zip(out["symbol"], out["weight"], strict=True))
+    assert sum(v for v in w_map.values() if v > 0) == pytest.approx(0.5, abs=1e-12)
+    assert sum(-v for v in w_map.values() if v < 0) == pytest.approx(0.5, abs=1e-12)
+    assert sum(w_map.values()) == pytest.approx(0.0, abs=1e-12)
+    assert w_map["L0"] > 0 and w_map["L1"] > 0 and w_map["S0"] < 0 and w_map["S1"] < 0
+
+    # 3. Multi-date input with Day 2 imbalanced -> whole input rejected naming Day 2.
+    multi = pl.concat(
+        [
+            balanced,
+            pl.DataFrame(
+                {
+                    "symbol": ["L0", "L1", "S0", "S1"],
+                    "time": [t2] * 4,
+                    "weight": [0.30, 0.25, -0.25, -0.20],
+                }
+            ),
+        ]
+    )
+    with pytest.raises(ValueError, match=rf"input_infeasible.*{t2_iso}"):
+        engine.beta_neutralize_weights(multi, k, lookback_bars=80, min_bars=30)
+
+    # 4. Invalid rows (NaN, zero weight, blank symbol) rejected cleanly.
+    bad_nan = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"],
+            "time": [t1] * 4,
+            "weight": [float("nan"), 0.5, -0.25, -0.25],
+        }
+    )
+    with pytest.raises(ValueError, match="input_infeasible"):
+        engine.beta_neutralize_weights(bad_nan, k, lookback_bars=80, min_bars=30)
+
+    bad_zero = pl.DataFrame(
+        {"symbol": ["L0", "L1", "S0", "S1"], "time": [t1] * 4, "weight": [0.5, 0.0, -0.25, -0.25]}
+    )
+    with pytest.raises(ValueError, match="input_infeasible"):
+        engine.beta_neutralize_weights(bad_zero, k, lookback_bars=80, min_bars=30)
+
+
+def test_p66_03_beta_neutralize_weights_unified_cap_and_feasibility_guards():
+    """P66-03 regression: zero branches may bypass max_single_weight or return non-neutral books."""
+    t_reb = at(100)
+
+    # Genuine matched OLS beta == 1.0 (noise_std=0.0, 80 >= 30 matched samples -> exact nb0 == 0).
+    k_flat = _synthetic_beta_klines({"L0": 1.0, "L1": 1.0, "S0": 1.0, "S1": 1.0}, noise_std=0.0)
+
+    # 1. Initially beta-neutral (nb0 == 0), but L0=0.40 exceeds max_single_weight=0.30 -> rejected!
+    neutral_over_cap = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"],
+            "time": [t_reb] * 4,
+            "weight": [0.40, 0.10, -0.25, -0.25],
+        }
+    )
+    with pytest.raises(ValueError, match=r"max_single_weight_breach.*L0"):
+        engine.beta_neutralize_weights(
+            neutral_over_cap,
+            k_flat,
+            lookback_bars=80,
+            min_bars=30,
+            max_single_weight=0.30,
+        )
+
+    # 2. Initially beta-neutral (nb0 == 0) AND every leg within max_single_weight=0.30 -> passes!
+    neutral_ok = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"],
+            "time": [t_reb] * 4,
+            "weight": [0.25, 0.25, -0.25, -0.25],
+        }
+    )
+    out_ok = engine.beta_neutralize_weights(
+        neutral_ok,
+        k_flat,
+        lookback_bars=80,
+        min_bars=30,
+        max_single_weight=0.30,
+    )
+    assert out_ok.equals(neutral_ok.sort("time", "symbol"))
+
+    # 3. Initial weights exceed cap AND tilt moves the over-cap leg even higher -> fails closed!
+    # L0 has low beta (1.0) with w=0.40; L1 has high beta (2.0) with w=0.10 -> long avg beta 1.2;
+    # S0/S1 have betas 0.8 / 0.4 -> short avg beta 0.6 -> nb0 > 0, so positive tilt pushes L0 UP!
+    k_tilt = _synthetic_beta_klines({"L0": 1.0, "L1": 2.0, "S0": 1.4, "S1": 0.4})
+    over_cap_unfixable = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"],
+            "time": [t_reb] * 4,
+            "weight": [0.40, 0.10, -0.25, -0.25],
+        }
+    )
+    with pytest.raises(ValueError, match="max_single_weight_breach"):
+        engine.beta_neutralize_weights(
+            over_cap_unfixable,
+            k_tilt,
+            lookback_bars=80,
+            min_bars=30,
+            max_single_weight=0.35,
+        )
+
+    # 4. Feasible cap succeeds and passes all post-conditions simultaneously.
+    balanced_tilt = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"],
+            "time": [t_reb] * 4,
+            "weight": [0.25, 0.25, -0.25, -0.25],
+        }
+    )
+    bn_feas = engine.beta_neutralize_weights(
+        balanced_tilt,
+        k_tilt,
+        lookback_bars=80,
+        min_bars=30,
+        max_single_weight=0.45,
+    )
+    assert bn_feas["weight"].abs().max() <= 0.45 + 1e-12
+    assert bn_feas["weight"].sum() == pytest.approx(0.0, abs=1e-12)
+    assert bn_feas["weight"].abs().sum() == pytest.approx(1.0, abs=1e-12)
+    fm = dict(zip(bn_feas["symbol"], bn_feas["weight"], strict=True))
+    assert fm["L0"] > 0 and fm["L1"] > 0 and fm["S0"] < 0 and fm["S1"] < 0
+
+    # 5. Mathematically impossible max_single_weight for side cardinality -> input_infeasible.
+    with pytest.raises(ValueError, match="input_infeasible"):
+        engine.beta_neutralize_weights(
+            balanced_tilt, k_tilt, lookback_bars=80, min_bars=30, max_single_weight=0.20
+        )
+
+    # 6. Disjoint beta ranges (longs all >= 2.0, shorts all <= 0.8) -> input_infeasible.
+    k_disjoint = _synthetic_beta_klines({"L0": 2.4, "L1": 2.0, "S0": 0.8, "S1": 0.4})
+    with pytest.raises(ValueError, match="input_infeasible"):
+        engine.beta_neutralize_weights(balanced_tilt, k_disjoint, lookback_bars=80, min_bars=30)
+
+    # 7. Insufficient max_tilt_theta boundary -> boundary_not_neutral (no silent approximate book!).
+    with pytest.raises(ValueError, match="boundary_not_neutral"):
+        engine.beta_neutralize_weights(
+            balanced_tilt,
+            k_tilt,
+            lookback_bars=80,
+            min_bars=30,
+            max_tilt_theta=0.05,
+        )
+
+
+def test_p66_04_hourly_liquidation_stress_interval_alignment_and_finer_bars():
+    """P66-04 regression: enforce full head/mid/tail OHLC coverage; freshness never waives gaps."""
+    base_rows = [(sym, at(h), 101.0, 99.0, 100.0) for h in range(7) for sym in ("L", "S")]
+    full_hourly = pl.DataFrame(
+        base_rows, schema=["symbol", "knowable_time", "high", "low", "close"], orient="row"
+    )
+
+    # 1. Unaligned 00:01 -> 06:59 with max_staleness=1h (06:00 close is 59m old, so price is fresh!)
+    # MUST still be rejected because (06:00, 06:59] has zero OHLC coverage!
+    t_unaligned_start = at(0) + timedelta(minutes=1)
+    t_unaligned_end = at(6) + timedelta(minutes=59)
+    wts_unaligned = pl.DataFrame(
+        {
+            "symbol": ["L", "S"],
+            "time": [t_unaligned_start, t_unaligned_start],
+            "weight": [0.5, -0.5],
+        }
+    )
+    with pytest.raises(ValueError, match="unaligned_interval"):
+        engine.hourly_liquidation_stress(
+            wts_unaligned,
+            full_hourly,
+            times=[t_unaligned_start, t_unaligned_end],
+            bar_interval=timedelta(hours=1),
+            max_staleness=timedelta(hours=1),
+        )
+
+    # 2. Exact aligned 00:00 -> 06:00 with complete 1h bars passes with data_complete=True.
+    wts_aligned = pl.DataFrame(
+        {"symbol": ["L", "S"], "time": [at(0), at(0)], "weight": [0.5, -0.5]}
+    )
+    res_aligned = engine.hourly_liquidation_stress(
+        wts_aligned, full_hourly, times=[at(0), at(6)], bar_interval=timedelta(hours=1)
+    )
+    assert res_aligned.passed is True
+    assert res_aligned.data_complete is True
+    assert res_aligned.expected_hours == 6
+    assert res_aligned.hours_checked == 6
+    assert res_aligned.bar_interval_seconds == 3600
+
+    # 3. Changing max_staleness CANNOT turn a missing-OHLC interval (missing 06:00 tail bar)
+    # from fail to pass! With 30m -> stale_exit_price; with 2h or 24h -> missing_hourly_bars.
+    missing_tail = pl.DataFrame(
+        [r for r in base_rows if r[1] != at(6)],
+        schema=["symbol", "knowable_time", "high", "low", "close"],
+        orient="row",
+    )
+    with pytest.raises(ValueError, match="stale_exit_price"):
+        engine.hourly_liquidation_stress(
+            wts_aligned,
+            missing_tail,
+            times=[at(0), at(6)],
+            bar_interval=timedelta(hours=1),
+            max_staleness=timedelta(minutes=30),
+        )
+    for relaxed in (timedelta(hours=2), timedelta(hours=24)):
+        with pytest.raises(ValueError, match="missing_hourly_bars"):
+            engine.hourly_liquidation_stress(
+                wts_aligned,
+                missing_tail,
+                times=[at(0), at(6)],
+                bar_interval=timedelta(hours=1),
+                max_staleness=relaxed,
+            )
+
+    # 4. Finer 1-minute bar granularity properly covers 00:01 -> 00:05 head, middle, and tail,
+    # catches a tail-minute liquidation wick at 00:05, and rejects missing or unaligned sub-minute.
+    m = timedelta(minutes=1)
+    t_m1, t_m5 = at(0) + 1 * m, at(0) + 5 * m
+    fine_rows = []
+    for k_min in range(1, 6):
+        kt = at(0) + k_min * m
+        if k_min == 5:
+            fine_rows.append(("L", kt, 100.0, 60.0, 100.0))  # tail minute -40% wick!
+            fine_rows.append(("S", kt, 140.0, 100.0, 100.0))  # tail minute +40% wick!
+        else:
+            fine_rows.append(("L", kt, 100.5, 99.5, 100.0))
+            fine_rows.append(("S", kt, 100.5, 99.5, 100.0))
+    fine_df = pl.DataFrame(
+        fine_rows, schema=["symbol", "knowable_time", "high", "low", "close"], orient="row"
+    )
+    fine_wts = pl.DataFrame({"symbol": ["L", "S"], "time": [t_m1, t_m1], "weight": [0.5, -0.5]})
+
+    res_fine_1x = engine.hourly_liquidation_stress(
+        fine_wts,
+        fine_df,
+        times=[t_m1, t_m5],
+        bar_interval=m,
+        max_staleness=m,
+        leverage_multiplier=1.0,
+    )
+    assert res_fine_1x.passed is True
+    assert res_fine_1x.data_complete is True
+    assert res_fine_1x.expected_hours == 4
+    assert res_fine_1x.hours_checked == 4
+    assert res_fine_1x.bar_interval_seconds == 60
+    assert res_fine_1x.worst_bar_time == t_m5
+    assert res_fine_1x.worst_hourly_drawdown == pytest.approx(0.40, abs=1e-9)
+
+    res_fine_3x = engine.hourly_liquidation_stress(
+        fine_wts,
+        fine_df,
+        times=[t_m1, t_m5],
+        bar_interval=m,
+        max_staleness=m,
+        leverage_multiplier=3.0,
+    )
+    assert res_fine_3x.passed is False
+    assert res_fine_3x.liquidation_events == 1
+    assert res_fine_3x.worst_bar_time == t_m5
+
+    # Missing head minute 00:02 under 1-minute grid -> fails closed even with 1h staleness.
+    fine_missing_head = fine_df.filter(pl.col("knowable_time") != (at(0) + 2 * m))
+    with pytest.raises(ValueError, match="missing_hourly_bars"):
+        engine.hourly_liquidation_stress(
+            fine_wts,
+            fine_missing_head,
+            times=[t_m1, t_m5],
+            bar_interval=m,
+            max_staleness=timedelta(hours=1),
+        )
+
+    # Unaligned 30-second tail under 1-minute grid -> fails closed with unaligned_interval.
+    with pytest.raises(ValueError, match="unaligned_interval"):
+        engine.hourly_liquidation_stress(
+            fine_wts,
+            fine_df,
+            times=[t_m1, t_m5 + timedelta(seconds=30)],
+            bar_interval=m,
+            max_staleness=timedelta(hours=1),
+        )
+
+
+def test_p66_05_beta_neutralize_matched_intervals_conflicts_and_samples():
+    """P66-05 regression: exact (start, end) return pairing, conflict rejection, and min_bars."""
+    # Construct deterministic BTC series with alternating non-zero moves + exact 100/110/110 motif
+    # at hours 0, 1, 2 so a missing hour-1 bar on L0 produces a 2-hour return (00:00 -> 02:00)
+    # that would severely bias OLS if paired with BTC's 1-hour (01:00 -> 02:00) return = 0%.
+    n_bars = 50
+    btc_closes = [100.0, 110.0, 110.0]
+    for h in range(3, n_bars + 1):
+        step = 0.02 if h % 3 == 0 else (-0.015 if h % 3 == 1 else 0.01)
+        btc_closes.append(btc_closes[-1] * (1.0 + step))
+    btc_rets = [btc_closes[i] / btc_closes[i - 1] - 1.0 for i in range(1, n_bars + 1)]
+
+    def _build_series(beta: float) -> list[tuple[int, float]]:
+        px = 10.0
+        out = [(0, px)]
+        for h, br in enumerate(btc_rets, start=1):
+            px *= 1.0 + beta * br
+            out.append((h, px))
+        return out
+
+    # True matched betas: L0=2.0, L1=1.0, S0=1.5, S1=0.5.
+    base_bars = {
+        "BTCUSDT": [(h, c) for h, c in enumerate(btc_closes)],
+        "L0": _build_series(2.0),
+        "L1": _build_series(1.0),
+        "S0": _build_series(1.5),
+        "S1": _build_series(0.5),
+    }
+    t_reb = at(40)
+    wts = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"],
+            "time": [t_reb] * 4,
+            "weight": [0.25, 0.25, -0.25, -0.25],
+        }
+    )
+
+    k_full = klines(base_bars)
+    out_full = engine.beta_neutralize_weights(wts, k_full, lookback_bars=40, min_bars=35)
+
+    # 1. Drop hour 1 for L0 (so L0's bar at hour 2 forms a 2-hour return (00:00 -> 02:00)
+    # of +21%+, while BTC's (01:00 -> 02:00) return is 0%). Also inflate L0's hour-2 jump
+    # by multiplying hours >= 2 by 3x: since (00:00->02:00) has a different start time from
+    # BTC's (01:00->02:00), it MUST be excluded and the remaining 38 exact 1h returns still
+    # recover the exact true beta=2.0 -> weights MUST match out_full bit-for-bit!
+    l0_gapped = [(0, 10.0)] + [(h, c * 3.0) for h, c in base_bars["L0"] if h >= 2]
+    k_gapped = klines({**base_bars, "L0": l0_gapped})
+    out_gapped = engine.beta_neutralize_weights(wts, k_gapped, lookback_bars=40, min_bars=35)
+    assert out_gapped["symbol"].to_list() == out_full["symbol"].to_list()
+    assert out_gapped["weight"].to_list() == pytest.approx(out_full["weight"].to_list(), abs=1e-12)
+
+    # 2. Same end_knowable_time (hour 2) with mismatched start (hour 0 vs hour 1) is EXCLUDED
+    # from matched count: dropping hour 1 reduces L0's exact matched count in 40 bars from 40
+    # down to 38 (< min_bars=39), so min_bars=39 MUST fail with [insufficient_beta_samples]!
+    with pytest.raises(ValueError, match=r"insufficient_beta_samples.*L0.*38"):
+        engine.beta_neutralize_weights(wts, k_gapped, lookback_bars=40, min_bars=39)
+
+    # 3. Identical duplicate (symbol, knowable_time) with equal close deduplicates cleanly.
+    k_dup_same = pl.concat(
+        [k_full, k_full.filter((pl.col("symbol") == "L0") & (pl.col("knowable_time") == at(10)))]
+    )
+    out_dup_same = engine.beta_neutralize_weights(wts, k_dup_same, lookback_bars=40, min_bars=35)
+    assert out_dup_same.equals(out_full)
+
+    # 4. Conflicting duplicate (symbol, knowable_time) with differing close MUST fail closed
+    # regardless of row order (never silently pick higher or lower close!).
+    conflict_row = pl.DataFrame(
+        [("L0", at(10), 999.0)], schema=["symbol", "knowable_time", "close"], orient="row"
+    )
+    for k_bad in (pl.concat([k_full, conflict_row]), pl.concat([conflict_row, k_full])):
+        with pytest.raises(ValueError, match=r"conflicting_duplicate_bar.*L0.*10:00:00"):
+            engine.beta_neutralize_weights(wts, k_bad, lookback_bars=40, min_bars=35)
+
+    # 5. Bad close (NaN / non-positive) and timezone-naive knowable_time fail closed.
+    k_nan = k_full.with_columns(
+        close=pl.when((pl.col("symbol") == "L0") & (pl.col("knowable_time") == at(5)))
+        .then(pl.lit(float("nan")))
+        .otherwise(pl.col("close"))
+    )
+    with pytest.raises(ValueError, match="invalid_close_bars"):
+        engine.beta_neutralize_weights(wts, k_nan, lookback_bars=40, min_bars=35)
+
+    k_naive = k_full.with_columns(knowable_time=pl.col("knowable_time").dt.replace_time_zone(None))
+    with pytest.raises(ValueError, match="invalid_close_bars"):
+        engine.beta_neutralize_weights(wts, k_naive, lookback_bars=40, min_bars=35)
+
+    # 6. Strict causality: mutating closes or injecting conflict AFTER rebalance_time leaves
+    # weights at t_reb unchanged!
+    future_conflict = pl.DataFrame(
+        [("L0", at(45), 9999.0)], schema=["symbol", "knowable_time", "close"], orient="row"
+    )
+    out_future_mut = engine.beta_neutralize_weights(
+        wts, pl.concat([k_full, future_conflict]), lookback_bars=40, min_bars=35
+    )
+    assert out_future_mut.equals(out_full)
+
+    # 7. Independent per-symbol and per-date sample counts:
+    # (a) Only S1 has insufficient matched samples while L0/L1/S0 have plenty -> rejects naming S1.
+    s1_short = [(h, c) for h, c in base_bars["S1"] if h >= 20]  # only 20 intervals up to at(40)
+    k_s1_short = klines({**base_bars, "S1": s1_short})
+    with pytest.raises(ValueError, match=r"insufficient_beta_samples.*S1.*20"):
+        engine.beta_neutralize_weights(wts, k_s1_short, lookback_bars=40, min_bars=30)
+
+    # (b) Two rebalance dates: t1=at(35) has 35 matched samples (>= 30), while t2=at(45) drops
+    # L0 hours 36..45 -> only 25 matched in latest 35 bars -> rejects naming t2 & L0.
+    l0_drop_late = [(h, c) for h, c in base_bars["L0"] if h <= 35]
+    k_multi_date = klines({**base_bars, "L0": l0_drop_late})
+    t1_d, t2_d = at(35), at(45)
+    t2_iso = t2_d.isoformat().replace("+", r"\+")
+    wts_multi = pl.DataFrame(
+        {
+            "symbol": ["L0", "L1", "S0", "S1"] * 2,
+            "time": [t1_d] * 4 + [t2_d] * 4,
+            "weight": [0.25, 0.25, -0.25, -0.25] * 2,
+        }
+    )
+    with pytest.raises(ValueError, match=rf"insufficient_beta_samples.*{t2_iso}.*L0.*25"):
+        engine.beta_neutralize_weights(wts_multi, k_multi_date, lookback_bars=35, min_bars=30)
+
+
+def test_p66_08_hourly_liquidation_stress_entry_exit_conflicts_and_order_invariance():
+    """P66-08 regression: entry t_start, pre-entry, interior, and exit OHLC conflicts must fail
+    closed before prices_at() selects prices; identical duplicates deduplicate order-invariantly."""
+    import random
+
+    base_rows = [(sym, at(h), 101.0, 99.0, 100.0) for h in range(7) for sym in ("L", "S")]
+    wts = pl.DataFrame({"symbol": ["L", "S"], "time": [at(0), at(0)], "weight": [0.5, -0.5]})
+    times = [at(0), at(6)]
+    schema = ["symbol", "knowable_time", "high", "low", "close"]
+
+    clean_df = pl.DataFrame(base_rows, schema=schema, orient="row")
+    baseline = engine.hourly_liquidation_stress(wts, clean_df, times=times)
+    assert baseline.passed is True
+    assert baseline.data_complete is True
+    assert baseline.hours_checked == 6
+
+    t0_iso = at(0).isoformat().replace("+", r"\+")
+    t3_iso = at(3).isoformat().replace("+", r"\+")
+    t6_iso = at(6).isoformat().replace("+", r"\+")
+
+    # A1. Entry t_start conflicting close (100 vs 101) MUST reject with symbol, timestamp, field!
+    entry_close_conflict = pl.DataFrame(
+        [*base_rows, ("L", at(0), 101.0, 99.0, 101.0)], schema=schema, orient="row"
+    )
+    with pytest.raises(ValueError, match=rf"conflicting_duplicate_bar.*L.*{t0_iso}.*close"):
+        engine.hourly_liquidation_stress(wts, entry_close_conflict, times=times)
+
+    # A2. Entry t_start identical close (100) but conflicting high (101 vs 105) MUST reject!
+    entry_high_conflict = pl.DataFrame(
+        [*base_rows, ("L", at(0), 105.0, 99.0, 100.0)], schema=schema, orient="row"
+    )
+    with pytest.raises(ValueError, match=rf"conflicting_duplicate_bar.*L.*{t0_iso}.*high"):
+        engine.hourly_liquidation_stress(wts, entry_high_conflict, times=times)
+
+    # A3. Optional `open` column conflict at t_start (high/low/close identical, open differs)!
+    open_rows = [(s, t, hi, lo, cl, 100.0) for s, t, hi, lo, cl in base_rows]
+    open_conflict = pl.DataFrame(
+        [*open_rows, ("L", at(0), 101.0, 99.0, 100.0, 100.5)],
+        schema=[*schema, "open"],
+        orient="row",
+    )
+    with pytest.raises(ValueError, match=rf"conflicting_duplicate_bar.*L.*{t0_iso}.*open"):
+        engine.hourly_liquidation_stress(wts, open_conflict, times=times)
+
+    # A4. Invalid OHLC at t_start (high < low / NaN close) MUST reject even with a valid prior bar!
+    prior_bar = [("L", at(0) - H, 101.0, 99.0, 100.0), ("S", at(0) - H, 101.0, 99.0, 100.0)]
+    bad_entry_nan = pl.DataFrame(
+        [
+            *prior_bar,
+            *[
+                (s, t, hi, lo, float("nan")) if (s == "L" and t == at(0)) else (s, t, hi, lo, cl)
+                for s, t, hi, lo, cl in base_rows
+            ],
+        ],
+        schema=schema,
+        orient="row",
+    )
+    with pytest.raises(ValueError, match=rf"invalid_ohlc.*L.*{t0_iso}.*close"):
+        engine.hourly_liquidation_stress(wts, bad_entry_nan, times=times, max_staleness=2 * H)
+
+    bad_entry_hilo = pl.DataFrame(
+        [
+            *prior_bar,
+            *[
+                (s, t, 98.0, 102.0, 100.0) if (s == "L" and t == at(0)) else (s, t, hi, lo, cl)
+                for s, t, hi, lo, cl in base_rows
+            ],
+        ],
+        schema=schema,
+        orient="row",
+    )
+    with pytest.raises(ValueError, match=rf"invalid_ohlc.*L.*{t0_iso}"):
+        engine.hourly_liquidation_stress(wts, bad_entry_hilo, times=times, max_staleness=2 * H)
+
+    # A5. Pre-entry fallback bar conflict (no bar at t_start, two conflicting bars at t_start-30m):
+    # relaxing max_staleness MUST NOT waive conflict detection!
+    t_pre = at(0) - timedelta(minutes=30)
+    t_pre_iso = t_pre.isoformat().replace("+", r"\+")
+    fallback_rows = [
+        *[r for r in base_rows if not (r[0] == "L" and r[1] == at(0))],
+        ("L", t_pre, 101.0, 99.0, 100.0),
+        ("L", t_pre, 101.0, 99.0, 100.5),
+    ]
+    fallback_df = pl.DataFrame(fallback_rows, schema=schema, orient="row")
+    for stale in (H, timedelta(hours=24)):
+        with pytest.raises(ValueError, match=rf"conflicting_duplicate_bar.*L.*{t_pre_iso}.*close"):
+            engine.hourly_liquidation_stress(wts, fallback_df, times=times, max_staleness=stale)
+
+    # B. Identical duplicate OHLC rows at t_start, interior at(3), and exit t_end deduplicate
+    # deterministically to the EXACT same result as single-row data.
+    dup_identical_rows = [
+        *base_rows,
+        ("L", at(0), 101.0, 99.0, 100.0),
+        ("S", at(0), 101.0, 99.0, 100.0),
+        ("L", at(3), 101.0, 99.0, 100.0),
+        ("S", at(6), 101.0, 99.0, 100.0),
+    ]
+    dup_identical_df = pl.DataFrame(dup_identical_rows, schema=schema, orient="row")
+    res_dup_ident = engine.hourly_liquidation_stress(wts, dup_identical_df, times=times)
+    assert res_dup_ident == baseline
+
+    # C. Interior conflict at at(3) continues to fail closed with symbol, timestamp, and field.
+    interior_conflict = pl.DataFrame(
+        [*base_rows, ("S", at(3), 104.0, 99.0, 100.0)], schema=schema, orient="row"
+    )
+    with pytest.raises(ValueError, match=rf"conflicting_duplicate_bar.*S.*{t3_iso}.*high"):
+        engine.hourly_liquidation_stress(wts, interior_conflict, times=times)
+
+    # D. Exit boundary t_end conflict MUST reject even with relaxed max_staleness=24h;
+    # missing exit continues to fail closed; direct prices_at(strict=True) rejects conflicts.
+    exit_conflict = pl.DataFrame(
+        [*base_rows, ("S", at(6), 101.0, 98.0, 100.0)], schema=schema, orient="row"
+    )
+    for stale in (H, timedelta(hours=24)):
+        with pytest.raises(ValueError, match=rf"conflicting_duplicate_bar.*S.*{t6_iso}.*low"):
+            engine.hourly_liquidation_stress(wts, exit_conflict, times=times, max_staleness=stale)
+
+    missing_exit = pl.DataFrame(
+        [r for r in base_rows if r[1] != at(6)], schema=schema, orient="row"
+    )
+    with pytest.raises(ValueError, match="stale_exit_price"):
+        engine.hourly_liquidation_stress(
+            wts, missing_exit, times=times, max_staleness=timedelta(minutes=30)
+        )
+    with pytest.raises(ValueError, match="missing_hourly_bars"):
+        engine.hourly_liquidation_stress(
+            wts, missing_exit, times=times, max_staleness=timedelta(hours=2)
+        )
+
+    with pytest.raises(ValueError, match=rf"conflicting_duplicate_bar.*L.*{t0_iso}"):
+        engine.prices_at(entry_close_conflict, times, max_staleness=H, strict=True)
+
+    # E. Input row-order invariance across forward, reverse, and 5 deterministic shuffles:
+    # conflicting data ALWAYS fails closed; identical duplicates ALWAYS match baseline.
+    rng = random.Random(20261231)
+    for df_conflict, pat in (
+        (entry_close_conflict, rf"conflicting_duplicate_bar.*L.*{t0_iso}.*close"),
+        (interior_conflict, rf"conflicting_duplicate_bar.*S.*{t3_iso}.*high"),
+        (exit_conflict, rf"conflicting_duplicate_bar.*S.*{t6_iso}.*low"),
+    ):
+        rows_list = df_conflict.to_dicts()
+        orderings = [rows_list, list(reversed(rows_list))]
+        for _ in range(5):
+            perm = list(rows_list)
+            rng.shuffle(perm)
+            orderings.append(perm)
+        for perm in orderings:
+            with pytest.raises(ValueError, match=pat):
+                engine.hourly_liquidation_stress(
+                    wts, pl.DataFrame(perm).select(schema), times=times
+                )
+
+    ident_list = dup_identical_df.to_dicts()
+    ident_orderings = [ident_list, list(reversed(ident_list))]
+    for _ in range(5):
+        perm = list(ident_list)
+        rng.shuffle(perm)
+        ident_orderings.append(perm)
+    for perm in ident_orderings:
+        res_perm = engine.hourly_liquidation_stress(
+            wts, pl.DataFrame(perm).select(schema), times=times
+        )
+        assert res_perm == baseline

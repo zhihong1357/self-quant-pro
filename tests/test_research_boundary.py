@@ -360,3 +360,36 @@ def run(pit, params):
         "from sqp.research.gates import random\n",
     ):
         assert violations(sandbox, bad), f"re-export {bad!r} was not refused"
+
+
+def test_stage0_new_engine_and_cost_exports_allowed_without_reexports(sandbox):
+    good = """from __future__ import annotations
+
+from sqp.research.costs import MixedCostModel
+from sqp.research.engine import (
+    LiquidationStressResult,
+    beta_neutralize_weights,
+    ewma_volatility_table,
+    hourly_liquidation_stress,
+    rank_buffer_weights,
+)
+
+
+def run(pit, params):
+    return {
+        "m": MixedCostModel,
+        "l": LiquidationStressResult,
+        "b": beta_neutralize_weights,
+        "v": ewma_volatility_table,
+        "h": hourly_liquidation_stress,
+        "r": rank_buffer_weights,
+    }
+"""
+    assert violations(sandbox, good) == []
+
+    for bad in (
+        "from sqp.research.model import _calendars\n",
+        "from sqp.research.engine import bisect\n",
+        "from sqp.research import _calendars\n",
+    ):
+        assert violations(sandbox, bad), f"re-export/private {bad!r} was not refused"

@@ -2,6 +2,33 @@
 
 每次会话结束时更新这一页：最新的写在最上面，旧的往下推。只写下一个会话需要知道的事。
 
+## 2027-01-02（PR #66，决策 0060，基于 `main@254e03d`：阶段 0 组合引擎修复 + 闭合第 52–55 轮全部独立复审 P66-01..P66-09 + 存储上限放宽至 20 GB）· Antigravity · 零触碰 `STAGE`/`config/protocol.toml`/东京区 `815d69d`/G5 结算提交 `5b096e3`
+
+**进展**
+- **PR #65（决策 0059）已获独立复审通过并由所有者以 merge commit 合并进 `main`（`254e03d6ab84dd87de40161feb3c74844dc41399`）**；本 PR #66 分支 `antigravity/pr66-stage0-engine-fixes-and-storage` 已无冲突 merge 同步 `origin/main`（`f64d756`），基分支已指向 `main`（唯一修改的冻结文件仍仅为 `config/storage.toml`，零新增第三方依赖，零改动 `STAGE`/`config/protocol.toml`/`.github/workflows/`/`registry/`/`src/sqp/shadow/`/已合并决策 `0001..0059`）。
+- **本 PR 落地阶段 0 全部工程交付，并依次闭合第 52 轮（`P66-01`–`P66-03`）、第 53 轮（`P66-04`–`P66-06`）、第 54 轮（`P66-07`–`P66-08`）与第 55 轮（`P66-09`）全部独立复审项**：
+  1. **私有存储桶容量上限放宽（`config/storage.toml`）**：`[limits].max_bucket_bytes` 由 `4_500_000_000`（`4.5 GB`）上调至 `20_000_000_000`（`20 GB`，超 5 GB 免费线部分满载月费约 `$0.30`，完全覆盖于现有每月 `$10` 谷歌云赠金，自掏腰包 `$0`）。
+  2. **零 I/O 共享冻结交易日历核（`src/sqp/research/_calendars.py`、`src/sqp/research/calendar.py`）**：将纯标准库交易日历判定函数（含 NYSE 节假日与历史特殊休市表）抽至零 I/O 模块 `_calendars.py` 并由 `calendar.py` 原样对外导出，供纯数学模块 `model.py` 单一权威复用，零引入 `polars`/`Store`。
+  3. **修复 `src/sqp/research/model.py` 两项现场复现缺陷并接线高阶风控（100% 保持严格因果与 B3/B4 资本不变性）**：
+     - **修 Bug #1（波动率反馈环）**：`combine_sleeves` 改用缩放前的 `unit_weights` 贡献 `unit_contrib` 更新组合实现波动率跟踪器 `p_var_num`，并按各槽位日历正确年化单槽波动率；
+     - **修 Bug #2（跨日历周末强平）**：`SleeveSeries` 与 `TsmomSleeveResult.to_sleeve_series` 新增可选 `calendar_id`（纳入 `_hash_sleeve_series`）与 `cost_model_key`（透传至 `TradeLeg`）。确定性市场休市日严格因果地冻结既有漂移权重，正常交易日缺席仍强制退市清仓；
+     - **接线 `gates.ewma_correlation` 与前置阶梯回撤熔断**：`UnifiedModelConfig` 新增 `risk_budgeting_method`、`ewma_corr_half_life`、`min_corr_periods` 与 `drawdown_tiers`（全部纳入 `UnifiedRunSettings.skill_basis_key()`）。
+  4. **扩展 `src/sqp/research/costs.py` 成本模型（闭合第 53/54/55 轮 P66-06 / P66-07 / P66-09，全部旧模型向后兼容）**：
+     - `EtfCostModel.ibkr_lse_ireland_ucits(...)` 按 2027-01-02 实时复核的 IBKR UK 官方费率页（`commissions-stocks.php` + `LSEstkfees.php`）完整建模：UK Tiered 首档 `5 bps` 券商佣金（仅覆盖首档费率，不含月度累计降档）及币种专属原生每单上下限（`USD` `1.70` / `39.00`、`GBP` `1.00` / `None` 无上限、`EUR` `1.25` / `29.00`，`max_commission_pct=None` 不再套用美股 `1%` 上限）再折算 USD，严格隔离叠加 ETF 交易所费用 `max(trade_value_gbp × 0.000045, GBP 0.10) × gbp_to_usd_rate` 与固定清算费 `GBP 0.06 × gbp_to_usd_rate`；**所有成本接口返回严格统一为 USD**，全面移除硬编码汇率常数，缺失或非法 FX 与非法上下限一律 fail-closed，美股 `15%` 股息税、爱尔兰短债 ETF `0%` 闲置税；
+     - `CryptoCostModel` 新增可选生息抵押品口径；`TradeLeg` 新增 `cost_model_key`（文档明示按条计费属模型粒度）并新增 `MixedCostModel` 异构路由（零重复扣费）；三类成本模型均提供含 `output_currency="USD"`、币种上下限与 FX 元数据的确定性 `config_sha256()` 并写入 `CapacityCurve.cost_model_sha256`。
+  5. **扩展 `src/sqp/research/engine.py` 现代横截面组合与风控纯函数（闭合第 52/53/54 轮 P66-01..P66-05 / P66-08）**：
+     - `_clean_close_bars` / `ewma_volatility_table` / `rank_buffer_weights`：严格拒收缺失/无时区/非正/非有限/重复冲突 close；`prices_at` 新增可选 `strict=True` fail-closed 入口（默认 `False` 兼容旧调用）；
+     - `beta_neutralize_weights`（闭合 P66-02 / P66-03 / P66-05）：前置逐日强检多空美元中性；close-to-close 收益携带精确 `(start_knowable_time, end_knowable_time)` 区间键，仅允许起止完全一致的同区间配对（缺 bar 跨期收益绝不与单期 BTC 错配），有效配对少于 `min_bars` 或方差为零默认抛 `[insufficient_beta_samples]`；所有分支统一执行保号、精确多空总敞口、`max_single_weight` 与 `|net_beta| <= beta_tol` 后置校验；
+     - `hourly_liquidation_stress`（闭合 P66-01 / P66-04 / P66-08）：调用 `prices_at(..., strict=True)` 之前先由 `_validate_and_dedup_ohlc_bars` 统一验证活跃持仓标的的入场 `t_start`、入场前回退参考 bar、持仓期 `(t_start, t_end]` 与出场 `t_end` 全部 OHLC（含可选 `open`），任意字段冲突报 `[conflicting_duplicate_bar]`（含标的、时间戳与冲突字段），完全相同重复行与行顺序无关地确定性去重；强制每个活跃持仓区间 `(t_k, t_{k+1}]` 严格对齐 `bar_interval` UTC 网格边界（非整点首/尾残段抛 `[unaligned_interval]`，`max_staleness` 绝不豁免 OHLC 缺口或冲突）。
+  6. **全套测试回归（`tests/test_unified_model.py`、`tests/test_costs_capacity.py`、`tests/test_engine.py`、`tests/test_research_boundary.py`）**：新增 21 组专项单测与对抗回归（完整覆盖 P66-01 至 P66-09 全部边界，全仓 `705 passed`，零回退）。
+
+**下一步**
+- 交独立审查模型按规则 12 对 PR #66 最新提交做第 56 轮复验；签字后由所有者以 **`Create a merge commit`** 合并 PR #66（继续零触碰东京区 `815d69d` 与 G5 结算提交 `5b096e3`）；
+- **立即启动阶段 1（抢在 `2027-02-28` 硬死线前）**：
+  1. 落地决策 0028 第 8 条挂单成交率与逆向选择实证研究（不消耗试验次数，用抽样 Vision `aggTrades`/`bookDepth` 与东京 BBO 验证挂单降本 ≥ 50%）；
+  2. 在 U1 探索集批量验证 3 条现成免费数据信号（S1 `H-0009` 逆波+贝塔中性+缓冲带+小资金浓缩升级版、S2 `um-klines-1h` 主动买盘占比/现货-永续基差/标记价偏离、S3 挂单版 `H-0003` 流动性反转）与 `sqp data inventory --inspect-gen1` 盘点东京 30m OI 和 Deribit 期权链；
+  3. **G5 运营日程不变**：2027-01-05 核对月度 `data-sync` 绿勾；2027-01-07/08 跑第一阶段正式结算 `g5-settlement`（`expected_commit=5b096e3758682eec22621e642474e80f69dc6fd3`）；2027-02 初完成 G5 最终结算；**2027-02-20 前拍板 `H-0009` 单测 vs 多策略合包 `M=1` 注册（硬死线 `2027-02-28`）**。
+
 ## 2026-12-30（PR #65，决策 0059：闭合第 52 轮独立复审 P65-01/P65-02/P65-03 + 第 47/50/51 轮全部收口 + G6 模拟盘核心引擎）· Antigravity · 零改冻结文件、零触碰东京区 `815d69d` 与 G5 结算提交 `5b096e3`
 
 **进展**
